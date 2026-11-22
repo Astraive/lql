@@ -20,6 +20,7 @@
 
 - Fix PostgreSQL `not matches` rendering to use the native negated regex operator once.
 
+- Infer `strlen` results as integers so they support numeric expressions.
 
 ## [0.5.1] - 2026-08-27
 ### Fixed

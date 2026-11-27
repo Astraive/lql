@@ -13,6 +13,7 @@
 - Preserve wildcard projections in `project *` and `distinct *` without adding an alias.
 - Add an explicit `--param-string name=value` override and reject non-finite numeric parameters.
 - Promote numeric arithmetic metadata consistently across mixed operand types.
+- Keep shell statements buffered until a semicolon outside strings and comments.
 
 ## [0.5.1] - 2026-08-27
 ### Fixed

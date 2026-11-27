@@ -24,6 +24,8 @@
 
 - Derive advertised protocol targets from the canonical target definitions.
 - Give unaliased nonstandard aggregates function-specific output names to avoid collisions.
+- Validate the DuckDB schema configuration mapping before accessing its properties.
+
 
 ## [0.5.1] - 2026-08-27
 ### Fixed

@@ -222,18 +222,19 @@ fn query_parameters(args: &[String]) -> Result<HashMap<String, QueryValue>, Stri
 }
 
 fn typed_value(value: &str) -> Result<QueryValue, String> {
-    if value == "true" || value == "false" {
-        Ok(QueryValue::new("bool", value == "true"))
+    let result = if value == "true" || value == "false" {
+        QueryValue::try_new("bool", value == "true")
     } else if let Ok(number) = value.parse::<i64>() {
-        Ok(QueryValue::new("int", number))
+        QueryValue::try_new("int", number)
     } else if let Ok(number) = value.parse::<f64>() {
         if !number.is_finite() {
             return Err(format!("non-finite numeric parameter {value:?} is not supported; use --param-string name=value to pass it as text"));
         }
-        Ok(QueryValue::new("float", number))
+        QueryValue::try_new("float", number)
     } else {
-        Ok(QueryValue::new("string", value))
-    }
+        QueryValue::try_new("string", value)
+    };
+    result.map_err(|error| format!("parameter serialization failed: {error}"))
 }
 
 /// Point a connection config at a new DSN while preserving every other

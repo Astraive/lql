@@ -16,6 +16,7 @@
 - Keep shell statements buffered until a semicolon outside strings and comments.
 
 - Render ClickHouse grouping clauses with their expressions instead of positional ordinals.
+- Render DuckDB percentile aggregates with the value argument before the quantile.
 
 ## [0.5.1] - 2026-08-27
 ### Fixed

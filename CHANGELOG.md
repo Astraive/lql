@@ -12,6 +12,7 @@
 - Apply local endpoint defaults to IPv6 loopback DSNs.
 - Preserve wildcard projections in `project *` and `distinct *` without adding an alias.
 - Add an explicit `--param-string name=value` override and reject non-finite numeric parameters.
+- Promote numeric arithmetic metadata consistently across mixed operand types.
 
 ## [0.5.1] - 2026-08-27
 ### Fixed

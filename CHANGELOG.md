@@ -9,6 +9,8 @@
 - Use only canonical schema fields in the large-query benchmark smoke check.
 - Validate protocol check parameters before applying default target behavior.
 - Relocate semantic diagnostics for custom render entry points to source spans.
+- Apply local endpoint defaults to IPv6 loopback DSNs.
+
 
 ## [0.5.1] - 2026-08-27
 ### Fixed

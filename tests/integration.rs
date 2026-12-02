@@ -150,7 +150,11 @@ fn timeseries_5m() {
 fn parameterized_bucket_grouping_reuses_selected_expressions() {
     for target in [Target::DuckDB, Target::PostgreSQL] {
         let timeseries = render_query("from events | timeseries 5m", target).unwrap();
-        assert!(timeseries.sql.contains("GROUP BY 1"), "{target:?}: {}", timeseries.sql);
+        assert!(
+            timeseries.sql.contains("GROUP BY 1"),
+            "{target:?}: {}",
+            timeseries.sql
+        );
         assert_eq!(timeseries.parameters.len(), 1, "{target:?}");
         assert_eq!(timeseries.parameters[0].value, serde_json::json!(5));
 
@@ -163,6 +167,31 @@ fn parameterized_bucket_grouping_reuses_selected_expressions() {
         assert_eq!(bin.parameters.len(), 1, "{target:?}");
         assert_eq!(bin.parameters[0].value, serde_json::json!(5));
     }
+}
+
+#[test]
+fn clickhouse_grouping_uses_expressions_not_ordinals() {
+    let ordinary = render_query(
+        "from events | summarize count() by service, level",
+        Target::ClickHouse,
+    )
+    .unwrap();
+    assert!(
+        ordinary.sql.contains("GROUP BY q.`service`, q.`level`"),
+        "{}",
+        ordinary.sql
+    );
+    assert!(!ordinary.sql.contains("GROUP BY 1"), "{}", ordinary.sql);
+
+    let timeseries = render_query("from events | timeseries 5m", Target::ClickHouse).unwrap();
+    assert!(
+        timeseries
+            .sql
+            .contains("GROUP BY toStartOfInterval(q.\"timestamp\", toIntervalMinute("),
+        "{}",
+        timeseries.sql
+    );
+    assert!(!timeseries.sql.contains("GROUP BY 1"), "{}", timeseries.sql);
 }
 
 #[test]

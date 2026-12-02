@@ -13,7 +13,7 @@
 - Preserve wildcard projections in `project *` and `distinct *` without adding an alias.
 - Add an explicit `--param-string name=value` override and reject non-finite numeric parameters.
 
-- Fix parameterized time-bucket grouping by grouping on the selected output ordinal.
+- Render ClickHouse grouping clauses with their expressions instead of positional ordinals.
 
 ## [0.5.1] - 2026-08-27
 ### Fixed

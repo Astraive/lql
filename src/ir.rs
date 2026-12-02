@@ -309,7 +309,7 @@ pub fn analyze(
     for statement in pipeline.statements.iter().skip(1) {
         root = match statement {
             Statement::Where(expr) => {
-                let typed = type_expr(expr, &columns)?;
+                let typed = type_expr(expr, &columns, options.target)?;
                 if typed.field_type != ValueType::Bool {
                     return Err(type_error("where predicate must be bool"));
                 }
@@ -320,7 +320,7 @@ pub fn analyze(
                 }
             }
             Statement::Extend { name, expr } => {
-                let typed = type_expr(expr, &columns)?;
+                let typed = type_expr(expr, &columns, options.target)?;
                 columns.retain(|c| c.name != *name);
                 columns.push(TypedColumn {
                     name: name.clone(),
@@ -338,7 +338,7 @@ pub fn analyze(
             Statement::Project(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|e| type_expr(e, &columns))
+                    .map(|e| type_expr(e, &columns, options.target))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut projected = Vec::new();
                 for expr in &typed {
@@ -363,7 +363,7 @@ pub fn analyze(
             Statement::Distinct(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|e| type_expr(e, &columns))
+                    .map(|e| type_expr(e, &columns, options.target))
                     .collect::<Result<Vec<_>, _>>()?;
                 let output = typed
                     .iter()
@@ -384,7 +384,7 @@ pub fn analyze(
             Statement::Summarize { aggregations, by } => {
                 let groups = by
                     .iter()
-                    .map(|e| type_expr(e, &columns))
+                    .map(|e| type_expr(e, &columns, options.target))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut output = groups
                     .iter()
@@ -401,7 +401,7 @@ pub fn analyze(
                     let arg = agg
                         .arg
                         .as_ref()
-                        .map(|e| type_expr(e, &columns))
+                        .map(|e| type_expr(e, &columns, options.target))
                         .transpose()?;
                     let (ty, nullable) = aggregate_type(&agg.function, arg.as_ref())?;
                     let alias = agg
@@ -435,7 +435,7 @@ pub fn analyze(
                 }
             }
             Statement::Sort { field, order } => {
-                let typed = type_expr(field, &columns)?;
+                let typed = type_expr(field, &columns, options.target)?;
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: vec![(typed, *order)],
@@ -445,7 +445,9 @@ pub fn analyze(
             Statement::SortBy { keys } => {
                 let typed = keys
                     .iter()
-                    .map(|(field, order)| type_expr(field, &columns).map(|typed| (typed, *order)))
+                    .map(|(field, order)| {
+                        type_expr(field, &columns, options.target).map(|typed| (typed, *order))
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 RelationNode::Sort {
                     input: Box::new(root),
@@ -456,7 +458,7 @@ pub fn analyze(
             Statement::Top { count, by, order } => {
                 let keys = by
                     .iter()
-                    .map(|e| type_expr(e, &columns).map(|t| (t, *order)))
+                    .map(|e| type_expr(e, &columns, options.target).map(|t| (t, *order)))
                     .collect::<Result<Vec<_>, _>>()?;
                 let sorted = RelationNode::Sort {
                     input: Box::new(root),
@@ -639,18 +641,32 @@ fn schema_columns(schema: &Schema) -> Vec<TypedColumn> {
     result.sort_by(|a, b| a.name.cmp(&b.name));
     result
 }
-fn numeric_binary_type(op: &BinOp, left: &ValueType, right: &ValueType) -> ValueType {
-    if matches!(op, BinOp::Div) || left == &ValueType::Float || right == &ValueType::Float {
+fn numeric_binary_type(
+    op: &BinOp,
+    left: &ValueType,
+    right: &ValueType,
+    target: Target,
+) -> ValueType {
+    if left == &ValueType::Float || right == &ValueType::Float {
         ValueType::Float
     } else if left == &ValueType::Decimal || right == &ValueType::Decimal {
-        ValueType::Decimal
+        if matches!(op, BinOp::Div) && target != Target::PostgreSQL {
+            ValueType::Float
+        } else {
+            ValueType::Decimal
+        }
+    } else if matches!(op, BinOp::Div) && target != Target::PostgreSQL {
+        ValueType::Float
     } else {
         ValueType::Int
     }
 }
 
-
-fn type_expr(expr: &Expr, columns: &[TypedColumn]) -> Result<TypedExpr, DiagnosticBundle> {
+fn type_expr(
+    expr: &Expr,
+    columns: &[TypedColumn],
+    target: Target,
+) -> Result<TypedExpr, DiagnosticBundle> {
     let span = Span::empty(0);
     let fail = |message: String| {
         Err(DiagnosticBundle::one(Diagnostic::error(
@@ -723,7 +739,7 @@ fn type_expr(expr: &Expr, columns: &[TypedColumn]) -> Result<TypedExpr, Diagnost
             op,
             expr: inner_expr,
         } => {
-            let inner = type_expr(inner_expr, columns)?;
+            let inner = type_expr(inner_expr, columns, target)?;
             if matches!(op, UnaryOp::Neg) && !inner.field_type.is_numeric() {
                 return Err(type_error("unary minus requires a numeric operand"));
             }
@@ -743,8 +759,8 @@ fn type_expr(expr: &Expr, columns: &[TypedColumn]) -> Result<TypedExpr, Diagnost
             })
         }
         Expr::BinaryOp { left, op, right } => {
-            let l = type_expr(left, columns)?;
-            let r = type_expr(right, columns)?;
+            let l = type_expr(left, columns, target)?;
+            let r = type_expr(right, columns, target)?;
             let result_type = match op {
                 BinOp::Add
                     if (l.field_type == ValueType::Timestamp
@@ -769,7 +785,7 @@ fn type_expr(expr: &Expr, columns: &[TypedColumn]) -> Result<TypedExpr, Diagnost
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
                     if l.field_type.is_numeric() && r.field_type.is_numeric() =>
                 {
-                    numeric_binary_type(op, &l.field_type, &r.field_type)
+                    numeric_binary_type(op, &l.field_type, &r.field_type, target)
                 }
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                     return Err(type_error(
@@ -811,9 +827,9 @@ fn type_expr(expr: &Expr, columns: &[TypedColumn]) -> Result<TypedExpr, Diagnost
             values,
             ..
         } => {
-            let left = type_expr(value, columns)?;
+            let left = type_expr(value, columns, target)?;
             for item in values {
-                let _ = type_expr(item, columns)?;
+                let _ = type_expr(item, columns, target)?;
             }
             Ok(TypedExpr {
                 expr: whole.clone(),
@@ -829,9 +845,9 @@ fn type_expr(expr: &Expr, columns: &[TypedColumn]) -> Result<TypedExpr, Diagnost
             high,
             ..
         } => {
-            let left = type_expr(value, columns)?;
-            let _ = type_expr(low, columns)?;
-            let _ = type_expr(high, columns)?;
+            let left = type_expr(value, columns, target)?;
+            let _ = type_expr(low, columns, target)?;
+            let _ = type_expr(high, columns, target)?;
             Ok(TypedExpr {
                 expr: whole.clone(),
                 field_type: ValueType::Bool,
@@ -858,7 +874,7 @@ fn type_expr(expr: &Expr, columns: &[TypedColumn]) -> Result<TypedExpr, Diagnost
             }
             let typed_args = args
                 .iter()
-                .map(|a| type_expr(a, columns))
+                .map(|a| type_expr(a, columns, target))
                 .collect::<Result<Vec<_>, _>>()?;
             let signature = crate::functions::function_signature(&lower)
                 .expect("is_builtin_function and the catalog must agree");
@@ -986,7 +1002,7 @@ mod policy_tests {
     }
 
     #[test]
-    fn mixed_numeric_arithmetic_promotes_to_float() {
+    fn numeric_division_result_type_follows_target_semantics() {
         for query in [
             "from events | extend calculated = 1 + 0.5 | project calculated",
             "from events | extend calculated = 0.5 + 1 | project calculated",
@@ -996,7 +1012,30 @@ mod policy_tests {
             assert_eq!(typed.output_schema[0].field_type, ValueType::Float);
         }
         assert_eq!(
-            numeric_binary_type(&BinOp::Div, &ValueType::Int, &ValueType::Int),
+            numeric_binary_type(
+                &BinOp::Div,
+                &ValueType::Int,
+                &ValueType::Int,
+                Target::DuckDB
+            ),
+            ValueType::Float
+        );
+        assert_eq!(
+            numeric_binary_type(
+                &BinOp::Div,
+                &ValueType::Decimal,
+                &ValueType::Int,
+                Target::PostgreSQL
+            ),
+            ValueType::Decimal
+        );
+        assert_eq!(
+            numeric_binary_type(
+                &BinOp::Div,
+                &ValueType::Decimal,
+                &ValueType::Int,
+                Target::DuckDB
+            ),
             ValueType::Float
         );
     }

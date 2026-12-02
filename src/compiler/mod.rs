@@ -203,11 +203,13 @@ fn render_relation(
             );
             let mut sql = format!("SELECT {} FROM ({}) AS q", values.join(", "), inner);
             if !groups.is_empty() {
-                let group_sql = groups
-                    .iter()
-                    .map(|expr| render_expr(expr, ctx, "q"))
-                    .collect::<Result<Vec<_>, _>>()?;
-                sql.push_str(&format!(" GROUP BY {}", group_sql.join(", ")));
+                let group_values = match ctx.target {
+                    Target::ClickHouse => values[..groups.len()].to_vec(),
+                    Target::DuckDB | Target::PostgreSQL => (1..=groups.len())
+                        .map(|ordinal| ordinal.to_string())
+                        .collect(),
+                };
+                sql.push_str(&format!(" GROUP BY {}", group_values.join(", ")));
             }
             Ok(sql)
         }
@@ -255,9 +257,13 @@ fn render_relation(
                     format!("date_bin({}, q.\"timestamp\", TIMESTAMP 'epoch')", duration)
                 }
             };
+            let group_by = match ctx.target {
+                Target::ClickHouse => bucket.as_str(),
+                Target::DuckDB | Target::PostgreSQL => "1",
+            };
             Ok(format!(
                 "SELECT {} AS \"timestamp\", COUNT(*) AS \"count\" FROM ({}) AS q GROUP BY {}",
-                bucket, inner, bucket
+                bucket, inner, group_by
             ))
         }
     }

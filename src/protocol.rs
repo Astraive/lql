@@ -556,6 +556,7 @@ mod tests {
         .error
         .is_none());
     }
+    #[test]
     fn handshake_advertises_canonical_targets_from_target_definition() {
         let response = handle(RpcRequest {
             id: json!(20),

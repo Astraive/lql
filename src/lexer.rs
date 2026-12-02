@@ -124,9 +124,7 @@ impl Lexer {
         self.tokenize_internal(false).map(|(tokens, _)| tokens)
     }
 
-    pub(crate) fn tokenize_with_spans(
-        &mut self,
-    ) -> Result<(Vec<Token>, Vec<Span>), LqlError> {
+    pub(crate) fn tokenize_with_spans(&mut self) -> Result<(Vec<Token>, Vec<Span>), LqlError> {
         self.tokenize_internal(true)
             .map(|(tokens, spans)| (tokens, spans.unwrap_or_default()))
     }

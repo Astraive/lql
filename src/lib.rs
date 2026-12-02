@@ -418,7 +418,6 @@ fn parameter_literal(name: &str, value: &serde_json::Value) -> Result<Expr, Diag
     })
 }
 
-
 fn find_token_span(input: &str, token_spans: &[Span], needle: &str) -> Option<Span> {
     if needle.is_empty() {
         return None;

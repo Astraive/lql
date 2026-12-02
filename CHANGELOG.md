@@ -27,6 +27,7 @@
 - Validate the DuckDB schema configuration mapping before accessing its properties.
 
 
+- Replace existing columns when rendering extend stages.
 ## [0.5.1] - 2026-08-27
 ### Fixed
 

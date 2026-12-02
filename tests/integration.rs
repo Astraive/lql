@@ -673,6 +673,39 @@ fn postgres_uses_numbered_parameters_and_native_dialect() {
     assert!(sql.contains("'error'"));
 }
 
+#[test]
+fn division_types_and_sql_match_backend_semantics() {
+    let postgres_int_division =
+        render_query("from events | project 5 / 2", Target::PostgreSQL).unwrap();
+    assert!(
+        postgres_int_division.sql.contains("($1 / $2)"),
+        "PostgreSQL integer division must retain native truncating `/`: {}",
+        postgres_int_division.sql
+    );
+    assert_eq!(
+        postgres_int_division.output_schema[0].field_type,
+        ValueType::Int
+    );
+
+    let postgres_mixed_division =
+        render_query("from events | project 5 / 2.0", Target::PostgreSQL).unwrap();
+    assert!(
+        postgres_mixed_division.sql.contains("($1 / $2)"),
+        "mixed numeric division should use PostgreSQL's native floating `/`: {}",
+        postgres_mixed_division.sql
+    );
+    assert_eq!(
+        postgres_mixed_division.output_schema[0].field_type,
+        ValueType::Float
+    );
+
+    for target in [Target::DuckDB, Target::ClickHouse] {
+        let plan = render_query("from events | project 5 / 2", target).unwrap();
+        assert_eq!(plan.output_schema[0].field_type, ValueType::Float);
+        assert!(!plan.sql.contains("CAST("), "{target:?}: {}", plan.sql);
+    }
+}
+
 // ── Policy-aware compatibility compile path (MASS-1001) ────────────────────
 
 fn policy_query(

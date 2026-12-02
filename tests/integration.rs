@@ -1017,6 +1017,47 @@ fn custom_source_synthetic_columns_obey_field_policies() {
 }
 
 #[test]
+fn custom_source_names_do_not_collide_with_derived_provenance() {
+    let mut schema = Schema::default_for(Target::DuckDB);
+    schema.source = "aggregate".to_string();
+    schema.table = "aggregate".to_string();
+    let aggregate_policy = QueryPolicy {
+        allowed_sources: vec!["aggregate".to_string()],
+        allowed_fields: vec!["duration_ms".to_string()],
+        ..QueryPolicy::default()
+    };
+    let aggregate_sql = compile_with_policy(
+        "from aggregate | summarize total = sum(duration_ms) | where total > 1 | project total",
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema,
+        aggregate_policy,
+    )
+    .unwrap();
+    assert!(aggregate_sql.contains("\"total\""));
+
+    let mut schema = Schema::default_for(Target::DuckDB);
+    schema.source = "group".to_string();
+    schema.table = "group".to_string();
+    let group_policy = QueryPolicy {
+        allowed_sources: vec!["group".to_string()],
+        allowed_fields: vec!["service".to_string()],
+        ..QueryPolicy::default()
+    };
+    let group_sql = compile_with_policy(
+        "from group | extend grouped_service = service | summarize count() by grouped_service | where grouped_service = \"api\" | project grouped_service",
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema,
+        group_policy,
+    )
+    .unwrap();
+    assert!(group_sql.contains("\"grouped_service\""));
+}
+
+#[test]
 fn policy_compile_enforces_allowed_sources() {
     let policy = QueryPolicy {
         allowed_sources: vec!["traces".to_string()],

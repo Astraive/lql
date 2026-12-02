@@ -3,7 +3,7 @@ use crate::compiler::Target;
 use crate::error::{Diagnostic, DiagnosticBundle, Span};
 use crate::schema::{FieldType, Schema};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -305,8 +305,9 @@ pub fn analyze(
         columns: columns.clone(),
         physical_columns,
     };
+    let mut derived_fields = HashSet::new();
     for statement in pipeline.statements.iter().skip(1) {
-        validate_policy_fields(statement, &columns, source_name, &options.policy)?;
+        validate_policy_fields(statement, &derived_fields, &options.policy)?;
         root = match statement {
             Statement::Where(expr) => {
                 let typed = type_expr(expr, &columns, options.target)?;
@@ -508,6 +509,24 @@ pub fn analyze(
             }
             Statement::From(_) => return Err(type_error("source must be the first stage")),
         };
+        match statement {
+            Statement::Extend { name, .. } => {
+                derived_fields.insert(name.clone());
+            }
+            Statement::Project(_)
+            | Statement::Distinct(_)
+            | Statement::Summarize { .. }
+            | Statement::Timeseries { .. } => {
+                derived_fields = columns.iter().map(|column| column.name.clone()).collect();
+            }
+            Statement::Where(_)
+            | Statement::Sort { .. }
+            | Statement::SortBy { .. }
+            | Statement::Top { .. }
+            | Statement::Limit(_)
+            | Statement::Offset(_)
+            | Statement::From(_) => {}
+        }
     }
     if let Some(max_complexity) = options.policy.max_complexity {
         if pipeline.statements.len() > max_complexity {
@@ -530,15 +549,9 @@ pub fn analyze(
 }
 fn validate_policy_fields(
     statement: &Statement,
-    columns: &[TypedColumn],
-    source_name: &str,
+    derived_fields: &HashSet<String>,
     policy: &QueryPolicy,
 ) -> Result<(), DiagnosticBundle> {
-    let derived_fields = columns
-        .iter()
-        .filter(|column| column.origin != source_name)
-        .map(|column| column.name.as_str())
-        .collect::<Vec<_>>();
     let expressions: Vec<&Expr> = match statement {
         Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
         Statement::SortBy { keys } => keys.iter().map(|(expr, _)| expr).collect(),
@@ -556,7 +569,7 @@ fn validate_policy_fields(
         | Statement::Timeseries { .. } => Vec::new(),
     };
     for expression in expressions {
-        validate_policy_expr(expression, policy, &derived_fields)?;
+        validate_policy_expr(expression, policy, derived_fields)?;
     }
     Ok(())
 }
@@ -564,10 +577,10 @@ fn validate_policy_fields(
 fn validate_policy_expr(
     expression: &Expr,
     policy: &QueryPolicy,
-    derived_fields: &[&str],
+    derived_fields: &HashSet<String>,
 ) -> Result<(), DiagnosticBundle> {
     if let Expr::Column(name) = expression {
-        if derived_fields.contains(&name.as_str()) {
+        if derived_fields.contains(name) {
             return Ok(());
         }
         if policy.sensitive_fields.iter().any(|field| field == name) {

@@ -38,3 +38,5 @@
 ## [0.4.2]
 
 - See the repository history for the previous compiler and client release.
+
+- Preserve wildcard projections in `project *` and `distinct *` without adding an alias.

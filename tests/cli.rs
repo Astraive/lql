@@ -12,38 +12,74 @@ fn run(args: &[&str]) -> std::process::Output {
         .expect("LQL CLI should start")
 }
 
-/// Minimal collector that answers one request with `body` and returns the raw
+/// Minimal collector that answers requests with `body` and returns each raw
 /// request so tests can inspect headers such as `Authorization`.
 fn spawn_collector(body: String) -> (u16, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
     let port = listener.local_addr().unwrap().port();
+    listener
+        .set_nonblocking(true)
+        .expect("listener should be nonblocking");
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-        let mut request = Vec::new();
-        let mut chunk = [0u8; 4096];
-        for _ in 0..4 {
-            match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    request.extend_from_slice(&chunk[..n]);
-                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut idle_deadline = None;
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    for _ in 0..4 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                request.extend_from_slice(&chunk[..n]);
+                                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some(header_end) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let request_end = header_end + 4 + content_length;
+                        while request.len() < request_end {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => request.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                    }
+                    let _ = tx.send(String::from_utf8_lossy(&request).into_owned());
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    idle_deadline = Some(std::time::Instant::now() + Duration::from_millis(200));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if idle_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                         break;
                     }
+                    thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => break,
             }
         }
-        let _ = tx.send(String::from_utf8_lossy(&request).into_owned());
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
     });
     (port, rx)
 }
@@ -216,6 +252,76 @@ fn shell_connect_preserves_api_key_across_reconnect() {
         request.contains("Bearer secret-key-123"),
         "api_key must survive \\connect: {request}"
     );
+}
+
+#[test]
+fn shell_submits_one_complete_multiline_query_with_internal_semicolons() {
+    let (port, requests) = spawn_collector(result_payload("ok", "done"));
+    let dsn = format!("loza://127.0.0.1:{port}/events");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["shell", &dsn])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "from events | where message = \"line one;\nline two\";\n\\q"
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let request = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("collector should receive the query");
+    assert!(request.contains("line one;"), "{request}");
+    assert!(request.contains("line two"), "{request}");
+    assert!(request.contains("line one;\\nline two"), "{request}");
+}
+
+#[test]
+fn shell_ignores_comment_semicolons_and_strips_trailing_comments_once() {
+    for (query, expected_query) in [
+        (
+            "from events # comment;\n| project service;\n",
+            "from events # comment;\n| project service",
+        ),
+        ("from events; # trailing comment\n", "from events"),
+    ] {
+        let (port, requests) = spawn_collector(result_payload("ok", "done"));
+        let dsn = format!("loza://127.0.0.1:{port}/events");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+            .args(["shell", &dsn])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("LQL CLI should start");
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(stdin, "{query}\\q").unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let request = requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("collector should receive the complete query");
+        let request_body = request
+            .split("\r\n\r\n")
+            .nth(1)
+            .expect("collector request should include a body");
+        let payload: serde_json::Value =
+            serde_json::from_str(request_body).expect("collector body should be JSON");
+        assert_eq!(payload["query"], expected_query);
+        assert!(
+            requests.try_recv().is_err(),
+            "shell should submit exactly one request for {query:?}"
+        );
+    }
 }
 
 #[test]

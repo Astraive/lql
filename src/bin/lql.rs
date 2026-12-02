@@ -223,6 +223,37 @@ fn apply_connect(config: &mut ConnectionConfig, dsn: &str) {
     config.dsn = Some(dsn.trim().to_string());
 }
 
+fn statement_terminator(source: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut comment = false;
+    for (index, ch) in source.char_indices() {
+        if comment {
+            if ch == '\n' {
+                comment = false;
+            }
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '#' => comment = true,
+            ';' => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn run_shell(args: &[String]) {
     let mut config =
         connection_config(args).unwrap_or_else(|error| emit_message_error(false, &error));
@@ -292,8 +323,8 @@ fn run_shell(args: &[String]) {
         }
         pending.push_str(&line);
         pending.push('\n');
-        if command == ";" || line.trim_end().ends_with(';') {
-            let source = pending.trim().trim_end_matches(';').trim().to_string();
+        if let Some(terminator) = statement_terminator(&pending) {
+            let source = pending[..terminator].trim().to_string();
             pending.clear();
             let started = std::time::Instant::now();
             match client.query(&source, HashMap::new(), 1000) {
@@ -589,13 +620,14 @@ mod tests {
         let mut row = HashMap::new();
         row.insert("last,name".to_string(), json!("Doe, John"));
         row.insert("net".to_string(), json!(-5));
-        let result = query_result(&["last,name", "net"], vec![row]);
+        row.insert("note".to_string(), json!("line1\nline2"));
+        let result = query_result(&["last,name", "net", "note"], vec![row]);
 
         let mut out = Vec::new();
         write_csv(&result, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\"last,name\",net\n\"Doe, John\",'-5\n"
+            "\"last,name\",net,note\n\"Doe, John\",'-5,\"line1\nline2\"\n"
         );
         assert_eq!(csv_field("first\nsecond"), "\"first\nsecond\"");
         assert_eq!(csv_field("first\rsecond"), "\"first\rsecond\"");
@@ -656,6 +688,15 @@ mod tests {
         let params = query_parameters(&["--param".into(), "value=string:hello".into()]).unwrap();
 
         assert_eq!(params["value"].value, json!("string:hello"));
+    }
+
+    #[test]
+    fn shell_statement_terminator_ignores_quotes_and_comments_across_lines() {
+        assert!(
+            statement_terminator("from events | where message = \"line one;\nline two\"").is_none()
+        );
+        assert!(statement_terminator("from events # comment;\n| project service").is_none());
+        assert!(statement_terminator("from events | where message = \"line one; two\";").is_some());
     }
     #[test]
     fn quit_aliases_are_recognized() {

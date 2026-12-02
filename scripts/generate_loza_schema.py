@@ -74,7 +74,12 @@ def _physical_config(defaults_path: Path) -> dict[str, Any]:
     contents = defaults_path.read_text(encoding="utf-8")
     config = yaml.safe_load(contents)
     if config is None:
-        if yaml.compose(contents, Loader=yaml.SafeLoader) is not None:
+        root = yaml.compose(contents, Loader=yaml.SafeLoader)
+        if root is not None and not (
+            isinstance(root, yaml.ScalarNode)
+            and root.tag == "tag:yaml.org,2002:null"
+            and root.value == ""
+        ):
             raise ValueError("configuration must be a mapping")
         config = {}
     if not isinstance(config, dict):

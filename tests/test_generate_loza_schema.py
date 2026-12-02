@@ -85,16 +85,18 @@ class LogicalTypeTests(unittest.TestCase):
     def test_empty_document_uses_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "defaults.yaml"
-            path.write_text("# no configuration\n", encoding="utf-8")
-            self.assertEqual(
-                generate_loza_schema._physical_config(path),
-                {
-                    "table": "events",
-                    "raw": "raw",
-                    "projections": {},
-                    "column_types": {},
-                },
-            )
+            expected = {
+                "table": "events",
+                "raw": "raw",
+                "projections": {},
+                "column_types": {},
+            }
+            for value in ("# no configuration\n", "---", "---\n...\n"):
+                path.write_text(value, encoding="utf-8")
+                with self.subTest(value=value):
+                    self.assertEqual(
+                        generate_loza_schema._physical_config(path), expected
+                    )
 
     def test_root_mapping_preserves_configuration(self):
         with tempfile.TemporaryDirectory() as directory:

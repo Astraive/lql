@@ -31,6 +31,7 @@ impl ValueType {
             FieldType::String => Self::String,
             FieldType::Integer => Self::Int,
             FieldType::Float => Self::Float,
+            FieldType::Decimal => Self::Decimal,
             FieldType::Boolean => Self::Bool,
             FieldType::Timestamp => Self::Timestamp,
             FieldType::Duration => Self::Duration,
@@ -412,7 +413,8 @@ pub fn analyze(
                         .as_ref()
                         .map(|e| type_expr(e, &columns, options.target))
                         .transpose()?;
-                    let (ty, nullable) = aggregate_type(&agg.function, arg.as_ref())?;
+                    let (ty, nullable) =
+                        aggregate_type(&agg.function, arg.as_ref(), options.target)?;
                     let alias = agg
                         .alias
                         .clone()
@@ -1022,6 +1024,7 @@ fn aggregate_name(func: &AggFunction, arg: Option<&TypedExpr>) -> String {
 fn aggregate_type(
     func: &AggFunction,
     arg: Option<&TypedExpr>,
+    target: Target,
 ) -> Result<(ValueType, bool), DiagnosticBundle> {
     match func {
         AggFunction::Count | AggFunction::DCount => Ok((ValueType::Int, false)),
@@ -1032,7 +1035,14 @@ fn aggregate_type(
             if !arg.field_type.is_numeric() {
                 return Err(type_error("numeric aggregate requires a numeric argument"));
             }
-            Ok((ValueType::Float, true))
+            let ty = if target == Target::PostgreSQL
+                && matches!(arg.field_type, ValueType::Int | ValueType::Decimal)
+            {
+                ValueType::Decimal
+            } else {
+                ValueType::Float
+            };
+            Ok((ty, true))
         }
         AggFunction::Sum | AggFunction::Min | AggFunction::Max => {
             let Some(arg) = arg else {

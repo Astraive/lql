@@ -701,7 +701,9 @@ mod tests {
         assert!(!statement_terminated(
             "from events | where message = \"line one;\nline two\""
         ));
-        assert!(!statement_terminated("from events # comment;\n| project service"));
+        assert!(!statement_terminated(
+            "from events # comment;\n| project service"
+        ));
         assert!(statement_terminated(
             "from events | where message = \"line one; two\";"
         ));

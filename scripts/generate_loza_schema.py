@@ -71,7 +71,12 @@ def _flatten(properties: dict[str, Any], required: set[str], prefix: str = "") -
 
 
 def _physical_config(defaults_path: Path) -> dict[str, Any]:
-    config = yaml.safe_load(defaults_path.read_text(encoding="utf-8")) or {}
+    contents = defaults_path.read_text(encoding="utf-8")
+    config = yaml.safe_load(contents)
+    if config is None:
+        if yaml.compose(contents, Loader=yaml.SafeLoader) is not None:
+            raise ValueError("configuration must be a mapping")
+        config = {}
     if not isinstance(config, dict):
         raise ValueError("configuration must be a mapping")
     duckdb = config.get("duckdb", {})

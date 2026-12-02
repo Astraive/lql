@@ -72,5 +72,46 @@ class LogicalTypeTests(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, "duckdb must be a mapping"):
                     generate_loza_schema._physical_config(path)
 
+    def test_falsy_non_mapping_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "defaults.yaml"
+            for value in ("[]", "false", "0", "null"):
+                path.write_text(f"{value}\n", encoding="utf-8")
+                with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "configuration must be a mapping"
+                ):
+                    generate_loza_schema._physical_config(path)
+
+    def test_empty_document_uses_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "defaults.yaml"
+            path.write_text("# no configuration\n", encoding="utf-8")
+            self.assertEqual(
+                generate_loza_schema._physical_config(path),
+                {
+                    "table": "events",
+                    "raw": "raw",
+                    "projections": {},
+                    "column_types": {},
+                },
+            )
+
+    def test_root_mapping_preserves_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "defaults.yaml"
+            path.write_text(
+                "duckdb:\n  table: custom_events\n  raw_column: payload\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                generate_loza_schema._physical_config(path),
+                {
+                    "table": "custom_events",
+                    "raw": "payload",
+                    "projections": {},
+                    "column_types": {},
+                },
+            )
+
 if __name__ == "__main__":
     unittest.main()

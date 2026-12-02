@@ -172,17 +172,24 @@ fn query_parameters(args: &[String]) -> Result<HashMap<String, QueryValue>, Stri
     let mut result = HashMap::new();
     let mut index = 0;
     while index < args.len() {
-        if args[index] == "--param" {
+        if args[index] == "--param" || args[index] == "--param-string" {
+            let flag = args[index].as_str();
+            let force_string = flag == "--param-string";
             let raw = args
                 .get(index + 1)
-                .ok_or_else(|| "--param requires name=value".to_string())?;
+                .ok_or_else(|| format!("{flag} requires name=value"))?;
             let (name, value) = raw
                 .split_once('=')
-                .ok_or_else(|| "--param requires name=value".to_string())?;
+                .ok_or_else(|| format!("{flag} requires name=value"))?;
             if name.is_empty() {
-                return Err("--param name cannot be empty".into());
+                return Err(format!("{flag} name cannot be empty"));
             }
-            result.insert(name.to_string(), typed_value(value));
+            let value = if force_string {
+                QueryValue::new("string", value)
+            } else {
+                typed_value(value)?
+            };
+            result.insert(name.to_string(), value);
             index += 2;
         } else {
             index += 1;
@@ -191,15 +198,18 @@ fn query_parameters(args: &[String]) -> Result<HashMap<String, QueryValue>, Stri
     Ok(result)
 }
 
-fn typed_value(value: &str) -> QueryValue {
+fn typed_value(value: &str) -> Result<QueryValue, String> {
     if value == "true" || value == "false" {
-        QueryValue::new("bool", value == "true")
+        Ok(QueryValue::new("bool", value == "true"))
     } else if let Ok(number) = value.parse::<i64>() {
-        QueryValue::new("int", number)
+        Ok(QueryValue::new("int", number))
     } else if let Ok(number) = value.parse::<f64>() {
-        QueryValue::new("float", number)
+        if !number.is_finite() {
+            return Err(format!("non-finite numeric parameter {value:?} is not supported; use --param-string name=value to pass it as text"));
+        }
+        Ok(QueryValue::new("float", number))
     } else {
-        QueryValue::new("string", value)
+        Ok(QueryValue::new("string", value))
     }
 }
 
@@ -449,7 +459,7 @@ fn emit_diagnostics(json_output: bool, bundle: &lql::DiagnosticBundle, source: &
 }
 
 fn print_usage() {
-    println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] <query>\n  lql compile-ch [--json] <query>\n  lql check [--json] <query>\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value]\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio\n  lql fields [--json]");
+    println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] <query>\n  lql compile-ch [--json] <query>\n  lql check [--json] <query>\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio\n  lql fields [--json]");
 }
 
 #[cfg(test)]
@@ -591,6 +601,62 @@ mod tests {
         assert_eq!(csv_field("first\rsecond"), "\"first\rsecond\"");
     }
 
+    #[test]
+    fn parameter_values_support_explicit_strings_and_reject_non_finite_numbers() {
+        let params = query_parameters(&[
+            "--param".into(),
+            "id=00123".into(),
+            "--param".into(),
+            "truth=true".into(),
+            "--param-string".into(),
+            "literal=00123".into(),
+            "--param-string".into(),
+            "truth_text=true".into(),
+        ])
+        .unwrap();
+
+        assert_eq!(params["id"].value, json!(123));
+        assert_eq!(params["truth"].value, json!(true));
+        assert_eq!(params["literal"].value, json!("00123"));
+        assert_eq!(params["truth_text"].value, json!("true"));
+
+        assert!(typed_value("NaN").unwrap_err().contains("non-finite"));
+        assert!(typed_value("inf")
+            .unwrap_err()
+            .contains("--param-string name=value"));
+    }
+    #[test]
+    fn parameter_errors_name_the_selected_flag() {
+        assert_eq!(
+            query_parameters(&["--param".into()]).err().as_deref(),
+            Some("--param requires name=value")
+        );
+        assert_eq!(
+            query_parameters(&["--param".into(), "=x".into()])
+                .err()
+                .as_deref(),
+            Some("--param name cannot be empty")
+        );
+        assert_eq!(
+            query_parameters(&["--param-string".into()])
+                .err()
+                .as_deref(),
+            Some("--param-string requires name=value")
+        );
+        assert_eq!(
+            query_parameters(&["--param-string".into(), "=x".into()])
+                .err()
+                .as_deref(),
+            Some("--param-string name cannot be empty")
+        );
+    }
+
+    #[test]
+    fn string_prefix_in_parameter_value_is_literal_without_override() {
+        let params = query_parameters(&["--param".into(), "value=string:hello".into()]).unwrap();
+
+        assert_eq!(params["value"].value, json!("string:hello"));
+    }
     #[test]
     fn quit_aliases_are_recognized() {
         for command in ["\\q", "\\quit", "\\exit"] {

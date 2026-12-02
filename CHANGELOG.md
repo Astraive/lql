@@ -21,6 +21,8 @@
 - Fix PostgreSQL `not matches` rendering to use the native negated regex operator once.
 
 
+- Derive advertised protocol targets from the canonical target definitions.
+
 ## [0.5.1] - 2026-08-27
 ### Fixed
 

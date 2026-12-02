@@ -149,6 +149,17 @@ fn arbitrary_percentiles_are_distinct_and_do_not_collide_with_groups() {
 }
 
 #[test]
+fn fractional_percentile_name_is_identifier_safe_and_referencable() {
+    let plan = render_query(
+        "from events | summarize percentile(duration_ms, 90.5) | sort percentile_90p5_duration_ms desc",
+        Target::DuckDB,
+    )
+    .unwrap();
+    assert!(plan.sql.contains("AS \"percentile_90p5_duration_ms\""));
+    assert!(plan.sql.contains("ORDER BY"));
+}
+
+#[test]
 fn sort_desc_limit() {
     let sql = compile_to_duckdb("from events | sort duration_ms desc | limit 20").unwrap();
     assert!(sql.contains("ORDER BY"));

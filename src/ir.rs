@@ -932,7 +932,12 @@ fn aggregate_name(func: &AggFunction, arg: Option<&TypedExpr>) -> String {
         AggFunction::Min => "min".to_string(),
         AggFunction::Max => "max".to_string(),
         AggFunction::Percentile(percentile) => {
-            format!("percentile_{}_{}", percentile, argument)
+            let percentile = if percentile.fract() == 0.0 {
+                format!("{percentile:.0}")
+            } else {
+                percentile.to_string().replace('.', "p")
+            };
+            format!("percentile_{percentile}_{argument}")
         }
         AggFunction::P50 => format!("p50_{argument}"),
         AggFunction::P95 => format!("p95_{argument}"),

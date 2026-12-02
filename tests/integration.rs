@@ -117,6 +117,8 @@ fn averages_report_target_and_input_aware_types() {
         ("float_metric", ValueType::Float),
         ("decimal_metric", ValueType::Decimal),
         ("to_float(status_code)", ValueType::Float),
+        ("status_code + float_metric", ValueType::Float),
+        ("float_metric + status_code", ValueType::Float),
     ] {
         let query = format!("from events | summarize avg({input})");
         for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
@@ -141,6 +143,22 @@ fn averages_report_target_and_input_aware_types() {
                 target == Target::PostgreSQL && input == "to_float(status_code)"
             );
         }
+    }
+    for (target, expected_type) in [
+        (Target::DuckDB, ValueType::Float),
+        (Target::ClickHouse, ValueType::Float),
+        (Target::PostgreSQL, ValueType::Decimal),
+    ] {
+        let plan = lql::render_query_with_options(
+            "from events | summarize avg(status_code / status_code)",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            schema.clone(),
+            QueryPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.output_schema[0].field_type, expected_type);
     }
 }
 

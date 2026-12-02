@@ -97,6 +97,18 @@ fn project_specific_fields() {
 }
 
 #[test]
+fn projected_expression_name_survives_following_stages() {
+    let plan = render_query(
+        "from events | project strlen(service) | sort strlen | where strlen > 3 | project strlen",
+        Target::DuckDB,
+    )
+    .unwrap();
+    assert!(plan.sql.contains("AS \"strlen\""));
+    assert!(plan.sql.contains("q.\"strlen\""));
+    assert_eq!(plan.output_schema[0].name, "strlen");
+}
+
+#[test]
 fn timeseries_5m() {
     let sql = compile_to_duckdb("from events | timeseries 5m").unwrap();
     assert!(sql.contains("time_bucket((5 * INTERVAL '1 minute')"));
@@ -268,6 +280,20 @@ fn nested_field_access_requires_declared_dynamic_root() {
 fn take_alias_emits_limit() {
     let sql = compile_to_duckdb("from events | take 7").unwrap();
     assert!(sql.contains("LIMIT 7"));
+}
+
+#[test]
+fn project_wildcard_preserves_wildcard_sql() {
+    let sql = compile_to_duckdb("from events | project *").unwrap();
+    assert!(sql.contains("SELECT * FROM"));
+    assert!(!sql.contains("AS \"*\""));
+}
+
+#[test]
+fn distinct_wildcard_preserves_wildcard_sql() {
+    let sql = compile_to_duckdb("from events | distinct *").unwrap();
+    assert!(sql.contains("SELECT DISTINCT * FROM"));
+    assert!(!sql.contains("AS \"*\""));
 }
 
 #[test]

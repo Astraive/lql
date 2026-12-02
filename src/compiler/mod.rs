@@ -68,7 +68,7 @@ fn render_relation(
             let table = quote_identifier(source, ctx.target);
             if physical_columns
                 .iter()
-                .any(|mapping| mapping.logical != mapping.physical)
+                .any(|mapping| mapping.logical != mapping.physical || mapping.storage == "raw")
             {
                 let values = columns
                     .iter()
@@ -878,5 +878,32 @@ mod tests {
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
         assert!(sql.contains("json_extract_string(\"raw\", '$.message') AS \"message\""));
+    }
+
+    #[test]
+    fn equal_name_raw_mapping_still_uses_schema_column_expression() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [{
+                        "name": "raw",
+                        "field_type": "string",
+                        "physical": {
+                            "column": "raw",
+                            "storage": "raw"
+                        }
+                    }]
+                }
+            }
+        });
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+        let pipeline = crate::parse("from events | project raw").unwrap();
+        let typed = crate::ir::analyze(&pipeline, &options).unwrap();
+        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+
+        assert!(sql.contains("json_extract_string(\"raw\", '$.raw') AS \"raw\""));
     }
 }

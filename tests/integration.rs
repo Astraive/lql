@@ -686,7 +686,7 @@ fn policy_query(
         Target::DuckDB,
         parameters,
         scope,
-        Schema::duckdb_default(),
+        Schema::default_for(Target::DuckDB),
         policy,
     )
 }

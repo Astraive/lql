@@ -89,11 +89,8 @@ fn duckdb_percentiles_render_value_before_quantile() {
         ("p99(duration_ms)", 0.99),
         ("percentile(duration_ms, 75)", 0.75),
     ] {
-        let plan = render_query(
-            &format!("from events | summarize {query}"),
-            Target::DuckDB,
-        )
-        .unwrap();
+        let plan =
+            render_query(&format!("from events | summarize {query}"), Target::DuckDB).unwrap();
         assert!(
             plan.sql.contains("quantile_cont(q.\"duration_ms\", ?)"),
             "{query}: {}",
@@ -101,9 +98,11 @@ fn duckdb_percentiles_render_value_before_quantile() {
         );
         assert_eq!(plan.parameters[0].value, serde_json::json!(percentile));
     }
-    assert!(compile_to_clickhouse("from events | summarize p95(duration_ms)")
-        .unwrap()
-        .contains("quantile(0.95)"));
+    assert!(
+        compile_to_clickhouse("from events | summarize p95(duration_ms)")
+            .unwrap()
+            .contains("quantile(0.95)")
+    );
 }
 
 #[test]

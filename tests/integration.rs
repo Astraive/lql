@@ -283,6 +283,20 @@ fn take_alias_emits_limit() {
 }
 
 #[test]
+fn project_wildcard_preserves_wildcard_sql() {
+    let sql = compile_to_duckdb("from events | project *").unwrap();
+    assert!(sql.contains("SELECT * FROM"));
+    assert!(!sql.contains("AS \"*\""));
+}
+
+#[test]
+fn distinct_wildcard_preserves_wildcard_sql() {
+    let sql = compile_to_duckdb("from events | distinct *").unwrap();
+    assert!(sql.contains("SELECT DISTINCT * FROM"));
+    assert!(!sql.contains("AS \"*\""));
+}
+
+#[test]
 fn distinct_projects_unique_values() {
     let sql = compile_to_duckdb("from events | distinct service").unwrap();
     assert!(sql.starts_with("SELECT DISTINCT"));

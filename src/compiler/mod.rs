@@ -95,11 +95,18 @@ fn render_relation(
                 .iter()
                 .zip(columns)
                 .map(|(expr, column)| {
-                    Ok(format!(
-                        "{} AS {}",
-                        render_expr(expr, ctx, "q")?,
-                        quote_identifier(&column.name, ctx.target)
-                    ))
+                    let rendered = render_expr(expr, ctx, "q")?;
+                    if matches!(expr.expr, Expr::Wildcard)
+                        || matches!(&expr.expr, Expr::Column(name) if name == "*")
+                    {
+                        Ok(rendered)
+                    } else {
+                        Ok(format!(
+                            "{} AS {}",
+                            rendered,
+                            quote_identifier(&column.name, ctx.target)
+                        ))
+                    }
                 })
                 .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
             Ok(format!(
@@ -118,11 +125,18 @@ fn render_relation(
                 .iter()
                 .zip(columns)
                 .map(|(expr, column)| {
-                    Ok(format!(
-                        "{} AS {}",
-                        render_expr(expr, ctx, "q")?,
-                        quote_identifier(&column.name, ctx.target)
-                    ))
+                    let rendered = render_expr(expr, ctx, "q")?;
+                    if matches!(expr.expr, Expr::Wildcard)
+                        || matches!(&expr.expr, Expr::Column(name) if name == "*")
+                    {
+                        Ok(rendered)
+                    } else {
+                        Ok(format!(
+                            "{} AS {}",
+                            rendered,
+                            quote_identifier(&column.name, ctx.target)
+                        ))
+                    }
                 })
                 .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
             Ok(format!(

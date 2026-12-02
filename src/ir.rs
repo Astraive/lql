@@ -1001,6 +1001,33 @@ mod policy_tests {
     }
 
     #[test]
+    fn project_alias_preserves_source_and_derived_field_policy() {
+        let mut options = AnalysisOptions::duckdb();
+        options.policy = QueryPolicy::from_value(&serde_json::json!({
+            "allowed_sources": ["events"],
+            "allowed_fields": ["duration_ms"]
+        }))
+        .expect("allowed-fields policy");
+        crate::analyze_source(
+            "from events | project magnitude = abs(duration_ms) | extend adjusted = magnitude + 1 | project magnitude, adjusted",
+            &options,
+        )
+        .expect("a derived projection alias remains visible to extend");
+
+        options.policy = QueryPolicy::from_value(&serde_json::json!({
+            "allowed_sources": ["events"],
+            "sensitive_fields": ["duration_ms"]
+        }))
+        .expect("sensitive-fields policy");
+        let error = crate::analyze_source(
+            "from events | project magnitude = abs(duration_ms)",
+            &options,
+        )
+        .expect_err("an alias must not bypass sensitive source-field checks");
+        assert!(error.to_string().contains("sensitive"));
+    }
+
+    #[test]
     fn policy_rejects_unknown_fields() {
         let error = QueryPolicy::from_value(&serde_json::json!({
             "allowed_sources": ["events"],

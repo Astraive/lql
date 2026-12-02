@@ -10,6 +10,7 @@
 - Validate protocol check parameters before applying default target behavior.
 - Relocate semantic diagnostics for custom render entry points to source spans.
 - Apply local endpoint defaults to IPv6 loopback DSNs.
+- Preserve wildcard projections in `project *` and `distinct *` without adding an alias.
 
 
 ## [0.5.1] - 2026-08-27
@@ -39,4 +40,3 @@
 
 - See the repository history for the previous compiler and client release.
 
-- Preserve wildcard projections in `project *` and `distinct *` without adding an alias.

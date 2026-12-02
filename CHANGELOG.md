@@ -11,7 +11,7 @@
 - Relocate semantic diagnostics for custom render entry points to source spans.
 - Apply local endpoint defaults to IPv6 loopback DSNs.
 - Preserve wildcard projections in `project *` and `distinct *` without adding an alias.
-- Add an explicit string parameter override and reject non-finite numeric parameters.
+- Add an explicit `--param-string name=value` override and reject non-finite numeric parameters.
 
 ## [0.5.1] - 2026-08-27
 ### Fixed

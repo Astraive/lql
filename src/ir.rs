@@ -606,6 +606,10 @@ fn validate_policy_expr(
     match expression {
         Expr::Alias { expr, .. } => validate_policy_expr(expr, policy, derived_fields)?,
         Expr::UnaryOp { expr, .. } => validate_policy_expr(expr, policy, derived_fields)?,
+        Expr::BinaryOp { left, right, .. } => {
+            validate_policy_expr(left, policy, derived_fields)?;
+            validate_policy_expr(right, policy, derived_fields)?;
+        }
         Expr::Function { args, .. } => {
             for argument in args {
                 validate_policy_expr(argument, policy, derived_fields)?;

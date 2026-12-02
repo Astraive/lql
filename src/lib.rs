@@ -127,8 +127,9 @@ pub fn render_query_with_options(
         policy,
         language_version: "0.1".to_string(),
     };
-    let typed = analyze_pipeline(&pipeline, &options)?;
-    compiler::render(&typed, target)
+    let typed = analyze_pipeline(&pipeline, &options)
+        .map_err(|bundle| relocate_diagnostics(input, bundle))?;
+    compiler::render(&typed, target).map_err(|bundle| relocate_diagnostics(input, bundle))
 }
 
 /// Apply the parameter, scope and policy pre-analysis transformations to a
@@ -417,12 +418,58 @@ fn parameter_literal(name: &str, value: &serde_json::Value) -> Result<Expr, Diag
     })
 }
 
+fn find_token_span(input: &str, token_spans: &[Span], needle: &str) -> Option<Span> {
+    if needle.is_empty() {
+        return None;
+    }
+
+    for (start_index, first) in token_spans.iter().enumerate() {
+        let mut matched = 0;
+        let mut previous_end = first.start;
+        for span in token_spans.iter().skip(start_index) {
+            if previous_end != first.start {
+                let gap = input.get(previous_end..span.start)?;
+                if !gap.bytes().all(|byte| byte.is_ascii_whitespace()) {
+                    break;
+                }
+            }
+            let token = input.get(span.start..span.end)?;
+            let remaining = needle.get(matched..)?;
+            if !remaining.starts_with(token) {
+                break;
+            }
+            matched += token.len();
+            if matched == needle.len() {
+                return Some(Span::new(first.start, span.end));
+            }
+            if matched > needle.len() {
+                break;
+            }
+            previous_end = span.end;
+        }
+    }
+    None
+}
+
 /// Map a semantic diagnostic's placeholder span onto real source bytes.
 ///
 /// Diagnostics produced by analysis do not yet carry spans from the AST, so
 /// this resolves the token named in the message against the original query.
 /// Diagnostics that already have a real span are left untouched.
 fn relocate_diagnostics(input: &str, mut bundle: DiagnosticBundle) -> DiagnosticBundle {
+    let token_spans = if bundle
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.primary_span == Some(Span::empty(0)))
+    {
+        lexer::Lexer::new(input)
+            .tokenize_with_spans()
+            .ok()
+            .map(|(_, spans)| spans)
+    } else {
+        None
+    };
+
     for diagnostic in &mut bundle.diagnostics {
         if diagnostic.primary_span != Some(Span::empty(0)) {
             continue;
@@ -442,8 +489,11 @@ fn relocate_diagnostics(input: &str, mut bundle: DiagnosticBundle) -> Diagnostic
             open + 1
         };
         let needle = &diagnostic.message[needle_start..close];
-        if let Some(start) = input.find(needle) {
-            diagnostic.primary_span = Some(Span::new(start, start + needle.len()).clamp_to(input));
+        if let Some(span) = token_spans
+            .as_deref()
+            .and_then(|spans| find_token_span(input, spans, needle))
+        {
+            diagnostic.primary_span = Some(span.clamp_to(input));
         }
     }
     bundle
@@ -702,5 +752,39 @@ mod tests {
             .primary_span
             .expect("parameter diagnostic must have a real span");
         assert_eq!(&input[span.start..span.end], "$id");
+    }
+
+    #[test]
+    fn custom_render_entry_points_relocate_semantic_diagnostics() {
+        let input = "# missing_field\nfrom events | where event_id = \"missing_field\" | project missing_field";
+        let expected_start = input.rfind("missing_field").unwrap();
+        let errors = [
+            render_query_with_options(
+                input,
+                Target::DuckDB,
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+                Schema::loza_v1(Target::DuckDB),
+                QueryPolicy::default(),
+            )
+            .unwrap_err(),
+            render_query_with_parameters(input, Target::DuckDB, &serde_json::Value::Null)
+                .unwrap_err(),
+            render_query_with_context(
+                input,
+                Target::DuckDB,
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+            )
+            .unwrap_err(),
+        ];
+        for error in errors {
+            let span = error.diagnostics[0]
+                .primary_span
+                .expect("semantic diagnostic must have a source span");
+            assert_eq!(span.start, expected_start);
+            assert_eq!(span.end, expected_start + "missing_field".len());
+            assert_eq!(&input[span.start..span.end], "missing_field");
+        }
     }
 }

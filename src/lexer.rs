@@ -1,5 +1,5 @@
 use crate::ast::{Duration, DurationUnit};
-use crate::error::LqlError;
+use crate::error::{LqlError, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -99,6 +99,7 @@ impl std::fmt::Display for Token {
 pub struct Lexer {
     input: Vec<char>,
     byte_offsets: Vec<usize>,
+    input_byte_len: usize,
     pos: usize,
 }
 
@@ -107,6 +108,7 @@ impl Lexer {
         Self {
             input: input.chars().collect(),
             byte_offsets: input.char_indices().map(|(offset, _)| offset).collect(),
+            input_byte_len: input.len(),
             pos: 0,
         }
     }
@@ -115,16 +117,31 @@ impl Lexer {
         self.byte_offsets
             .get(self.pos)
             .copied()
-            .unwrap_or_else(|| self.byte_offsets.last().copied().unwrap_or(0))
+            .unwrap_or(self.input_byte_len)
     }
 
     pub fn tokenize(&mut self) -> Result<Vec<Token>, LqlError> {
+        self.tokenize_internal(false).map(|(tokens, _)| tokens)
+    }
+
+    pub(crate) fn tokenize_with_spans(&mut self) -> Result<(Vec<Token>, Vec<Span>), LqlError> {
+        self.tokenize_internal(true)
+            .map(|(tokens, spans)| (tokens, spans.unwrap_or_default()))
+    }
+
+    fn tokenize_internal(
+        &mut self,
+        with_spans: bool,
+    ) -> Result<(Vec<Token>, Option<Vec<Span>>), LqlError> {
         let mut tokens = Vec::new();
+        let mut token_spans = with_spans.then(Vec::new);
         while self.pos < self.input.len() {
             self.skip_whitespace();
             if self.pos >= self.input.len() {
                 break;
             }
+            let token_start = self.byte_pos();
+            let token_count = tokens.len();
             let ch = self.input[self.pos];
             match ch {
                 '$' => {
@@ -259,8 +276,13 @@ impl Lexer {
                     });
                 }
             }
+            if tokens.len() != token_count {
+                if let Some(spans) = token_spans.as_mut() {
+                    spans.push(Span::new(token_start, self.byte_pos()));
+                }
+            }
         }
-        Ok(tokens)
+        Ok((tokens, token_spans))
     }
 
     fn skip_whitespace(&mut self) {

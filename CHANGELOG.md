@@ -8,6 +8,7 @@
 - Remove unused private SQL helpers and format the affected compiler and CLI sources.
 - Use only canonical schema fields in the large-query benchmark smoke check.
 - Validate protocol check parameters before applying default target behavior.
+- Relocate semantic diagnostics for custom render entry points to source spans.
 
 ## [0.5.1] - 2026-08-27
 ### Fixed

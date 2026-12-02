@@ -310,6 +310,7 @@ fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String
 
 fn collect_expr_parameters(expr: &Expr, used: &mut HashSet<String>) {
     match expr {
+        Expr::Alias { expr, .. } => collect_expr_parameters(expr, used),
         Expr::Parameter(name) => {
             used.insert(name.clone());
         }
@@ -342,6 +343,7 @@ fn collect_expr_parameters(expr: &Expr, used: &mut HashSet<String>) {
 
 fn bind_expr(expr: &mut Expr, parameters: &serde_json::Value) -> Result<(), DiagnosticBundle> {
     match expr {
+        Expr::Alias { expr, .. } => bind_expr(expr, parameters)?,
         Expr::Parameter(name) => {
             let Some(value) = parameters.get(name.as_str()) else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(

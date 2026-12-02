@@ -372,6 +372,7 @@ fn render_expr(
     alias: &str,
 ) -> Result<String, DiagnosticBundle> {
     match &expr.expr {
+        Expr::Alias { expr, .. } => render_expr(&typed_child(expr), ctx, alias),
         Expr::Column(name) => Ok(if name == "*" {
             "*".to_string()
         } else {

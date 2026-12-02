@@ -235,6 +235,29 @@ fn extend_replaces_existing_columns_and_keeps_new_columns_downstream() {
 }
 
 #[test]
+fn extend_resolves_and_replaces_computed_projection_alias() {
+    let plan = render_query(
+        "from events | project magnitude = abs(duration_ms) | extend adjusted = magnitude + 1 | extend magnitude = adjusted + 1 | where magnitude > 2 | project magnitude, adjusted",
+        Target::DuckDB,
+    )
+    .unwrap();
+
+    assert!(plan.sql.contains("ABS(q.\"duration_ms\") AS \"magnitude\""));
+    assert!(plan.sql.contains("(q.\"magnitude\" + ?) AS \"adjusted\""));
+    assert!(plan.sql.contains("(q.\"adjusted\" + ?) AS \"magnitude\""));
+    assert!(plan.sql.contains("WHERE (q.\"magnitude\" > ?)"));
+    assert_eq!(
+        plan.output_schema
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>(),
+        ["magnitude", "adjusted"]
+    );
+    assert_eq!(plan.output_schema[0].field_type, ValueType::Int);
+    assert_eq!(plan.output_schema[1].field_type, ValueType::Int);
+}
+
+#[test]
 fn timeseries_5m() {
     let sql = compile_to_duckdb("from events | timeseries 5m").unwrap();
     assert!(sql.contains("time_bucket((5 * INTERVAL '1 minute')"));

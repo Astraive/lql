@@ -339,21 +339,20 @@ pub fn analyze(
             Statement::Project(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target))
+                    .map(|expr| type_expr(expr, &columns, options.target))
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut projected = Vec::new();
-                for expr in &typed {
-                    let name = expr
-                        .symbol
-                        .clone()
-                        .unwrap_or_else(|| expression_name(&expr.expr));
-                    projected.push(TypedColumn {
-                        name,
+                let projected = typed
+                    .iter()
+                    .map(|expr| TypedColumn {
+                        name: expr
+                            .symbol
+                            .clone()
+                            .unwrap_or_else(|| expression_name(&expr.expr)),
                         field_type: expr.field_type.clone(),
                         nullable: expr.nullable,
                         origin: "project".to_string(),
-                    });
-                }
+                    })
+                    .collect::<Vec<_>>();
                 columns = projected.clone();
                 RelationNode::Project {
                     input: Box::new(root),
@@ -605,10 +604,7 @@ fn validate_policy_expr(
         return Ok(());
     }
     match expression {
-        Expr::BinaryOp { left, right, .. } => {
-            validate_policy_expr(left, policy, derived_fields)?;
-            validate_policy_expr(right, policy, derived_fields)?;
-        }
+        Expr::Alias { expr, .. } => validate_policy_expr(expr, policy, derived_fields)?,
         Expr::UnaryOp { expr, .. } => validate_policy_expr(expr, policy, derived_fields)?,
         Expr::Function { args, .. } => {
             for argument in args {
@@ -704,6 +700,11 @@ fn type_expr(
         )))
     };
     match expr {
+        Expr::Alias { name, expr } => {
+            let mut typed = type_expr(expr, columns, target)?;
+            typed.symbol = Some(name.clone());
+            Ok(typed)
+        }
         Expr::Column(name) => {
             if let Some(column) = columns.iter().find(|c| c.name == *name) {
                 return Ok(TypedExpr {
@@ -929,6 +930,7 @@ fn type_error(message: &str) -> DiagnosticBundle {
 }
 fn expression_name(expr: &Expr) -> String {
     match expr {
+        Expr::Alias { name, .. } => name.clone(),
         Expr::Column(name) => name.clone(),
         Expr::Function { name, .. } => name.clone(),
         _ => "expression".to_string(),

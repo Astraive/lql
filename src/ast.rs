@@ -76,6 +76,10 @@ pub enum Expr {
         high: Box<Expr>,
         negated: bool,
     },
+    Alias {
+        name: String,
+        expr: Box<Expr>,
+    },
     Wildcard,
 }
 

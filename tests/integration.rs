@@ -106,6 +106,60 @@ fn duckdb_percentiles_render_value_before_quantile() {
 }
 
 #[test]
+fn unaliased_aggregates_on_the_same_field_get_distinct_names() {
+    let percentiles = render_query(
+        "from events | summarize p50(duration_ms), p95(duration_ms)",
+        Target::DuckDB,
+    )
+    .unwrap();
+    assert!(percentiles.sql.contains("AS \"p50_duration_ms\""));
+    assert!(percentiles.sql.contains("AS \"p95_duration_ms\""));
+
+    let endpoints = render_query(
+        "from events | summarize first(service), last(service)",
+        Target::DuckDB,
+    )
+    .unwrap();
+    assert!(endpoints.sql.contains("AS \"first_service\""));
+    assert!(endpoints.sql.contains("AS \"last_service\""));
+
+    assert!(render_query(
+        "from events | summarize first_service = first(service), first_service = last(service)",
+        Target::DuckDB,
+    )
+    .is_err());
+}
+
+#[test]
+fn arbitrary_percentiles_are_distinct_and_do_not_collide_with_groups() {
+    let plan = render_query(
+        "from events | extend p95_duration_ms = duration_ms | summarize percentile(duration_ms, 90), percentile(duration_ms, 99) by p95_duration_ms",
+        Target::DuckDB,
+    )
+    .unwrap();
+    assert!(plan.sql.contains("AS \"percentile_90_duration_ms\""));
+    assert!(plan.sql.contains("AS \"percentile_99_duration_ms\""));
+    assert!(plan.sql.contains("AS \"p95_duration_ms\""));
+
+    assert!(render_query(
+        "from events | extend p95_duration_ms = duration_ms | summarize p95(duration_ms) by p95_duration_ms",
+        Target::DuckDB,
+    )
+    .is_err());
+}
+
+#[test]
+fn fractional_percentile_name_is_identifier_safe_and_referencable() {
+    let plan = render_query(
+        "from events | summarize percentile(duration_ms, 90.5) | sort percentile_90p5_duration_ms desc",
+        Target::DuckDB,
+    )
+    .unwrap();
+    assert!(plan.sql.contains("AS \"percentile_90p5_duration_ms\""));
+    assert!(plan.sql.contains("ORDER BY"));
+}
+
+#[test]
 fn sort_desc_limit() {
     let sql = compile_to_duckdb("from events | sort duration_ms desc | limit 20").unwrap();
     assert!(sql.contains("ORDER BY"));
@@ -890,6 +944,117 @@ fn policy_compile_rejects_fields_outside_allowlist() {
         error.to_string().contains("not allowed by policy"),
         "{error}"
     );
+}
+
+#[test]
+fn policy_allows_derived_summarize_outputs_but_not_unallowed_sources() {
+    let policy = QueryPolicy {
+        allowed_fields: vec!["duration_ms".to_string()],
+        ..QueryPolicy::default()
+    };
+    let sql = policy_query(
+        "from events | summarize total = sum(duration_ms) | where total > 1 | project total",
+        policy.clone(),
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+    )
+    .unwrap();
+    assert!(sql.contains("\"total\""));
+
+    let error = policy_query(
+        "from events | where service = \"api\" | summarize total = sum(duration_ms)",
+        policy,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("not allowed by policy"),
+        "{error}"
+    );
+}
+
+#[test]
+fn custom_source_synthetic_columns_obey_field_policies() {
+    let mut schema = Schema::default_for(Target::DuckDB);
+    schema.source = "audit".to_string();
+    schema.table = "audit".to_string();
+    let compile = |query: &str, policy| {
+        compile_with_policy(
+            query,
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            schema.clone(),
+            policy,
+        )
+    };
+    let allowlisted = QueryPolicy {
+        allowed_sources: vec!["audit".to_string()],
+        allowed_fields: vec!["service".to_string()],
+        ..QueryPolicy::default()
+    };
+
+    for field in ["ts", "raw"] {
+        let error = compile(
+            &format!("from audit | project {field}"),
+            allowlisted.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not allowed by policy"),
+            "{field}: {error}"
+        );
+    }
+
+    let sensitive = QueryPolicy {
+        allowed_sources: vec!["audit".to_string()],
+        sensitive_fields: vec!["raw".to_string()],
+        ..QueryPolicy::default()
+    };
+    let error = compile("from audit | project raw", sensitive).unwrap_err();
+    assert!(error.to_string().contains("sensitive"), "{error}");
+}
+
+#[test]
+fn custom_source_names_do_not_collide_with_derived_provenance() {
+    let mut schema = Schema::default_for(Target::DuckDB);
+    schema.source = "aggregate".to_string();
+    schema.table = "aggregate".to_string();
+    let aggregate_policy = QueryPolicy {
+        allowed_sources: vec!["aggregate".to_string()],
+        allowed_fields: vec!["duration_ms".to_string()],
+        ..QueryPolicy::default()
+    };
+    let aggregate_sql = compile_with_policy(
+        "from aggregate | summarize total = sum(duration_ms) | where total > 1 | project total",
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema,
+        aggregate_policy,
+    )
+    .unwrap();
+    assert!(aggregate_sql.contains("\"total\""));
+
+    let mut schema = Schema::default_for(Target::DuckDB);
+    schema.source = "group".to_string();
+    schema.table = "group".to_string();
+    let group_policy = QueryPolicy {
+        allowed_sources: vec!["group".to_string()],
+        allowed_fields: vec!["service".to_string()],
+        ..QueryPolicy::default()
+    };
+    let group_sql = compile_with_policy(
+        "from group | extend grouped_service = service | summarize count() by grouped_service | where grouped_service = \"api\" | project grouped_service",
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema,
+        group_policy,
+    )
+    .unwrap();
+    assert!(group_sql.contains("\"grouped_service\""));
 }
 
 #[test]

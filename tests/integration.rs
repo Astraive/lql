@@ -131,6 +131,24 @@ fn unaliased_aggregates_on_the_same_field_get_distinct_names() {
 }
 
 #[test]
+fn arbitrary_percentiles_are_distinct_and_do_not_collide_with_groups() {
+    let plan = render_query(
+        "from events | extend p95_duration_ms = duration_ms | summarize percentile(duration_ms, 90), percentile(duration_ms, 99) by p95_duration_ms",
+        Target::DuckDB,
+    )
+    .unwrap();
+    assert!(plan.sql.contains("AS \"percentile_90_duration_ms\""));
+    assert!(plan.sql.contains("AS \"percentile_99_duration_ms\""));
+    assert!(plan.sql.contains("AS \"p95_duration_ms\""));
+
+    assert!(render_query(
+        "from events | extend p95_duration_ms = duration_ms | summarize p95(duration_ms) by p95_duration_ms",
+        Target::DuckDB,
+    )
+    .is_err());
+}
+
+#[test]
 fn sort_desc_limit() {
     let sql = compile_to_duckdb("from events | sort duration_ms desc | limit 20").unwrap();
     assert!(sql.contains("ORDER BY"));
@@ -906,6 +924,34 @@ fn policy_compile_rejects_fields_outside_allowlist() {
     };
     let error = policy_query(
         "from events | project duration_ms",
+        policy,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("not allowed by policy"),
+        "{error}"
+    );
+}
+
+#[test]
+fn policy_allows_derived_summarize_outputs_but_not_unallowed_sources() {
+    let policy = QueryPolicy {
+        allowed_fields: vec!["duration_ms".to_string()],
+        ..QueryPolicy::default()
+    };
+    let sql = policy_query(
+        "from events | summarize total = sum(duration_ms) | where total > 1 | project total",
+        policy.clone(),
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+    )
+    .unwrap();
+    assert!(sql.contains("\"total\""));
+
+    let error = policy_query(
+        "from events | where service = \"api\" | summarize total = sum(duration_ms)",
         policy,
         &serde_json::Value::Null,
         &serde_json::Value::Null,

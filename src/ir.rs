@@ -286,7 +286,6 @@ pub fn analyze(
         )));
     }
     let mut columns = schema_columns(&options.schema);
-    validate_policy_fields(pipeline, &options.policy)?;
     let physical_columns = columns
         .iter()
         .filter_map(|column| {
@@ -307,6 +306,7 @@ pub fn analyze(
         physical_columns,
     };
     for statement in pipeline.statements.iter().skip(1) {
+        validate_policy_fields(statement, &columns, source_name, &options.policy)?;
         root = match statement {
             Statement::Where(expr) => {
                 let typed = type_expr(expr, &columns, options.target)?;
@@ -396,7 +396,10 @@ pub fn analyze(
                     })
                     .collect::<Vec<_>>();
                 let mut typed_aggs = Vec::new();
-                let mut seen = HashMap::new();
+                let mut seen = output
+                    .iter()
+                    .map(|column| (column.name.clone(), ()))
+                    .collect::<HashMap<_, _>>();
                 for agg in aggregations {
                     let arg = agg
                         .arg
@@ -526,35 +529,47 @@ pub fn analyze(
     })
 }
 fn validate_policy_fields(
-    pipeline: &Pipeline,
+    statement: &Statement,
+    columns: &[TypedColumn],
+    source_name: &str,
     policy: &QueryPolicy,
 ) -> Result<(), DiagnosticBundle> {
-    for statement in &pipeline.statements {
-        let expressions: Vec<&Expr> = match statement {
-            Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
-            Statement::SortBy { keys } => keys.iter().map(|(expr, _)| expr).collect(),
-            Statement::Summarize { aggregations, by } => aggregations
-                .iter()
-                .filter_map(|aggregation| aggregation.arg.as_ref())
-                .chain(by.iter())
-                .collect(),
-            Statement::Distinct(exprs) | Statement::Project(exprs) => exprs.iter().collect(),
-            Statement::Extend { expr, .. } => vec![expr],
-            Statement::Top { by, .. } => by.iter().collect(),
-            Statement::From(_)
-            | Statement::Limit(_)
-            | Statement::Offset(_)
-            | Statement::Timeseries { .. } => Vec::new(),
-        };
-        for expression in expressions {
-            validate_policy_expr(expression, policy)?;
-        }
+    let derived_fields = columns
+        .iter()
+        .filter(|column| column.origin != source_name)
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    let expressions: Vec<&Expr> = match statement {
+        Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
+        Statement::SortBy { keys } => keys.iter().map(|(expr, _)| expr).collect(),
+        Statement::Summarize { aggregations, by } => aggregations
+            .iter()
+            .filter_map(|aggregation| aggregation.arg.as_ref())
+            .chain(by.iter())
+            .collect(),
+        Statement::Distinct(exprs) | Statement::Project(exprs) => exprs.iter().collect(),
+        Statement::Extend { expr, .. } => vec![expr],
+        Statement::Top { by, .. } => by.iter().collect(),
+        Statement::From(_)
+        | Statement::Limit(_)
+        | Statement::Offset(_)
+        | Statement::Timeseries { .. } => Vec::new(),
+    };
+    for expression in expressions {
+        validate_policy_expr(expression, policy, &derived_fields)?;
     }
     Ok(())
 }
 
-fn validate_policy_expr(expression: &Expr, policy: &QueryPolicy) -> Result<(), DiagnosticBundle> {
+fn validate_policy_expr(
+    expression: &Expr,
+    policy: &QueryPolicy,
+    derived_fields: &[&str],
+) -> Result<(), DiagnosticBundle> {
     if let Expr::Column(name) = expression {
+        if derived_fields.contains(&name.as_str()) {
+            return Ok(());
+        }
         if policy.sensitive_fields.iter().any(|field| field == name) {
             return Err(DiagnosticBundle::one(Diagnostic::error(
                 "LQL120",
@@ -578,27 +593,27 @@ fn validate_policy_expr(expression: &Expr, policy: &QueryPolicy) -> Result<(), D
     }
     match expression {
         Expr::BinaryOp { left, right, .. } => {
-            validate_policy_expr(left, policy)?;
-            validate_policy_expr(right, policy)?;
+            validate_policy_expr(left, policy, derived_fields)?;
+            validate_policy_expr(right, policy, derived_fields)?;
         }
-        Expr::UnaryOp { expr, .. } => validate_policy_expr(expr, policy)?,
+        Expr::UnaryOp { expr, .. } => validate_policy_expr(expr, policy, derived_fields)?,
         Expr::Function { args, .. } => {
             for argument in args {
-                validate_policy_expr(argument, policy)?;
+                validate_policy_expr(argument, policy, derived_fields)?;
             }
         }
         Expr::InList { expr, values, .. } => {
-            validate_policy_expr(expr, policy)?;
+            validate_policy_expr(expr, policy, derived_fields)?;
             for value in values {
-                validate_policy_expr(value, policy)?;
+                validate_policy_expr(value, policy, derived_fields)?;
             }
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_policy_expr(expr, policy)?;
-            validate_policy_expr(low, policy)?;
-            validate_policy_expr(high, policy)?;
+            validate_policy_expr(expr, policy, derived_fields)?;
+            validate_policy_expr(low, policy, derived_fields)?;
+            validate_policy_expr(high, policy, derived_fields)?;
         }
         Expr::Wildcard => {
             if !policy.allowed_fields.is_empty() || !policy.sensitive_fields.is_empty() {
@@ -907,34 +922,24 @@ fn expression_name(expr: &Expr) -> String {
     }
 }
 fn aggregate_name(func: &AggFunction, arg: Option<&TypedExpr>) -> String {
+    let argument = arg
+        .map(|a| expression_name(&a.expr))
+        .unwrap_or_else(|| "aggregate".to_string());
     match func {
         AggFunction::Count => "count".to_string(),
         AggFunction::Sum => "sum".to_string(),
         AggFunction::Avg => "avg".to_string(),
         AggFunction::Min => "min".to_string(),
         AggFunction::Max => "max".to_string(),
-        _ => {
-            let function = match func {
-                AggFunction::P50 => "p50",
-                AggFunction::P95 => "p95",
-                AggFunction::P99 => "p99",
-                AggFunction::Percentile(_) => "percentile",
-                AggFunction::DCount => "dcount",
-                AggFunction::First => "first",
-                AggFunction::Last => "last",
-                AggFunction::Count
-                | AggFunction::Sum
-                | AggFunction::Avg
-                | AggFunction::Min
-                | AggFunction::Max => unreachable!(),
-            };
-            format!(
-                "{}_{}",
-                function,
-                arg.map(|a| expression_name(&a.expr))
-                    .unwrap_or_else(|| "aggregate".to_string())
-            )
+        AggFunction::Percentile(percentile) => {
+            format!("percentile_{}_{}", percentile, argument)
         }
+        AggFunction::P50 => format!("p50_{argument}"),
+        AggFunction::P95 => format!("p95_{argument}"),
+        AggFunction::P99 => format!("p99_{argument}"),
+        AggFunction::DCount => format!("dcount_{argument}"),
+        AggFunction::First => format!("first_{argument}"),
+        AggFunction::Last => format!("last_{argument}"),
     }
 }
 fn aggregate_type(

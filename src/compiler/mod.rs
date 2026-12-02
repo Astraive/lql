@@ -66,19 +66,36 @@ fn render_relation(
             physical_columns,
         } => {
             let table = quote_identifier(source, ctx.target);
-            if physical_columns.iter().any(|(logical, physical)| logical != physical) {
+            if physical_columns
+                .iter()
+                .any(|mapping| mapping.logical != mapping.physical)
+            {
                 let values = columns
                     .iter()
                     .map(|column| {
-                        let physical = physical_columns
+                        let mapping = physical_columns
                             .iter()
-                            .find(|(logical, _)| logical == &column.name)
-                            .map(|(_, physical)| physical.as_str())
-                            .unwrap_or(&column.name);
+                            .find(|mapping| mapping.logical == column.name);
+                        let expression = match mapping {
+                            Some(mapping) if mapping.storage == "raw" => mapping
+                                .expression
+                                .as_deref()
+                                .expect("raw mapping has a schema expression")
+                                .to_string(),
+                            Some(mapping) => format!(
+                                "{}.{}",
+                                table,
+                                quote_identifier(&mapping.physical, ctx.target)
+                            ),
+                            None => format!(
+                                "{}.{}",
+                                table,
+                                quote_identifier(&column.name, ctx.target)
+                            ),
+                        };
                         format!(
-                            "{}.{} AS {}",
-                            table,
-                            quote_identifier(physical, ctx.target),
+                            "{} AS {}",
+                            expression,
                             quote_identifier(&column.name, ctx.target)
                         )
                     })
@@ -850,5 +867,16 @@ mod tests {
             language_version: "0.1".to_string(),
         };
         assert_eq!(inline_parameters(&plan), "SELECT '?' , '$1' , 'SENTINEL'");
+    }
+
+    #[test]
+    fn bundled_raw_message_mapping_extracts_json_field() {
+        let pipeline = crate::parse("from events | project message").unwrap();
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
+        let typed = crate::ir::analyze(&pipeline, &options).unwrap();
+        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+
+        assert!(sql.contains("json_extract_string(\"raw\", '$.message') AS \"message\""));
     }
 }

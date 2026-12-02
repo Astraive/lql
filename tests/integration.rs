@@ -429,7 +429,7 @@ fn postgres_regex_match_and_not_match_use_single_negation() {
 
     let sql = compile_to_postgres(r#"from events | where message not matches "^timeout""#).unwrap();
     assert!(sql.contains("!~"));
-    assert!(sql.contains("'^timeout'"));
+    assert!(!sql.contains("NOT"));
 }
 
 #[test]

@@ -20,6 +20,7 @@
 
 - Fix PostgreSQL `not matches` rendering to use the native negated regex operator once.
 
+- Infer `strlen` results as integers so they support numeric expressions.
 
 - Derive advertised protocol targets from the canonical target definitions.
 

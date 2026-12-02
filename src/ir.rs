@@ -649,7 +649,7 @@ fn schema_columns(schema: &Schema) -> Vec<TypedColumn> {
                 name: name.to_string(),
                 field_type: ty,
                 nullable: true,
-                origin: "events".to_string(),
+                origin: schema.source.clone(),
             });
         }
     }

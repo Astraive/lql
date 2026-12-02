@@ -964,6 +964,48 @@ fn policy_allows_derived_summarize_outputs_but_not_unallowed_sources() {
 }
 
 #[test]
+fn custom_source_synthetic_columns_obey_field_policies() {
+    let mut schema = Schema::default_for(Target::DuckDB);
+    schema.source = "audit".to_string();
+    schema.table = "audit".to_string();
+    let compile = |query: &str, policy| {
+        compile_with_policy(
+            query,
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            schema.clone(),
+            policy,
+        )
+    };
+    let allowlisted = QueryPolicy {
+        allowed_sources: vec!["audit".to_string()],
+        allowed_fields: vec!["service".to_string()],
+        ..QueryPolicy::default()
+    };
+
+    for field in ["ts", "raw"] {
+        let error = compile(
+            &format!("from audit | project {field}"),
+            allowlisted.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not allowed by policy"),
+            "{field}: {error}"
+        );
+    }
+
+    let sensitive = QueryPolicy {
+        allowed_sources: vec!["audit".to_string()],
+        sensitive_fields: vec!["raw".to_string()],
+        ..QueryPolicy::default()
+    };
+    let error = compile("from audit | project raw", sensitive).unwrap_err();
+    assert!(error.to_string().contains("sensitive"), "{error}");
+}
+
+#[test]
 fn policy_compile_enforces_allowed_sources() {
     let policy = QueryPolicy {
         allowed_sources: vec!["traces".to_string()],

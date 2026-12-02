@@ -87,11 +87,9 @@ fn render_relation(
                                 table,
                                 quote_identifier(&mapping.physical, ctx.target)
                             ),
-                            None => format!(
-                                "{}.{}",
-                                table,
-                                quote_identifier(&column.name, ctx.target)
-                            ),
+                            None => {
+                                format!("{}.{}", table, quote_identifier(&column.name, ctx.target))
+                            }
                         };
                         format!(
                             "{} AS {}",

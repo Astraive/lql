@@ -500,7 +500,7 @@ mod tests {
         assert!(response["result"]["plan"]["sql"]
             .as_str()
             .unwrap()
-            .contains("\"audit\""));
+            .contains("\"audit_rows\""));
     }
 
     fn check_response(id: u32, target: &str) -> Value {

@@ -42,6 +42,14 @@ impl ValueType {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalColumn {
+    pub logical: String,
+    pub physical: String,
+    pub storage: String,
+    pub expression: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypedColumn {
     pub name: String,
     pub field_type: ValueType,
@@ -63,6 +71,7 @@ pub enum RelationNode {
     Scan {
         source: String,
         columns: Vec<TypedColumn>,
+        physical_columns: Vec<PhysicalColumn>,
     },
     Filter {
         input: Box<RelationNode>,
@@ -278,9 +287,24 @@ pub fn analyze(
     }
     let mut columns = schema_columns(&options.schema);
     validate_policy_fields(pipeline, &options.policy)?;
+    let physical_columns = columns
+        .iter()
+        .filter_map(|column| {
+            let physical = options.schema.physical_column(&column.name)?;
+            let storage = options.schema.physical_storage(&column.name)?;
+            Some(PhysicalColumn {
+                logical: column.name.clone(),
+                physical: physical.to_string(),
+                storage: storage.to_string(),
+                expression: (storage == "raw")
+                    .then(|| options.schema.column_expr(&column.name, options.target)),
+            })
+        })
+        .collect();
     let mut root = RelationNode::Scan {
-        source: source_name.to_string(),
+        source: options.schema.table.clone(),
         columns: columns.clone(),
+        physical_columns,
     };
     for statement in pipeline.statements.iter().skip(1) {
         root = match statement {

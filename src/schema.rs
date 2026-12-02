@@ -40,6 +40,20 @@ pub struct Schema {
 }
 
 impl Schema {
+    /// Physical storage column for a logical field, if explicitly mapped.
+    pub fn physical_column(&self, logical: &str) -> Option<&str> {
+        self.physical_columns
+            .get(logical)
+            .map(|(physical, _)| physical.as_str())
+    }
+
+    /// Storage mode for an explicitly mapped logical field.
+    pub fn physical_storage(&self, logical: &str) -> Option<&str> {
+        self.physical_columns
+            .get(logical)
+            .map(|(_, storage)| storage.as_str())
+    }
+
     /// Create the default DuckDB schema (used by the collector).
     pub fn duckdb_default() -> Self {
         let mut columns = HashMap::new();

@@ -18,6 +18,9 @@
 - Render ClickHouse grouping clauses with their expressions instead of positional ordinals.
 - Render DuckDB percentile aggregates with the value argument before the quantile.
 
+- Fix PostgreSQL `not matches` rendering to use the native negated regex operator once.
+
+
 ## [0.5.1] - 2026-08-27
 ### Fixed
 

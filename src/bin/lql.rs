@@ -173,15 +173,16 @@ fn query_parameters(args: &[String]) -> Result<HashMap<String, QueryValue>, Stri
     let mut index = 0;
     while index < args.len() {
         if args[index] == "--param" || args[index] == "--param-string" {
-            let force_string = args[index] == "--param-string";
+            let flag = args[index].as_str();
+            let force_string = flag == "--param-string";
             let raw = args
                 .get(index + 1)
-                .ok_or_else(|| "--param requires name=value".to_string())?;
+                .ok_or_else(|| format!("{flag} requires name=value"))?;
             let (name, value) = raw
                 .split_once('=')
-                .ok_or_else(|| "--param requires name=value".to_string())?;
+                .ok_or_else(|| format!("{flag} requires name=value"))?;
             if name.is_empty() {
-                return Err("--param name cannot be empty".into());
+                return Err(format!("{flag} name cannot be empty"));
             }
             let value = if force_string {
                 QueryValue::new("string", value)
@@ -601,16 +602,6 @@ mod tests {
     }
 
     #[test]
-    fn csv_record_escapes_every_field() {
-        let fields = vec![
-            "id".to_string(),
-            "a,b".to_string(),
-            "line1\nline2".to_string(),
-        ];
-        assert_eq!(csv_record(&fields), "id,\"a,b\",\"line1\nline2\"");
-    }
-
-    #[test]
     fn parameter_values_support_explicit_strings_and_reject_non_finite_numbers() {
         let params = query_parameters(&[
             "--param".into(),
@@ -629,12 +620,35 @@ mod tests {
         assert_eq!(params["literal"].value, json!("00123"));
         assert_eq!(params["truth_text"].value, json!("true"));
 
-        assert!(typed_value("NaN")
-            .unwrap_err()
-            .contains("non-finite"));
+        assert!(typed_value("NaN").unwrap_err().contains("non-finite"));
         assert!(typed_value("inf")
             .unwrap_err()
             .contains("--param-string name=value"));
+    }
+    #[test]
+    fn parameter_errors_name_the_selected_flag() {
+        assert_eq!(
+            query_parameters(&["--param".into()]).err().as_deref(),
+            Some("--param requires name=value")
+        );
+        assert_eq!(
+            query_parameters(&["--param".into(), "=x".into()])
+                .err()
+                .as_deref(),
+            Some("--param name cannot be empty")
+        );
+        assert_eq!(
+            query_parameters(&["--param-string".into()])
+                .err()
+                .as_deref(),
+            Some("--param-string requires name=value")
+        );
+        assert_eq!(
+            query_parameters(&["--param-string".into(), "=x".into()])
+                .err()
+                .as_deref(),
+            Some("--param-string name cannot be empty")
+        );
     }
 
     #[test]

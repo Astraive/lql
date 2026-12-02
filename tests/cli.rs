@@ -267,9 +267,9 @@ fn shell_submits_one_complete_multiline_query_with_internal_semicolons() {
         .expect("LQL CLI should start");
     {
         let stdin = child.stdin.as_mut().unwrap();
-        write!(
+        writeln!(
             stdin,
-            "from events | where message = \"line one;\nline two\";\n\\q\n"
+            "from events | where message = \"line one;\nline two\";\n\\q"
         )
         .unwrap();
     }
@@ -285,10 +285,10 @@ fn shell_submits_one_complete_multiline_query_with_internal_semicolons() {
 
 #[test]
 fn shell_ignores_comment_semicolons_and_strips_trailing_comments_once() {
-    for (query, expected) in [
+    for (query, expected_query) in [
         (
             "from events # comment;\n| project service;\n",
-            "| project service",
+            "from events # comment;\n| project service",
         ),
         ("from events; # trailing comment\n", "from events"),
     ] {
@@ -303,14 +303,20 @@ fn shell_ignores_comment_semicolons_and_strips_trailing_comments_once() {
             .expect("LQL CLI should start");
         {
             let stdin = child.stdin.as_mut().unwrap();
-            write!(stdin, "{query}\\q\n").unwrap();
+            writeln!(stdin, "{query}\\q").unwrap();
         }
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         let request = requests
             .recv_timeout(Duration::from_secs(5))
             .expect("collector should receive the complete query");
-        assert!(request.contains(expected), "{request}");
+        let request_body = request
+            .split("\r\n\r\n")
+            .nth(1)
+            .expect("collector request should include a body");
+        let payload: serde_json::Value =
+            serde_json::from_str(request_body).expect("collector body should be JSON");
+        assert_eq!(payload["query"], expected_query);
         assert!(
             requests.try_recv().is_err(),
             "shell should submit exactly one request for {query:?}"

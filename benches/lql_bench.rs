@@ -323,9 +323,15 @@ fn bench_large_query(c: &mut Criterion) {
 
     // Large summarize with many aggregation functions
     let large_summarize = r#"from events
-        | summarize count(), sum(duration_ms), avg(duration_ms), min(duration_ms), max(duration_ms), p50(duration_ms), p95(duration_ms), p99(duration_ms), dcount(service), dcount(host), dcount(trace_id), first(level), last(level) by event, environment, region
+        | summarize count(), sum(duration_ms), avg(duration_ms), min(duration_ms), max(duration_ms), p50(duration_ms) as p50_duration_ms, p95(duration_ms) as p95_duration_ms, p99(duration_ms) as p99_duration_ms, dcount(service) as distinct_services, dcount(event_id) as distinct_event_ids, dcount(trace_id) as distinct_trace_ids, first(level) as first_level, last(level) as last_level by event_id, environment, service
         | sort count desc
         | limit 200"#;
+
+    // Keep the aggregation benchmark on the successful compile path.
+    assert!(
+        compile_to_duckdb(large_summarize).is_ok(),
+        "many-aggregation benchmark query must compile against the default schema"
+    );
 
     c.bench_function("compile_many_aggregations", |b| {
         b.iter(|| {

@@ -123,6 +123,18 @@ fn invalid_json_query_returns_structured_diagnostics() {
 }
 
 #[test]
+fn successful_json_check_returns_json_success_envelope() {
+    let output = run(&["check", "--json", "from events | take 1"]);
+    assert!(output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body, serde_json::json!({"ok": true, "valid": true}));
+
+    let output = run(&["check", "from events | take 1"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"ok\n");
+}
+
+#[test]
 fn cli_uses_canonical_schema_consistent_with_rpc_and_wasm() {
     // `host` exists only in the legacy `duckdb_default` schema, so every entry
     // point must now reject it. CLI `compile` goes through `render_query`.
@@ -174,15 +186,10 @@ fn shell_quit_exits_without_running_following_commands() {
 #[test]
 fn shell_connect_preserves_api_key_across_reconnect() {
     let (port, requests) = spawn_collector(result_payload("ok", "done"));
-    let first = format!("loza://user:pass@127.0.0.1:{port}/first");
-    let second = format!("loza://127.0.0.1:{port}/second");
+    let first = format!("loza://user:pass@127.0.0.1:{port}/first",);
+    let second = format!("loza://127.0.0.1:{port}/second",);
     let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
-        .args([
-            "shell",
-            &first,
-            "--api-key-env",
-            "LQL_TEST_API_KEY",
-        ])
+        .args(["shell", &first, "--api-key-env", "LQL_TEST_API_KEY"])
         .env("LQL_TEST_API_KEY", "secret-key-123")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -214,7 +221,7 @@ fn shell_connect_preserves_api_key_across_reconnect() {
 #[test]
 fn query_csv_quotes_and_escapes_fields() {
     let (port, _) = spawn_collector(result_payload("a,b", "say \"hi\"\nnext"));
-    let dsn = format!("loza://127.0.0.1:{port}/events");
+    let dsn = format!("loza://127.0.0.1:{port}/events",);
     let output = run(&[
         "query",
         "--dsn",

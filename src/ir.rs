@@ -137,6 +137,22 @@ impl RelationNode {
             | Self::TimeSeries { columns, .. } => columns,
         }
     }
+    pub(crate) fn preserves_wildcard_output(&self) -> bool {
+        match self {
+            Self::Project { expressions, .. } | Self::Distinct { expressions, .. } => expressions
+                .iter()
+                .any(|expression| is_wildcard_projection_expr(&expression.expr)),
+            Self::Filter { input, .. }
+            | Self::Sort { input, .. }
+            | Self::Limit { input, .. }
+            | Self::Offset { input, .. } => input.preserves_wildcard_output(),
+            Self::Extend { input, name, .. } => {
+                !input.columns().iter().any(|column| column.name == *name)
+                    && input.preserves_wildcard_output()
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -321,6 +337,15 @@ pub fn analyze(
                 }
             }
             Statement::Extend { name, expr } => {
+                let can_pass_wildcard = !columns.iter().any(|column| column.name == *name)
+                    && root.preserves_wildcard_output();
+                if let Some(duplicate) = duplicate_column_name(&columns) {
+                    if !can_pass_wildcard {
+                        return Err(type_error(&format!(
+                            "EXTEND cannot safely reproject duplicate output column '{duplicate}'; disambiguate the projection first"
+                        )));
+                    }
+                }
                 let typed = type_expr(expr, &columns, options.target)?;
                 columns.retain(|c| c.name != *name);
                 columns.push(TypedColumn {
@@ -339,21 +364,9 @@ pub fn analyze(
             Statement::Project(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target))
+                    .map(|expr| type_expr(expr, &columns, options.target))
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut projected = Vec::new();
-                for expr in &typed {
-                    let name = expr
-                        .symbol
-                        .clone()
-                        .unwrap_or_else(|| expression_name(&expr.expr));
-                    projected.push(TypedColumn {
-                        name,
-                        field_type: expr.field_type.clone(),
-                        nullable: expr.nullable,
-                        origin: "project".to_string(),
-                    });
-                }
+                let projected = projection_columns(&typed, &columns, "project");
                 columns = projected.clone();
                 RelationNode::Project {
                     input: Box::new(root),
@@ -366,15 +379,7 @@ pub fn analyze(
                     .iter()
                     .map(|e| type_expr(e, &columns, options.target))
                     .collect::<Result<Vec<_>, _>>()?;
-                let output = typed
-                    .iter()
-                    .map(|e| TypedColumn {
-                        name: e.symbol.clone().unwrap_or_else(|| expression_name(&e.expr)),
-                        field_type: e.field_type.clone(),
-                        nullable: e.nullable,
-                        origin: "distinct".to_string(),
-                    })
-                    .collect::<Vec<_>>();
+                let output = projection_columns(&typed, &columns, "distinct");
                 columns = output.clone();
                 RelationNode::Distinct {
                     input: Box::new(root),
@@ -605,11 +610,12 @@ fn validate_policy_expr(
         return Ok(());
     }
     match expression {
+        Expr::Alias { expr, .. } => validate_policy_expr(expr, policy, derived_fields)?,
+        Expr::UnaryOp { expr, .. } => validate_policy_expr(expr, policy, derived_fields)?,
         Expr::BinaryOp { left, right, .. } => {
             validate_policy_expr(left, policy, derived_fields)?;
             validate_policy_expr(right, policy, derived_fields)?;
         }
-        Expr::UnaryOp { expr, .. } => validate_policy_expr(expr, policy, derived_fields)?,
         Expr::Function { args, .. } => {
             for argument in args {
                 validate_policy_expr(argument, policy, derived_fields)?;
@@ -704,8 +710,19 @@ fn type_expr(
         )))
     };
     match expr {
+        Expr::Alias { name, expr } => {
+            let mut typed = type_expr(expr, columns, target)?;
+            typed.symbol = Some(name.clone());
+            Ok(typed)
+        }
         Expr::Column(name) => {
-            if let Some(column) = columns.iter().find(|c| c.name == *name) {
+            let mut matching_columns = columns.iter().filter(|column| column.name == *name);
+            if let Some(column) = matching_columns.next() {
+                if matching_columns.next().is_some() {
+                    return fail(format!(
+                        "ambiguous field '{name}' appears more than once in the current projection"
+                    ));
+                }
                 return Ok(TypedExpr {
                     expr: expr.clone(),
                     field_type: column.field_type.clone(),
@@ -927,8 +944,50 @@ fn type_expr(
 fn type_error(message: &str) -> DiagnosticBundle {
     DiagnosticBundle::one(Diagnostic::error("LQL103", message, Some(Span::empty(0))))
 }
+
+fn duplicate_column_name(columns: &[TypedColumn]) -> Option<&str> {
+    let mut names = HashSet::with_capacity(columns.len());
+    columns.iter().find_map(|column| {
+        if names.insert(column.name.as_str()) {
+            None
+        } else {
+            Some(column.name.as_str())
+        }
+    })
+}
+
+fn is_wildcard_projection_expr(expression: &Expr) -> bool {
+    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
+}
+
+fn projection_columns(
+    expressions: &[TypedExpr],
+    input_columns: &[TypedColumn],
+    origin: &str,
+) -> Vec<TypedColumn> {
+    let mut columns = Vec::new();
+    for expr in expressions {
+        if matches!(&expr.expr, Expr::Wildcard)
+            || matches!(&expr.expr, Expr::Column(name) if name == "*")
+        {
+            columns.extend(input_columns.iter().cloned());
+        } else {
+            columns.push(TypedColumn {
+                name: expr
+                    .symbol
+                    .clone()
+                    .unwrap_or_else(|| expression_name(&expr.expr)),
+                field_type: expr.field_type.clone(),
+                nullable: expr.nullable,
+                origin: origin.to_string(),
+            });
+        }
+    }
+    columns
+}
 fn expression_name(expr: &Expr) -> String {
     match expr {
+        Expr::Alias { name, .. } => name.clone(),
         Expr::Column(name) => name.clone(),
         Expr::Function { name, .. } => name.clone(),
         _ => "expression".to_string(),
@@ -995,6 +1054,33 @@ mod policy_tests {
         options.policy = policy;
         let error = crate::analyze_source("from events | project message", &options)
             .expect_err("sensitive projection must be rejected");
+        assert!(error.to_string().contains("sensitive"));
+    }
+
+    #[test]
+    fn project_alias_preserves_source_and_derived_field_policy() {
+        let mut options = AnalysisOptions::duckdb();
+        options.policy = QueryPolicy::from_value(&serde_json::json!({
+            "allowed_sources": ["events"],
+            "allowed_fields": ["duration_ms"]
+        }))
+        .expect("allowed-fields policy");
+        crate::analyze_source(
+            "from events | project magnitude = abs(duration_ms) | extend adjusted = magnitude + 1 | project magnitude, adjusted",
+            &options,
+        )
+        .expect("a derived projection alias remains visible to extend");
+
+        options.policy = QueryPolicy::from_value(&serde_json::json!({
+            "allowed_sources": ["events"],
+            "sensitive_fields": ["duration_ms"]
+        }))
+        .expect("sensitive-fields policy");
+        let error = crate::analyze_source(
+            "from events | project magnitude = abs(duration_ms)",
+            &options,
+        )
+        .expect_err("an alias must not bypass sensitive source-field checks");
         assert!(error.to_string().contains("sensitive"));
     }
 

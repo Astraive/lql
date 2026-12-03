@@ -134,7 +134,7 @@ impl Parser {
             }
             Token::Project => {
                 self.advance();
-                let fields = self.parse_expr_list()?;
+                let fields = self.parse_project_list()?;
                 Ok(Statement::Project(fields))
             }
             Token::Extend => {
@@ -328,6 +328,31 @@ impl Parser {
         while self.check(&Token::Comma) {
             self.advance();
             exprs.push(self.parse_expr()?);
+        }
+        Ok(exprs)
+    }
+
+    fn parse_project_list(&mut self) -> Result<Vec<Expr>, LqlError> {
+        let mut exprs = Vec::new();
+        loop {
+            let alias = match (self.current().clone(), self.tokens.get(self.pos + 1)) {
+                (Token::Ident(name), Some(Token::Eq)) => Some(name),
+                _ => None,
+            };
+            if let Some(name) = alias {
+                self.advance();
+                self.advance();
+                exprs.push(Expr::Alias {
+                    name,
+                    expr: Box::new(self.parse_expr()?),
+                });
+            } else {
+                exprs.push(self.parse_expr()?);
+            }
+            if !self.check(&Token::Comma) {
+                break;
+            }
+            self.advance();
         }
         Ok(exprs)
     }
@@ -826,6 +851,21 @@ mod tests {
         assert_eq!(p.statements.len(), 3);
         assert!(matches!(&p.statements[1], Statement::Project(_)));
         assert!(matches!(&p.statements[2], Statement::Extend { .. }));
+    }
+
+    #[test]
+    fn project_computed_alias_assignment() {
+        let pipeline = parse("from events | project magnitude = abs(duration_ms)");
+        assert!(matches!(
+            &pipeline.statements[1],
+            Statement::Project(exprs)
+                if matches!(
+                    exprs.as_slice(),
+                    [Expr::Alias { name, expr }]
+                        if name == "magnitude"
+                            && matches!(expr.as_ref(), Expr::Function { name, .. } if name == "abs")
+                )
+        ));
     }
 
     #[test]

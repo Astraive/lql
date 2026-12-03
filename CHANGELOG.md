@@ -29,6 +29,8 @@
 
 
 - Replace existing columns when rendering extend stages.
+- Infer AVG output metadata from the target and input type.
+
 ## [0.5.1] - 2026-08-27
 ### Fixed
 

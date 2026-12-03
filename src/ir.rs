@@ -333,6 +333,12 @@ impl<'a> SourceSpanCursor<'a> {
     fn structural(&self) -> bool {
         self.expression_nodes.is_some()
     }
+    fn peek_expression_alias(&self) -> Option<Span> {
+        self.expression_nodes
+            .as_ref()?
+            .get(self.next_expression)
+            .and_then(|node| node.alias)
+    }
     fn peek_expression_span(&self) -> Option<Span> {
         self.expression_nodes
             .as_ref()?
@@ -547,7 +553,8 @@ fn analyze_internal(
             Statement::Extend { name, expr } => {
                 let name_span = if spans.structural() {
                     spans
-                        .peek_expression_span()
+                        .peek_expression_alias()
+                        .or_else(|| spans.peek_expression_span())
                         .unwrap_or_else(|| Span::empty(0))
                 } else {
                     spans.identifier(name)

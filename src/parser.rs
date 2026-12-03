@@ -266,9 +266,14 @@ impl Parser {
             }
             Token::Extend => {
                 self.advance();
+                let alias_pos = self.pos;
                 let name = self.expect_ident()?;
                 self.expect_token(&Token::Eq)?;
                 let expr = self.parse_expr()?;
+                let alias_span = self.token_span(alias_pos);
+                if let Some(span) = self.expression_spans.last_mut() {
+                    span.alias = Some(alias_span);
+                }
                 Ok(Statement::Extend { name, expr })
             }
             Token::Top => {

@@ -520,6 +520,7 @@ pub fn compile_with_policy(
 ) -> Result<String, LqlError> {
     let parsed = parse_spanned(input)?;
     let mut pipeline = parsed.pipeline;
+    let mut node_spans = parsed.node_spans;
     let synthetic_statement_index = prepare_pipeline(
         &mut pipeline,
         parameters,
@@ -535,17 +536,23 @@ pub fn compile_with_policy(
             .first()
             .and_then(|diagnostic| diagnostic.primary_span),
     })?;
+    if let Some(index) = synthetic_statement_index {
+        node_spans
+            .statements
+            .insert(index, ast::StatementNodeSpans::default());
+    }
     let options = AnalysisOptions {
         schema,
         target,
         policy,
         language_version: "0.1".to_string(),
     };
-    let typed = ir::analyze_with_spans(
+    let typed = ir::analyze_with_node_spans(
         &pipeline,
         &options,
         input,
         &parsed.token_spans,
+        &node_spans,
         synthetic_statement_index,
     )
     .map_err(|bundle| LqlError::Compile {
@@ -946,5 +953,58 @@ mod tests {
         .unwrap();
         assert_eq!(query.parameters.len(), 1);
         assert_eq!(query.parameters[0].value, serde_json::json!("checkout"));
+    }
+
+    #[test]
+    fn compile_with_policy_preserves_repeated_parameter_spans_with_scope_insertion() {
+        let input =
+            "from events | where service = $service | project message | where service = $service";
+        let error = compile_with_policy(
+            input,
+            Target::DuckDB,
+            &serde_json::json!({"service": {"type": "string", "value": "checkout"}}),
+            &serde_json::json!({"collector": "trusted"}),
+            Schema::loza_v1(Target::DuckDB),
+            QueryPolicy::default(),
+        )
+        .unwrap_err();
+        let span = match error {
+            LqlError::Compile {
+                span: Some(span), ..
+            } => span,
+            other => panic!("expected a span-bearing compile error, got {other:?}"),
+        };
+        let expected_start = input.rfind("where service").unwrap() + "where ".len();
+        assert_eq!(span.start, expected_start);
+        assert_eq!(&input[span.start..span.end], "service");
+    }
+
+    #[test]
+    fn duplicate_extend_column_diagnostic_points_to_assigned_alias() {
+        let input = "from events | project service, service | extend service = \"replacement\"";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "service");
+        assert_eq!(span.start, input.rfind("service =").unwrap());
+    }
+
+    #[test]
+    fn source_policy_diagnostic_points_to_source_name() {
+        let input = "from events | project service";
+        let mut options = AnalysisOptions::duckdb();
+        options.policy.allowed_sources = vec!["traces".to_string()];
+        let error = analyze_source(input, &options).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "events");
+    }
+
+    #[test]
+    fn complexity_limit_diagnostic_points_to_first_excess_statement() {
+        let input = "from events | where service = \"x\" | limit 1";
+        let mut options = AnalysisOptions::duckdb();
+        options.policy.max_complexity = Some(2);
+        let error = analyze_source(input, &options).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "limit 1");
     }
 }

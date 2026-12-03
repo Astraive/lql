@@ -31,6 +31,7 @@
 ### Fixed
 
 - Return a JSON success envelope from `lql check --json`.
+- Make CLI help/version flags succeed and align the container default command.
 
 
 ### Changed

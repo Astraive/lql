@@ -13,6 +13,9 @@ pub struct Parser {
     tokens: Vec<Token>,
     token_spans: Option<Vec<Span>>,
     statement_spans: Vec<Span>,
+    node_spans: Vec<StatementNodeSpans>,
+    expression_spans: Vec<ExprNodeSpans>,
+    aggregate_spans: Vec<AggregateNodeSpans>,
     pos: usize,
     /// Current expression nesting depth.
     depth: usize,
@@ -34,6 +37,9 @@ impl Parser {
         Self {
             tokens,
             token_spans: None,
+            node_spans: Vec::new(),
+            expression_spans: Vec::new(),
+            aggregate_spans: Vec::new(),
             statement_spans: Vec::new(),
             pos: 0,
             depth: 0,
@@ -70,45 +76,110 @@ impl Parser {
             pipeline,
             token_spans: self.token_spans.take().unwrap_or_default(),
             statement_spans: std::mem::take(&mut self.statement_spans),
+            node_spans: NodeSpans {
+                statements: std::mem::take(&mut self.node_spans),
+            },
         })
     }
-
     pub fn parse(&mut self) -> Result<Pipeline, LqlError> {
         self.statement_spans.clear();
+        self.node_spans.clear();
+        self.expression_spans.clear();
+        self.aggregate_spans.clear();
         let mut statements = Vec::new();
 
         // First statement must be 'from'
         let start = self.pos;
-        statements.push(self.parse_from()?);
-        self.push_statement_span(start, self.pos);
+        let expr_start = self.expression_spans.len();
+        let agg_start = self.aggregate_spans.len();
+        let statement = self.parse_from()?;
+        self.push_statement_span(start, self.pos, &statement, expr_start, agg_start);
+        statements.push(statement);
 
         while self.pos < self.tokens.len() {
             self.expect_token(&Token::Pipe)?;
             let start = self.pos;
+            let expr_start = self.expression_spans.len();
+            let agg_start = self.aggregate_spans.len();
             let statement = if self.check(&Token::Sort) {
                 self.parse_sort()?
             } else {
                 self.parse_statement()?
             };
+            self.push_statement_span(start, self.pos, &statement, expr_start, agg_start);
             statements.push(statement);
-            self.push_statement_span(start, self.pos);
         }
 
         Ok(Pipeline { statements })
     }
 
-    fn push_statement_span(&mut self, start: usize, end: usize) {
-        let span = self
-            .token_spans
+    fn token_span(&self, index: usize) -> Span {
+        self.token_spans
             .as_ref()
-            .and_then(|spans| {
-                Some(Span::new(
-                    spans.get(start)?.start,
-                    spans.get(end.checked_sub(1)?)?.end,
-                ))
-            })
-            .unwrap_or_else(|| Span::empty(0));
+            .and_then(|spans| spans.get(index).copied())
+            .unwrap_or_else(|| Span::empty(0))
+    }
+
+    fn range_span(&self, start: usize, end: usize) -> Span {
+        if start >= end {
+            return Span::empty(0);
+        }
+        Span::new(self.token_span(start).start, self.token_span(end - 1).end)
+    }
+
+    fn push_leaf(&mut self, span: Span, name: Option<Span>) {
+        self.expression_spans.push(ExprNodeSpans {
+            span,
+            name,
+            ..Default::default()
+        });
+    }
+
+    fn compose_expr(&mut self, span: Span, name: Option<Span>, child_count: usize) {
+        let children = self
+            .expression_spans
+            .split_off(self.expression_spans.len().saturating_sub(child_count));
+        self.expression_spans.push(ExprNodeSpans {
+            span,
+            name,
+            children,
+            alias: None,
+        });
+    }
+    fn compose_children(&mut self, name: Option<Span>, child_count: usize) {
+        let start = self.expression_spans[self.expression_spans.len() - child_count..]
+            .first()
+            .map_or(0, |span| span.span.start);
+        let end = self
+            .expression_spans
+            .last()
+            .map_or(start, |span| span.span.end);
+        self.compose_expr(Span::new(start, end), name, child_count);
+    }
+
+    fn push_statement_span(
+        &mut self,
+        start: usize,
+        end: usize,
+        statement: &Statement,
+        expr_start: usize,
+        agg_start: usize,
+    ) {
+        let span = self.range_span(start, end);
         self.statement_spans.push(span);
+        let source = if matches!(statement, Statement::From(_)) {
+            Some(self.token_span(start + 1))
+        } else {
+            None
+        };
+        let expressions = self.expression_spans.split_off(expr_start);
+        let aggregations = self.aggregate_spans.split_off(agg_start);
+        self.node_spans.push(StatementNodeSpans {
+            span,
+            source,
+            expressions,
+            aggregations,
+        });
     }
 
     fn parse_sort(&mut self) -> Result<Statement, LqlError> {
@@ -240,17 +311,26 @@ impl Parser {
 
     fn parse_agg(&mut self) -> Result<AggExpr, LqlError> {
         // Support both `count() as cnt` and `cnt = count()` syntax
-        let leading_alias = if let Token::Ident(name) = self.current().clone() {
-            if self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1] == Token::Eq {
-                self.advance(); // consume ident
-                self.advance(); // consume =
-                Some(name)
-            } else {
-                None
-            }
+        let leading_alias_start = if matches!(self.current(), Token::Ident(_))
+            && self.tokens.get(self.pos + 1) == Some(&Token::Eq)
+        {
+            Some(self.pos)
         } else {
             None
         };
+        let leading_alias = if let Some(_) = leading_alias_start {
+            let name = match self.current().clone() {
+                Token::Ident(name) => name,
+                _ => unreachable!(),
+            };
+            self.advance();
+            self.advance();
+            Some(name)
+        } else {
+            None
+        };
+        let function_start = self.pos;
+        let expr_start = self.expression_spans.len();
 
         let (function, arg) = match self.current().clone() {
             Token::Count => {
@@ -362,14 +442,39 @@ impl Parser {
         };
 
         // Optional trailing alias: "as name"
+        let mut trailing_alias_span = None;
         let trailing_alias = if self.check(&Token::As) {
             self.advance();
-            Some(self.expect_ident()?)
+            let alias_pos = self.pos;
+            let name = self.expect_ident()?;
+            trailing_alias_span = Some(self.token_span(alias_pos));
+            Some(name)
         } else {
             None
         };
 
         let alias = leading_alias.or(trailing_alias);
+        let alias_span = leading_alias_start
+            .map(|index| self.token_span(index))
+            .or(trailing_alias_span);
+        let mut parsed_exprs = self.expression_spans.split_off(expr_start);
+        let argument = if arg.is_some() {
+            if parsed_exprs.is_empty() {
+                None
+            } else {
+                Some(parsed_exprs.remove(0))
+            }
+        } else {
+            None
+        };
+        let span_start = leading_alias_start.unwrap_or(function_start);
+        let span = self.range_span(span_start, self.pos);
+        self.aggregate_spans.push(AggregateNodeSpans {
+            span,
+            function: self.token_span(function_start),
+            argument,
+            alias: alias_span,
+        });
 
         Ok(AggExpr {
             function,
@@ -392,15 +497,24 @@ impl Parser {
         let mut exprs = Vec::new();
         loop {
             let alias = match (self.current().clone(), self.tokens.get(self.pos + 1)) {
-                (Token::Ident(name), Some(Token::Eq)) => Some(name),
+                (Token::Ident(name), Some(Token::Eq)) => Some((name, self.pos)),
                 _ => None,
             };
-            if let Some(name) = alias {
+            if let Some((name, alias_pos)) = alias {
                 self.advance();
                 self.advance();
+                let expr = self.parse_expr()?;
+                let span = self.range_span(alias_pos, self.pos);
+                let child = self.expression_spans.pop().unwrap_or_default();
+                self.expression_spans.push(ExprNodeSpans {
+                    span,
+                    name: None,
+                    alias: Some(self.token_span(alias_pos)),
+                    children: vec![child],
+                });
                 exprs.push(Expr::Alias {
                     name,
-                    expr: Box::new(self.parse_expr()?),
+                    expr: Box::new(expr),
                 });
             } else {
                 exprs.push(self.parse_expr()?);
@@ -423,6 +537,7 @@ impl Parser {
         while self.check(&Token::Or) {
             self.advance();
             let right = self.parse_and_expr()?;
+            self.compose_children(None, 2);
             left = Expr::BinaryOp {
                 left: Box::new(left),
                 op: BinOp::Or,
@@ -437,6 +552,7 @@ impl Parser {
         while self.check(&Token::And) {
             self.advance();
             let right = self.parse_not_expr()?;
+            self.compose_children(None, 2);
             left = Expr::BinaryOp {
                 left: Box::new(left),
                 op: BinOp::And,
@@ -448,8 +564,10 @@ impl Parser {
 
     fn parse_not_expr(&mut self) -> Result<Expr, LqlError> {
         if self.check(&Token::Not) {
+            let start = self.pos;
             self.advance();
             let expr = self.parse_comparison()?;
+            self.compose_expr(self.range_span(start, self.pos), None, 1);
             Ok(Expr::UnaryOp {
                 op: UnaryOp::Not,
                 expr: Box::new(expr),
@@ -476,6 +594,7 @@ impl Parser {
                 Token::Matches => {
                     self.advance();
                     let right = self.parse_additive()?;
+                    self.compose_children(None, 2);
                     Ok(Expr::BinaryOp {
                         left: Box::new(left),
                         op: BinOp::NotMatches,
@@ -515,6 +634,7 @@ impl Parser {
     fn parse_binary_comparison(&mut self, left: Expr, op: BinOp) -> Result<Expr, LqlError> {
         self.advance();
         let right = self.parse_additive()?;
+        self.compose_children(None, 2);
         Ok(Expr::BinaryOp {
             left: Box::new(left),
             op,
@@ -526,6 +646,7 @@ impl Parser {
         self.expect_token(&Token::LParen)?;
         let values = self.parse_expr_list()?;
         self.expect_token(&Token::RParen)?;
+        self.compose_children(None, values.len() + 1);
         Ok(Expr::InList {
             expr: Box::new(left),
             values,
@@ -537,6 +658,7 @@ impl Parser {
         let low = self.parse_additive()?;
         self.expect_token(&Token::And)?;
         let high = self.parse_additive()?;
+        self.compose_children(None, 3);
         Ok(Expr::Between {
             expr: Box::new(left),
             low: Box::new(low),
@@ -555,6 +677,7 @@ impl Parser {
             };
             self.advance();
             let right = self.parse_multiplicative()?;
+            self.compose_children(None, 2);
             left = Expr::BinaryOp {
                 left: Box::new(left),
                 op,
@@ -575,6 +698,7 @@ impl Parser {
             };
             self.advance();
             let right = self.parse_unary()?;
+            self.compose_children(None, 2);
             left = Expr::BinaryOp {
                 left: Box::new(left),
                 op,
@@ -587,8 +711,10 @@ impl Parser {
     fn parse_unary(&mut self) -> Result<Expr, LqlError> {
         match self.current() {
             Token::Minus => {
+                let start = self.pos;
                 self.advance();
                 let expr = self.parse_primary()?;
+                self.compose_expr(self.range_span(start, self.pos), None, 1);
                 Ok(Expr::UnaryOp {
                     op: UnaryOp::Neg,
                     expr: Box::new(expr),
@@ -620,50 +746,53 @@ impl Parser {
         if self.pos >= self.tokens.len() {
             return Err(LqlError::UnexpectedEof);
         }
-        match self.current().clone() {
+        let start = self.pos;
+        let expr_start = self.expression_spans.len();
+        let expr = match self.current().clone() {
             Token::StringLit(s) => {
                 self.advance();
-                Ok(Expr::Literal(Literal::String(s)))
+                Expr::Literal(Literal::String(s))
             }
             Token::IntegerLit(n) => {
                 self.advance();
-                Ok(Expr::Literal(Literal::Integer(n)))
+                Expr::Literal(Literal::Integer(n))
             }
             Token::FloatLit(n) => {
                 self.advance();
-                Ok(Expr::Literal(Literal::Float(n)))
+                Expr::Literal(Literal::Float(n))
             }
             Token::BoolLit(b) => {
                 self.advance();
-                Ok(Expr::Literal(Literal::Bool(b)))
+                Expr::Literal(Literal::Bool(b))
             }
             Token::NullLit => {
                 self.advance();
-                Ok(Expr::Literal(Literal::Null))
+                Expr::Literal(Literal::Null)
             }
             Token::DurationLit(d) => {
                 self.advance();
-                Ok(Expr::Literal(Literal::Duration(d)))
+                Expr::Literal(Literal::Duration(d))
             }
             Token::Parameter(name) => {
                 self.advance();
-                Ok(Expr::Parameter(name))
+                Expr::Parameter(name)
             }
             Token::Star => {
                 self.advance();
-                Ok(Expr::Wildcard)
+                Expr::Wildcard
             }
             Token::LParen => {
                 self.advance();
                 let expr = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
-                Ok(expr)
+                let grouped_span = self.range_span(start, self.pos);
+                if let Some(root) = self.expression_spans.last_mut() {
+                    root.span = grouped_span;
+                }
+                return Ok(expr);
             }
             Token::Ident(name) => {
-                let name = name.clone();
                 self.advance();
-
-                // Handle dotted column names like user.id
                 let mut full_name = name;
                 while self.check(&Token::Dot) {
                     self.advance();
@@ -671,8 +800,7 @@ impl Parser {
                     full_name.push('.');
                     full_name.push_str(&part);
                 }
-
-                // Check if it's a function call
+                let name_end = self.pos;
                 if self.check(&Token::LParen) {
                     self.advance();
                     let mut args = Vec::new();
@@ -680,29 +808,46 @@ impl Parser {
                         args = self.parse_expr_list()?;
                     }
                     self.expect_token(&Token::RParen)?;
-                    Ok(Expr::Function {
+                    let expr = Expr::Function {
                         name: full_name,
                         args,
-                    })
-                } else {
-                    Ok(Expr::Column(full_name))
+                    };
+                    let name_span = self.range_span(start, name_end);
+                    self.compose_expr(
+                        self.range_span(start, self.pos),
+                        Some(name_span),
+                        match &expr {
+                            Expr::Function { args, .. } => args.len(),
+                            _ => 0,
+                        },
+                    );
+                    return Ok(expr);
                 }
+                let expr = Expr::Column(full_name);
+                self.push_leaf(
+                    self.range_span(start, self.pos),
+                    Some(self.range_span(start, name_end)),
+                );
+                return Ok(expr);
             }
             Token::Ago => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
+                let arg_start = self.pos;
                 let dur = self.expect_duration()?;
+                self.push_leaf(self.range_span(arg_start, self.pos), None);
                 self.expect_token(&Token::RParen)?;
-                Ok(Expr::Function {
+                let name_span = self.token_span(start);
+                let expr = Expr::Function {
                     name: "ago".to_string(),
                     args: vec![Expr::Literal(Literal::Duration(dur))],
-                })
+                };
+                self.compose_expr(self.range_span(start, self.pos), Some(name_span), 1);
+                return Ok(expr);
             }
-            // Allow aggregation keywords to be used as column names (e.g., `sort count desc`)
             Token::Count | Token::Sum | Token::Avg | Token::Min | Token::Max => {
                 let name = format!("{:?}", self.current()).to_lowercase();
                 self.advance();
-                // If followed by `(`, treat as function call
                 if self.check(&Token::LParen) {
                     self.advance();
                     let mut args = Vec::new();
@@ -710,13 +855,27 @@ impl Parser {
                         args = self.parse_expr_list()?;
                     }
                     self.expect_token(&Token::RParen)?;
-                    Ok(Expr::Function { name, args })
-                } else {
-                    Ok(Expr::Column(name))
+                    let count = args.len();
+                    let expr = Expr::Function { name, args };
+                    self.compose_expr(
+                        self.range_span(start, self.pos),
+                        Some(self.token_span(start)),
+                        count,
+                    );
+                    return Ok(expr);
                 }
+                let expr = Expr::Column(name);
+                self.push_leaf(
+                    self.range_span(start, self.pos),
+                    Some(self.token_span(start)),
+                );
+                return Ok(expr);
             }
-            _ => Err(self.unexpected("expression")),
-        }
+            _ => return Err(self.unexpected("expression")),
+        };
+        self.push_leaf(self.range_span(start, self.pos), None);
+        let _ = expr_start;
+        Ok(expr)
     }
 
     // Helpers
@@ -836,6 +995,65 @@ mod tests {
     fn parse(input: &str) -> Pipeline {
         let tokens = Lexer::new(input).tokenize().unwrap();
         Parser::new(tokens).parse().unwrap()
+    }
+    fn parse_spanned(input: &str) -> ParsedPipeline {
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        Parser::from_spanned_tokens(tokens).parse_spanned().unwrap()
+    }
+
+    fn source_span(input: &str, needle: &str) -> Span {
+        let start = input.find(needle).unwrap();
+        Span::new(start, start + needle.len())
+    }
+
+    #[test]
+    fn expression_sidecar_captures_nested_names_and_utf8_byte_ranges() {
+        let input = "from events | where \"é\" = f(x + g(x))";
+        let parsed = parse_spanned(input);
+        assert_eq!(
+            parsed.node_spans.statements.len(),
+            parsed.pipeline.statements.len()
+        );
+        let root = &parsed.node_spans.statements[1].expressions[0];
+        assert_eq!(root.span, source_span(input, "\"é\" = f(x + g(x))"));
+        let call = &root.children[1];
+        assert_eq!(call.span, source_span(input, "f(x + g(x))"));
+        let f_pos = input.find("f(").unwrap();
+        assert_eq!(call.name, Some(Span::new(f_pos, f_pos + 1)));
+        let add = &call.children[0];
+        assert_eq!(add.span, source_span(input, "x + g(x)"));
+        assert_eq!(add.children[0].name, Some(source_span(input, "x")));
+        let nested_call = &add.children[1];
+        let g_pos = input.find("g(").unwrap();
+        assert_eq!(nested_call.name, Some(Span::new(g_pos, g_pos + 1)));
+        let first_x = input.find("x +").unwrap();
+        let last_x = input.rfind("x)").unwrap();
+        assert_eq!(add.children[0].span, Span::new(first_x, first_x + 1));
+        assert_eq!(nested_call.children[0].span, Span::new(last_x, last_x + 1));
+    }
+
+    #[test]
+    fn aggregate_sidecar_captures_calls_arguments_aliases_and_empty_args() {
+        let input = "from events | summarize total = sum(f(value)) , count() as n";
+        let parsed = parse_spanned(input);
+        let statement = &parsed.node_spans.statements[1];
+        assert_eq!(statement.aggregations.len(), 2);
+        let sum = &statement.aggregations[0];
+        assert_eq!(sum.span, source_span(input, "total = sum(f(value))"));
+        let sum_pos = input.find("sum(").unwrap();
+        assert_eq!(sum.function, Span::new(sum_pos, sum_pos + 3));
+        assert_eq!(sum.alias, Some(source_span(input, "total")));
+        let arg = sum.argument.as_ref().unwrap();
+        assert_eq!(arg.span, source_span(input, "f(value)"));
+        let f_pos = input.find("f(").unwrap();
+        assert_eq!(arg.name, Some(Span::new(f_pos, f_pos + 1)));
+
+        let count = &statement.aggregations[1];
+        assert_eq!(count.span, source_span(input, "count() as n"));
+        assert_eq!(count.function, source_span(input, "count"));
+        let alias_pos = input.find("as n").unwrap() + 3;
+        assert_eq!(count.alias, Some(Span::new(alias_pos, alias_pos + 1)));
+        assert!(count.argument.is_none());
     }
 
     #[test]

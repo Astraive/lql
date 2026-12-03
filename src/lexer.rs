@@ -80,6 +80,13 @@ pub enum Token {
     Pipe, // |
 }
 
+/// A token paired with its half-open UTF-8 byte range in the source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpannedToken {
+    pub token: Token,
+    pub span: Span,
+}
+
 impl std::fmt::Display for Token {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -124,7 +131,18 @@ impl Lexer {
         self.tokenize_internal(false).map(|(tokens, _)| tokens)
     }
 
-    pub(crate) fn tokenize_with_spans(&mut self) -> Result<(Vec<Token>, Vec<Span>), LqlError> {
+    /// Tokenize input and return tokens with half-open UTF-8 byte spans.
+    pub fn tokenize_spanned(&mut self) -> Result<Vec<SpannedToken>, LqlError> {
+        let (tokens, spans) = self.tokenize_internal(true)?;
+        Ok(tokens
+            .into_iter()
+            .zip(spans.unwrap_or_default())
+            .map(|(token, span)| SpannedToken { token, span })
+            .collect())
+    }
+
+    /// Compatibility API returning tokens and a parallel span vector.
+    pub fn tokenize_with_spans(&mut self) -> Result<(Vec<Token>, Vec<Span>), LqlError> {
         self.tokenize_internal(true)
             .map(|(tokens, spans)| (tokens, spans.unwrap_or_default()))
     }
@@ -537,5 +555,39 @@ mod tests {
         assert_eq!(tokens[0], Token::Ident("user".into()));
         assert_eq!(tokens[1], Token::Dot);
         assert_eq!(tokens[2], Token::Ident("name".into()));
+    }
+
+    #[test]
+    fn token_spans_are_utf8_byte_offsets() {
+        let input = "from events # café\n | where message = \"é\"";
+        let spanned = Lexer::new(input).tokenize_spanned().unwrap();
+        let message = spanned
+            .iter()
+            .find(|token| token.token == Token::Ident("message".into()))
+            .unwrap();
+        assert_eq!(&input[message.span.start..message.span.end], "message");
+        let literal = spanned
+            .iter()
+            .find(|token| token.token == Token::StringLit("é".into()))
+            .unwrap();
+        assert_eq!(&input[literal.span.start..literal.span.end], "\"é\"");
+        assert_eq!(literal.span.end - literal.span.start, 4);
+        assert!(spanned
+            .iter()
+            .all(|token| input.is_char_boundary(token.span.start)
+                && input.is_char_boundary(token.span.end)));
+
+        let (tokens, spans) = Lexer::new(input).tokenize_with_spans().unwrap();
+        assert_eq!(
+            tokens,
+            spanned
+                .iter()
+                .map(|token| token.token.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            spans,
+            spanned.iter().map(|token| token.span).collect::<Vec<_>>()
+        );
     }
 }

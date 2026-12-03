@@ -18,7 +18,7 @@ pub mod validate;
 use crate::ast::Literal;
 use std::collections::HashSet;
 
-pub use ast::{AggExpr, Expr, Pipeline, Source, Statement};
+pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline, Statement};
 pub use compiler::{BoundValue, CompiledQuery, Target};
 pub use error::{Diagnostic, DiagnosticBundle, LqlError, Severity, Span};
 pub use ir::{
@@ -44,6 +44,37 @@ pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Pipeline, L
     parser::Parser::with_max_depth(tokens, max_depth).parse()
 }
 
+/// Parse LQL input and retain token and statement byte ranges.
+pub fn parse_spanned(input: &str) -> Result<ParsedPipeline, LqlError> {
+    parse_spanned_with_max_depth(input, DEFAULT_MAX_DEPTH)
+}
+
+/// Parse with retained token and statement ranges and an explicit depth budget.
+pub fn parse_spanned_with_max_depth(
+    input: &str,
+    max_depth: usize,
+) -> Result<ParsedPipeline, LqlError> {
+    parse_with_node_spans_and_max_depth(input, max_depth).map(|parsed| ParsedPipeline {
+        pipeline: parsed.pipeline,
+        token_spans: parsed.token_spans,
+        statement_spans: parsed.statement_spans,
+    })
+}
+
+/// Parse input and retain structural semantic node spans.
+pub fn parse_with_node_spans(input: &str) -> Result<ast::SpannedParsedPipeline, LqlError> {
+    parse_with_node_spans_and_max_depth(input, DEFAULT_MAX_DEPTH)
+}
+
+/// Structural-span counterpart with an explicit expression nesting budget.
+pub fn parse_with_node_spans_and_max_depth(
+    input: &str,
+    max_depth: usize,
+) -> Result<ast::SpannedParsedPipeline, LqlError> {
+    let tokens = lexer::Lexer::new(input).tokenize_spanned()?;
+    parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth).parse_spanned()
+}
+
 /// Parse and return structured diagnostics with source-relative byte spans,
 /// using the default expression nesting budget.
 pub fn parse_diagnostics(input: &str) -> Result<Pipeline, DiagnosticBundle> {
@@ -66,13 +97,20 @@ pub fn analyze_pipeline(
     ir::analyze(pipeline, options)
 }
 
-/// Parse and analyze source while relocating diagnostics to UTF-8 byte spans.
+/// Parse and analyze source using structurally retained semantic spans.
 pub fn analyze_source(
     input: &str,
     options: &AnalysisOptions,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
-    let pipeline = parse_diagnostics(input)?;
-    ir::analyze(&pipeline, options).map_err(|bundle| relocate_diagnostics(input, bundle))
+    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    ir::analyze_with_node_spans(
+        &parsed.pipeline,
+        options,
+        input,
+        &parsed.token_spans,
+        &parsed.node_spans,
+        None,
+    )
 }
 
 /// Parse, analyze and render a parameterized query plan.
@@ -118,30 +156,46 @@ pub fn render_query_with_options(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let mut pipeline = parse_diagnostics(input)?;
-    prepare_pipeline(&mut pipeline, parameters, scope, &policy)
-        .map_err(|bundle| relocate_diagnostics(input, bundle))?;
+    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    let mut pipeline = parsed.pipeline;
+    let mut node_spans = parsed.node_spans;
+    let synthetic_statement_index = prepare_pipeline(
+        &mut pipeline,
+        parameters,
+        scope,
+        &policy,
+        input,
+        &parsed.token_spans,
+    )?;
+    if let Some(index) = synthetic_statement_index {
+        node_spans
+            .statements
+            .insert(index, ast::StatementNodeSpans::default());
+    }
     let options = AnalysisOptions {
         schema,
         target,
         policy,
         language_version: "0.1".to_string(),
     };
-    let typed = analyze_pipeline(&pipeline, &options)
-        .map_err(|bundle| relocate_diagnostics(input, bundle))?;
-    compiler::render(&typed, target).map_err(|bundle| relocate_diagnostics(input, bundle))
+    let typed = ir::analyze_with_node_spans(
+        &pipeline,
+        &options,
+        input,
+        &parsed.token_spans,
+        &node_spans,
+        synthetic_statement_index,
+    )?;
+    compiler::render(&typed, target)
 }
-
-/// Apply the parameter, scope and policy pre-analysis transformations to a
-/// parsed pipeline. This is the single shared policy-application step used by
-/// both the structured (`render_query_with_options`) and compatibility
-/// (`compile_with_policy`) entry points.
 fn prepare_pipeline(
     pipeline: &mut Pipeline,
     parameters: &serde_json::Value,
     scope: &serde_json::Value,
     policy: &QueryPolicy,
-) -> Result<(), DiagnosticBundle> {
+    input: &str,
+    token_spans: &[Span],
+) -> Result<Option<usize>, DiagnosticBundle> {
     if let Some(max_parameters) = policy.max_parameters {
         let count = parameters
             .as_object()
@@ -155,9 +209,8 @@ fn prepare_pipeline(
             )));
         }
     }
-    bind_pipeline(pipeline, parameters)?;
-    apply_scope_filter(pipeline, scope)?;
-    Ok(())
+    bind_pipeline(pipeline, parameters, input, token_spans)?;
+    apply_scope_filter(pipeline, scope)
 }
 
 /// Apply trusted scope predicates at the source stage of the pipeline.
@@ -176,9 +229,9 @@ fn prepare_pipeline(
 fn apply_scope_filter(
     pipeline: &mut Pipeline,
     scope: &serde_json::Value,
-) -> Result<(), DiagnosticBundle> {
+) -> Result<Option<usize>, DiagnosticBundle> {
     let Some(scope) = scope.as_object() else {
-        return Ok(());
+        return Ok(None);
     };
     let mut predicates = Vec::new();
     for (field, value) in [("collector", "collector"), ("environment", "environment")] {
@@ -210,55 +263,92 @@ fn apply_scope_filter(
         pipeline
             .statements
             .insert(insert_at, Statement::Where(predicate));
+        return Ok(Some(insert_at));
     }
-    Ok(())
+    Ok(None)
+}
+
+struct ParameterSpanCursor<'a> {
+    source: &'a str,
+    token_spans: &'a [Span],
+    next: usize,
+}
+
+impl<'a> ParameterSpanCursor<'a> {
+    fn new(source: &'a str, token_spans: &'a [Span]) -> Self {
+        Self {
+            source,
+            token_spans,
+            next: 0,
+        }
+    }
+
+    fn next_parameter(&mut self, name: &str) -> Span {
+        let needle = format!("${name}");
+        while let Some(span) = self.token_spans.get(self.next).copied() {
+            self.next += 1;
+            if self.source.get(span.start..span.end) == Some(needle.as_str()) {
+                return span;
+            }
+        }
+        Span::empty(0)
+    }
 }
 
 fn bind_pipeline(
     pipeline: &mut Pipeline,
     parameters: &serde_json::Value,
+    input: &str,
+    token_spans: &[Span],
 ) -> Result<(), DiagnosticBundle> {
+    let mut span_cursor = ParameterSpanCursor::new(input, token_spans);
     let mut used = HashSet::new();
     for statement in &pipeline.statements {
         collect_statement_parameters(statement, &mut used);
     }
     if let Some(values) = parameters.as_object() {
         if let Some(unknown) = values.keys().find(|name| !used.contains(*name)) {
+            let unknown_parameter = format!("${unknown}");
+            let span = token_spans
+                .iter()
+                .copied()
+                .find(|span| input.get(span.start..span.end) == Some(unknown_parameter.as_str()))
+                .unwrap_or_else(|| Span::empty(0));
             return Err(DiagnosticBundle::one(Diagnostic::error(
                 "LQL104",
                 format!("unknown parameter '${unknown}'"),
-                Some(Span::empty(0)),
+                Some(span),
             )));
         }
     }
     for statement in &mut pipeline.statements {
         match statement {
-            Statement::Where(expr) => bind_expr(expr, parameters)?,
+            Statement::Where(expr) => bind_expr(expr, parameters, &mut span_cursor)?,
             Statement::Summarize { aggregations, by } => {
                 for aggregation in aggregations {
                     if let Some(expr) = &mut aggregation.arg {
-                        bind_expr(expr, parameters)?;
+                        bind_expr(expr, parameters, &mut span_cursor)?;
                     }
                 }
                 for expr in by {
-                    bind_expr(expr, parameters)?;
+                    bind_expr(expr, parameters, &mut span_cursor)?;
                 }
             }
-            Statement::Sort { field, .. } => bind_expr(field, parameters)?,
+            Statement::Sort { field, .. } => bind_expr(field, parameters, &mut span_cursor)?,
             Statement::SortBy { keys } => {
                 for (field, _) in keys {
-                    bind_expr(field, parameters)?;
+                    bind_expr(field, parameters, &mut span_cursor)?;
                 }
             }
             Statement::Distinct(exprs) | Statement::Project(exprs) => {
                 for expr in exprs {
-                    bind_expr(expr, parameters)?;
+                    bind_expr(expr, parameters, &mut span_cursor)?;
                 }
             }
-            Statement::Extend { expr, .. } => bind_expr(expr, parameters)?,
+            Statement::Extend { expr, .. } => bind_expr(expr, parameters, &mut span_cursor)?,
             Statement::Top { by, .. } => {
                 for expr in by {
-                    bind_expr(expr, parameters)?;
+                    bind_expr(expr, parameters, &mut span_cursor)?;
                 }
             }
             Statement::From(_)
@@ -341,27 +431,32 @@ fn collect_expr_parameters(expr: &Expr, used: &mut HashSet<String>) {
     }
 }
 
-fn bind_expr(expr: &mut Expr, parameters: &serde_json::Value) -> Result<(), DiagnosticBundle> {
+fn bind_expr(
+    expr: &mut Expr,
+    parameters: &serde_json::Value,
+    spans: &mut ParameterSpanCursor<'_>,
+) -> Result<(), DiagnosticBundle> {
     match expr {
-        Expr::Alias { expr, .. } => bind_expr(expr, parameters)?,
+        Expr::Alias { expr, .. } => bind_expr(expr, parameters, spans)?,
         Expr::Parameter(name) => {
+            let span = spans.next_parameter(name);
             let Some(value) = parameters.get(name.as_str()) else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL103",
                     format!("missing parameter '${name}'"),
-                    Some(Span::empty(0)),
+                    Some(span),
                 )));
             };
-            *expr = parameter_literal(name, value)?;
+            *expr = parameter_literal(name, value, span)?;
         }
         Expr::BinaryOp { left, right, .. } => {
-            bind_expr(left, parameters)?;
-            bind_expr(right, parameters)?;
+            bind_expr(left, parameters, spans)?;
+            bind_expr(right, parameters, spans)?;
         }
-        Expr::UnaryOp { expr, .. } => bind_expr(expr, parameters)?,
+        Expr::UnaryOp { expr, .. } => bind_expr(expr, parameters, spans)?,
         Expr::Function { args, .. } => {
             for arg in args {
-                bind_expr(arg, parameters)?;
+                bind_expr(arg, parameters, spans)?;
             }
         }
         Expr::InList {
@@ -369,9 +464,9 @@ fn bind_expr(expr: &mut Expr, parameters: &serde_json::Value) -> Result<(), Diag
             values,
             ..
         } => {
-            bind_expr(value, parameters)?;
+            bind_expr(value, parameters, spans)?;
             for arg in values {
-                bind_expr(arg, parameters)?;
+                bind_expr(arg, parameters, spans)?;
             }
         }
         Expr::Between {
@@ -380,16 +475,20 @@ fn bind_expr(expr: &mut Expr, parameters: &serde_json::Value) -> Result<(), Diag
             high,
             ..
         } => {
-            bind_expr(value, parameters)?;
-            bind_expr(low, parameters)?;
-            bind_expr(high, parameters)?;
+            bind_expr(value, parameters, spans)?;
+            bind_expr(low, parameters, spans)?;
+            bind_expr(high, parameters, spans)?;
         }
         Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
     }
     Ok(())
 }
 
-fn parameter_literal(name: &str, value: &serde_json::Value) -> Result<Expr, DiagnosticBundle> {
+fn parameter_literal(
+    name: &str,
+    value: &serde_json::Value,
+    span: Span,
+) -> Result<Expr, DiagnosticBundle> {
     let typed = value
         .get("type")
         .and_then(serde_json::Value::as_str)
@@ -415,90 +514,9 @@ fn parameter_literal(name: &str, value: &serde_json::Value) -> Result<Expr, Diag
         DiagnosticBundle::one(Diagnostic::error(
             "LQL103",
             format!("parameter '${name}' has an invalid or incompatible value"),
-            Some(Span::empty(0)),
+            Some(span),
         ))
     })
-}
-
-fn find_token_span(input: &str, token_spans: &[Span], needle: &str) -> Option<Span> {
-    if needle.is_empty() {
-        return None;
-    }
-
-    for (start_index, first) in token_spans.iter().enumerate() {
-        let mut matched = 0;
-        let mut previous_end = first.start;
-        for span in token_spans.iter().skip(start_index) {
-            if previous_end != first.start {
-                let gap = input.get(previous_end..span.start)?;
-                if !gap.bytes().all(|byte| byte.is_ascii_whitespace()) {
-                    break;
-                }
-            }
-            let token = input.get(span.start..span.end)?;
-            let remaining = needle.get(matched..)?;
-            if !remaining.starts_with(token) {
-                break;
-            }
-            matched += token.len();
-            if matched == needle.len() {
-                return Some(Span::new(first.start, span.end));
-            }
-            if matched > needle.len() {
-                break;
-            }
-            previous_end = span.end;
-        }
-    }
-    None
-}
-
-/// Map a semantic diagnostic's placeholder span onto real source bytes.
-///
-/// Diagnostics produced by analysis do not yet carry spans from the AST, so
-/// this resolves the token named in the message against the original query.
-/// Diagnostics that already have a real span are left untouched.
-fn relocate_diagnostics(input: &str, mut bundle: DiagnosticBundle) -> DiagnosticBundle {
-    let token_spans = if bundle
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.primary_span == Some(Span::empty(0)))
-    {
-        lexer::Lexer::new(input)
-            .tokenize_with_spans()
-            .ok()
-            .map(|(_, spans)| spans)
-    } else {
-        None
-    };
-
-    for diagnostic in &mut bundle.diagnostics {
-        if diagnostic.primary_span != Some(Span::empty(0)) {
-            continue;
-        }
-        let message = diagnostic.message.as_bytes();
-        let Some(open) = diagnostic.message.find('\'') else {
-            continue;
-        };
-        let Some(close_offset) = diagnostic.message[open + 1..].find('\'') else {
-            continue;
-        };
-        let close = open + 1 + close_offset;
-        // Include a leading `$` so named parameters map to `$name` in source.
-        let needle_start = if open > 0 && message[open - 1] == b'$' {
-            open - 1
-        } else {
-            open + 1
-        };
-        let needle = &diagnostic.message[needle_start..close];
-        if let Some(span) = token_spans
-            .as_deref()
-            .and_then(|spans| find_token_span(input, spans, needle))
-        {
-            diagnostic.primary_span = Some(span.clamp_to(input));
-        }
-    }
-    bundle
 }
 
 /// Compile with an explicit policy, scope and parameters.
@@ -517,14 +535,58 @@ pub fn compile_with_policy(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<String, LqlError> {
-    let mut pipeline = parse(input)?;
-    prepare_pipeline(&mut pipeline, parameters, scope, &policy).map_err(|bundle| {
-        LqlError::Compile {
-            message: bundle.to_string(),
-            span: bundle.diagnostics.first().and_then(|d| d.primary_span),
-        }
+    let parsed = parse_with_node_spans(input)?;
+    let mut pipeline = parsed.pipeline;
+    let mut node_spans = parsed.node_spans;
+    let synthetic_statement_index = prepare_pipeline(
+        &mut pipeline,
+        parameters,
+        scope,
+        &policy,
+        input,
+        &parsed.token_spans,
+    )
+    .map_err(|bundle| LqlError::Compile {
+        message: bundle.to_string(),
+        span: bundle
+            .diagnostics
+            .first()
+            .and_then(|diagnostic| diagnostic.primary_span),
     })?;
-    compiler::compile_with_policy(&pipeline, target, &schema, policy)
+    if let Some(index) = synthetic_statement_index {
+        node_spans
+            .statements
+            .insert(index, ast::StatementNodeSpans::default());
+    }
+    let options = AnalysisOptions {
+        schema,
+        target,
+        policy,
+        language_version: "0.1".to_string(),
+    };
+    let typed = ir::analyze_with_node_spans(
+        &pipeline,
+        &options,
+        input,
+        &parsed.token_spans,
+        &node_spans,
+        synthetic_statement_index,
+    )
+    .map_err(|bundle| LqlError::Compile {
+        message: bundle.to_string(),
+        span: bundle
+            .diagnostics
+            .first()
+            .and_then(|diagnostic| diagnostic.primary_span),
+    })?;
+    let plan = compiler::render(&typed, target).map_err(|bundle| LqlError::Compile {
+        message: bundle.to_string(),
+        span: bundle
+            .diagnostics
+            .first()
+            .and_then(|diagnostic| diagnostic.primary_span),
+    })?;
+    Ok(compiler::inline_parameters(&plan))
 }
 
 /// Compile a query through the same analyze + policy + parameter-binding path
@@ -693,6 +755,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parsed_pipeline_retains_legacy_struct_literal_shape() {
+        let parsed = ParsedPipeline {
+            pipeline: Pipeline {
+                statements: Vec::new(),
+            },
+            token_spans: Vec::new(),
+            statement_spans: Vec::new(),
+        };
+        assert!(parsed.pipeline.statements.is_empty());
+    }
+
+    #[test]
     fn full_pipeline_duckdb() {
         let sql = compile_to_duckdb(
             r#"from events | where level = "error" and service = "checkout" | summarize count(), avg(duration_ms) by event | sort count desc | limit 20"#,
@@ -757,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_render_entry_points_relocate_semantic_diagnostics() {
+    fn custom_render_entry_points_keep_semantic_diagnostic_spans() {
         let input = "# missing_field\nfrom events | where event_id = \"missing_field\" | project missing_field";
         let expected_start = input.rfind("missing_field").unwrap();
         let errors = [
@@ -788,5 +862,180 @@ mod tests {
             assert_eq!(span.end, expected_start + "missing_field".len());
             assert_eq!(&input[span.start..span.end], "missing_field");
         }
+    }
+    #[test]
+    fn parsed_ast_retains_statement_and_token_spans() {
+        let input = "from events | where service = coalesce(event_id, 1)";
+        let parsed = parse_spanned(input).unwrap();
+        assert_eq!(parsed.pipeline, parse(input).unwrap());
+        assert_eq!(parsed.statement_spans.len(), 2);
+        let statement = parsed.statement_spans[1];
+        assert_eq!(
+            &input[statement.start..statement.end],
+            "where service = coalesce(event_id, 1)"
+        );
+        assert!(parsed.token_spans.iter().all(|span| {
+            input.is_char_boundary(span.start) && input.is_char_boundary(span.end)
+        }));
+    }
+
+    #[test]
+    fn nested_expression_diagnostic_points_to_exact_identifier() {
+        let input = "from events | where service = coalesce(1, coalesce(event_id, missing_inner))";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "missing_inner");
+    }
+
+    #[test]
+    fn repeated_identifier_diagnostic_uses_later_occurrence() {
+        let input = "from events | where service = 1 | project message | where service = 2";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        let expected_start = input.rfind("service").unwrap();
+        assert_eq!(span.start, expected_start);
+        assert_eq!(&input[span.start..span.end], "service");
+    }
+
+    #[test]
+    fn synthetic_scope_filter_does_not_steal_user_field_span() {
+        let input = "from events | project message | where collector = \"x\"";
+        let error = render_query_with_context(
+            input,
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::json!({"collector": "trusted"}),
+        )
+        .unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        let expected_start = input.rfind("collector").unwrap();
+        assert_eq!(span.start, expected_start);
+        assert_eq!(&input[span.start..span.end], "collector");
+    }
+
+    #[test]
+    fn semantic_operator_diagnostic_covers_exact_nested_expression() {
+        let input = "from events | where service + \"x\" = 1";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "service + \"x\"");
+    }
+
+    #[test]
+    fn policy_diagnostic_points_to_disallowed_field() {
+        let input = "from events | project service";
+        let policy = QueryPolicy {
+            allowed_fields: vec!["event_id".to_string()],
+            ..QueryPolicy::default()
+        };
+        let error = render_query_with_options(
+            input,
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::loza_v1(Target::DuckDB),
+            policy,
+        )
+        .unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "service");
+    }
+    #[test]
+    fn function_name_diagnostic_uses_structural_name_span() {
+        let input = "from events | project missing_fn(event_id)";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "missing_fn");
+    }
+
+    #[test]
+    fn aggregate_type_diagnostic_uses_argument_span() {
+        let input = "from events | summarize sum(service)";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "service");
+    }
+
+    #[test]
+    fn duplicate_aggregate_alias_uses_second_alias_span() {
+        let input = "from events | summarize count() as value, sum(duration_ms) as value";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(span.start, input.rfind("value").unwrap());
+        assert_eq!(&input[span.start..span.end], "value");
+    }
+
+    #[test]
+    fn semantic_spans_are_utf8_byte_offsets() {
+        let input = "# café\nfrom events | project absent_field";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "absent_field");
+        assert!(input.is_char_boundary(span.start) && input.is_char_boundary(span.end));
+    }
+
+    #[test]
+    fn parameter_binding_survives_structural_analysis() {
+        let query = render_query_with_parameters(
+            "from events | where service = $service",
+            Target::DuckDB,
+            &serde_json::json!({"service": {"type": "string", "value": "checkout"}}),
+        )
+        .unwrap();
+        assert_eq!(query.parameters.len(), 1);
+        assert_eq!(query.parameters[0].value, serde_json::json!("checkout"));
+    }
+
+    #[test]
+    fn compile_with_policy_preserves_repeated_parameter_spans_with_scope_insertion() {
+        let input =
+            "from events | where service = $service | project message | where service = $service";
+        let error = compile_with_policy(
+            input,
+            Target::DuckDB,
+            &serde_json::json!({"service": {"type": "string", "value": "checkout"}}),
+            &serde_json::json!({"collector": "trusted"}),
+            Schema::loza_v1(Target::DuckDB),
+            QueryPolicy::default(),
+        )
+        .unwrap_err();
+        let span = match error {
+            LqlError::Compile {
+                span: Some(span), ..
+            } => span,
+            other => panic!("expected a span-bearing compile error, got {other:?}"),
+        };
+        let expected_start = input.rfind("where service").unwrap() + "where ".len();
+        assert_eq!(span.start, expected_start);
+        assert_eq!(&input[span.start..span.end], "service");
+    }
+
+    #[test]
+    fn duplicate_extend_column_diagnostic_points_to_assigned_alias() {
+        let input = "from events | project service, service | extend service = \"replacement\"";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "service");
+        assert_eq!(span.start, input.rfind("service =").unwrap());
+    }
+
+    #[test]
+    fn source_policy_diagnostic_points_to_source_name() {
+        let input = "from events | project service";
+        let mut options = AnalysisOptions::duckdb();
+        options.policy.allowed_sources = vec!["traces".to_string()];
+        let error = analyze_source(input, &options).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "events");
+    }
+
+    #[test]
+    fn complexity_limit_diagnostic_points_to_first_excess_statement() {
+        let input = "from events | where service = \"x\" | limit 1";
+        let mut options = AnalysisOptions::duckdb();
+        options.policy.max_complexity = Some(2);
+        let error = analyze_source(input, &options).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "limit 1");
     }
 }

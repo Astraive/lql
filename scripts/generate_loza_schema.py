@@ -95,6 +95,7 @@ def _physical_config(defaults_path: Path) -> dict[str, Any]:
             and root_event.implicit[0]
             and root_event.value == ""
             and root_event.style is None
+            and root_event.anchor is None
         ):
             raise ValueError("configuration must be a mapping")
         config = {}

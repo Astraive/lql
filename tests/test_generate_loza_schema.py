@@ -75,7 +75,7 @@ class LogicalTypeTests(unittest.TestCase):
     def test_falsy_non_mapping_root_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "defaults.yaml"
-            for value in ("[]", "false", "0", "null", "!!null", '!!null ""'):
+            for value in ("[]", "false", "0", "null", "!!null", '!!null ""', "&a"):
                 path.write_text(f"{value}\n", encoding="utf-8")
                 with self.subTest(value=value), self.assertRaisesRegex(
                     ValueError, "configuration must be a mapping"

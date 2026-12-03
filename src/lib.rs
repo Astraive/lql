@@ -44,13 +44,30 @@ pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Pipeline, L
     parser::Parser::with_max_depth(tokens, max_depth).parse()
 }
 
-/// Parse LQL input and retain exact UTF-8 byte ranges for its lexical tokens.
-pub fn parse_spanned(input: &str) -> Result<ast::SpannedParsedPipeline, LqlError> {
+/// Parse LQL input and retain token and statement byte ranges.
+pub fn parse_spanned(input: &str) -> Result<ParsedPipeline, LqlError> {
     parse_spanned_with_max_depth(input, DEFAULT_MAX_DEPTH)
 }
 
-/// Spanned counterpart of [`parse_with_max_depth`].
+/// Parse with retained token and statement ranges and an explicit depth budget.
 pub fn parse_spanned_with_max_depth(
+    input: &str,
+    max_depth: usize,
+) -> Result<ParsedPipeline, LqlError> {
+    parse_with_node_spans_and_max_depth(input, max_depth).map(|parsed| ParsedPipeline {
+        pipeline: parsed.pipeline,
+        token_spans: parsed.token_spans,
+        statement_spans: parsed.statement_spans,
+    })
+}
+
+/// Parse input and retain structural semantic node spans.
+pub fn parse_with_node_spans(input: &str) -> Result<ast::SpannedParsedPipeline, LqlError> {
+    parse_with_node_spans_and_max_depth(input, DEFAULT_MAX_DEPTH)
+}
+
+/// Structural-span counterpart with an explicit expression nesting budget.
+pub fn parse_with_node_spans_and_max_depth(
     input: &str,
     max_depth: usize,
 ) -> Result<ast::SpannedParsedPipeline, LqlError> {
@@ -85,7 +102,7 @@ pub fn analyze_source(
     input: &str,
     options: &AnalysisOptions,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
-    let parsed = parse_spanned(input).map_err(|error| structured_error(input, error))?;
+    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
     ir::analyze_with_node_spans(
         &parsed.pipeline,
         options,
@@ -139,7 +156,7 @@ pub fn render_query_with_options(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let parsed = parse_spanned(input).map_err(|error| structured_error(input, error))?;
+    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
     let synthetic_statement_index = prepare_pipeline(
@@ -518,7 +535,7 @@ pub fn compile_with_policy(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<String, LqlError> {
-    let parsed = parse_spanned(input)?;
+    let parsed = parse_with_node_spans(input)?;
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
     let synthetic_statement_index = prepare_pipeline(

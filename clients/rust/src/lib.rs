@@ -474,7 +474,7 @@ mod dsn_tests {
             assert_eq!(parse_dsn(dsn).unwrap().endpoint, endpoint);
         }
     }
-
+}
 
 #[cfg(test)]
 mod query_value_tests {
@@ -484,13 +484,17 @@ mod query_value_tests {
 
     impl serde::Serialize for CannotSerialize {
         fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-            Err(serde::ser::Error::custom("intentional serialization failure"))
+            Err(serde::ser::Error::custom(
+                "intentional serialization failure",
+            ))
         }
     }
 
     #[test]
     fn try_new_returns_serialization_error() {
         let error = QueryValue::try_new("string", CannotSerialize).unwrap_err();
-        assert!(error.to_string().contains("intentional serialization failure"));
+        assert!(error
+            .to_string()
+            .contains("intentional serialization failure"));
     }
 }

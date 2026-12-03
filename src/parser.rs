@@ -324,7 +324,7 @@ impl Parser {
         } else {
             None
         };
-        let leading_alias = if let Some(_) = leading_alias_start {
+        let leading_alias = if leading_alias_start.is_some() {
             let name = match self.current().clone() {
                 Token::Ident(name) => name,
                 _ => unreachable!(),

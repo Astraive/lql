@@ -540,7 +540,7 @@ fn analyze_internal(
         validate_policy_fields(statement, &derived_fields, &options.policy, policy_spans)?;
         root = match statement {
             Statement::Where(expr) => {
-                let typed = type_expr(expr, &columns, options.target, &mut spans)?;
+                let typed = type_expr(expr, &columns, options.target, spans)?;
                 if typed.field_type != ValueType::Bool {
                     return Err(type_error_at("where predicate must be bool", typed.span));
                 }
@@ -571,7 +571,7 @@ fn analyze_internal(
                         ));
                     }
                 }
-                let typed = type_expr(expr, &columns, options.target, &mut spans)?;
+                let typed = type_expr(expr, &columns, options.target, spans)?;
                 columns.retain(|c| c.name != *name);
                 columns.push(TypedColumn {
                     name: name.clone(),
@@ -589,7 +589,7 @@ fn analyze_internal(
             Statement::Project(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|expr| type_expr(expr, &columns, options.target, &mut spans))
+                    .map(|expr| type_expr(expr, &columns, options.target, spans))
                     .collect::<Result<Vec<_>, _>>()?;
                 let projected = projection_columns(&typed, &columns, "project");
                 columns = projected.clone();
@@ -602,7 +602,7 @@ fn analyze_internal(
             Statement::Distinct(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, &mut spans))
+                    .map(|e| type_expr(e, &columns, options.target, spans))
                     .collect::<Result<Vec<_>, _>>()?;
                 let output = projection_columns(&typed, &columns, "distinct");
                 columns = output.clone();
@@ -619,13 +619,13 @@ fn analyze_internal(
                         aggregation
                             .arg
                             .as_ref()
-                            .map(|expr| type_expr(expr, &columns, options.target, &mut spans))
+                            .map(|expr| type_expr(expr, &columns, options.target, spans))
                             .transpose()
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let groups = by
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, &mut spans))
+                    .map(|e| type_expr(e, &columns, options.target, spans))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut output = groups
                     .iter()
@@ -695,7 +695,7 @@ fn analyze_internal(
                 }
             }
             Statement::Sort { field, order } => {
-                let typed = type_expr(field, &columns, options.target, &mut spans)?;
+                let typed = type_expr(field, &columns, options.target, spans)?;
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: vec![(typed, *order)],
@@ -706,7 +706,7 @@ fn analyze_internal(
                 let typed = keys
                     .iter()
                     .map(|(field, order)| {
-                        type_expr(field, &columns, options.target, &mut spans)
+                        type_expr(field, &columns, options.target, spans)
                             .map(|typed| (typed, *order))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -720,7 +720,7 @@ fn analyze_internal(
                 let keys = by
                     .iter()
                     .map(|e| {
-                        type_expr(e, &columns, options.target, &mut spans).map(|t| (t, *order))
+                        type_expr(e, &columns, options.target, spans).map(|t| (t, *order))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let sorted = RelationNode::Sort {

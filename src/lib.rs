@@ -924,8 +924,10 @@ mod tests {
     #[test]
     fn policy_diagnostic_points_to_disallowed_field() {
         let input = "from events | project service";
-        let mut policy = QueryPolicy::default();
-        policy.allowed_fields = vec!["event_id".to_string()];
+        let policy = QueryPolicy {
+            allowed_fields: vec!["event_id".to_string()],
+            ..QueryPolicy::default()
+        };
         let error = render_query_with_options(
             input,
             Target::DuckDB,

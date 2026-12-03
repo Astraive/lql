@@ -532,7 +532,7 @@ fn analyze_internal(
         } else {
             SourceSpanCursor::new("", &[])
         };
-        let (mut spans, policy_spans) = if Some(statement_index) == synthetic_statement_index {
+        let (spans, policy_spans) = if Some(statement_index) == synthetic_statement_index {
             (&mut synthetic_spans, &mut synthetic_policy_spans)
         } else {
             (&mut source_spans, &mut source_policy_spans)
@@ -719,9 +719,7 @@ fn analyze_internal(
             Statement::Top { count, by, order } => {
                 let keys = by
                     .iter()
-                    .map(|e| {
-                        type_expr(e, &columns, options.target, spans).map(|t| (t, *order))
-                    })
+                    .map(|e| type_expr(e, &columns, options.target, spans).map(|t| (t, *order)))
                     .collect::<Result<Vec<_>, _>>()?;
                 let sorted = RelationNode::Sort {
                     input: Box::new(root),

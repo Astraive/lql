@@ -6,6 +6,17 @@ pub struct Pipeline {
     pub statements: Vec<Statement>,
 }
 
+/// A parsed query with its source-relative UTF-8 token and statement spans.
+///
+/// The conventional [`Pipeline`] remains unchanged for callers that do not
+/// need source locations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedPipeline {
+    pub pipeline: Pipeline,
+    pub token_spans: Vec<crate::error::Span>,
+    pub statement_spans: Vec<crate::error::Span>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Statement {
     From(Source),

@@ -1,6 +1,6 @@
 use crate::ast::*;
-use crate::error::LqlError;
-use crate::lexer::Token;
+use crate::error::{LqlError, Span};
+use crate::lexer::{SpannedToken, Token};
 
 /// Default maximum nesting depth for expressions (parentheses and function calls).
 ///
@@ -11,6 +11,8 @@ pub const DEFAULT_MAX_DEPTH: usize = 128;
 
 pub struct Parser {
     tokens: Vec<Token>,
+    token_spans: Option<Vec<Span>>,
+    statement_spans: Vec<Span>,
     pos: usize,
     /// Current expression nesting depth.
     depth: usize,
@@ -31,28 +33,82 @@ impl Parser {
     pub fn with_max_depth(tokens: Vec<Token>, max_depth: usize) -> Self {
         Self {
             tokens,
+            token_spans: None,
+            statement_spans: Vec::new(),
             pos: 0,
             depth: 0,
             max_depth,
         }
     }
 
+    /// Create a parser that retains the original UTF-8 token ranges.
+    pub fn from_spanned_tokens(tokens: Vec<SpannedToken>) -> Self {
+        let (tokens, spans): (Vec<_>, Vec<_>) = tokens
+            .into_iter()
+            .map(|token| (token.token, token.span))
+            .unzip();
+        let mut parser = Self::with_max_depth(tokens, DEFAULT_MAX_DEPTH);
+        parser.token_spans = Some(spans);
+        parser
+    }
+
+    /// Create a spanned-token parser with a configurable nesting budget.
+    pub fn from_spanned_tokens_with_max_depth(tokens: Vec<SpannedToken>, max_depth: usize) -> Self {
+        let (tokens, spans): (Vec<_>, Vec<_>) = tokens
+            .into_iter()
+            .map(|token| (token.token, token.span))
+            .unzip();
+        let mut parser = Self::with_max_depth(tokens, max_depth);
+        parser.token_spans = Some(spans);
+        parser
+    }
+
+    /// Parse and retain the original token byte ranges alongside the AST.
+    pub fn parse_spanned(&mut self) -> Result<ParsedPipeline, LqlError> {
+        let pipeline = self.parse()?;
+        Ok(ParsedPipeline {
+            pipeline,
+            token_spans: self.token_spans.take().unwrap_or_default(),
+            statement_spans: std::mem::take(&mut self.statement_spans),
+        })
+    }
+
     pub fn parse(&mut self) -> Result<Pipeline, LqlError> {
+        self.statement_spans.clear();
         let mut statements = Vec::new();
 
         // First statement must be 'from'
+        let start = self.pos;
         statements.push(self.parse_from()?);
+        self.push_statement_span(start, self.pos);
 
         while self.pos < self.tokens.len() {
             self.expect_token(&Token::Pipe)?;
-            if self.check(&Token::Sort) {
-                statements.push(self.parse_sort()?);
+            let start = self.pos;
+            let statement = if self.check(&Token::Sort) {
+                self.parse_sort()?
             } else {
-                statements.push(self.parse_statement()?);
-            }
+                self.parse_statement()?
+            };
+            statements.push(statement);
+            self.push_statement_span(start, self.pos);
         }
 
         Ok(Pipeline { statements })
+    }
+
+    fn push_statement_span(&mut self, start: usize, end: usize) {
+        let span = self
+            .token_spans
+            .as_ref()
+            .and_then(|spans| {
+                Some(Span::new(
+                    spans.get(start)?.start,
+                    spans.get(end.checked_sub(1)?)?.end,
+                ))
+            })
+            .unwrap_or_else(|| Span::empty(0));
+        self.statement_spans.push(span);
     }
 
     fn parse_sort(&mut self) -> Result<Statement, LqlError> {

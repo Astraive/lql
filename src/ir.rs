@@ -341,22 +341,7 @@ pub fn analyze(
                     .iter()
                     .map(|expr| type_expr(expr, &columns, options.target))
                     .collect::<Result<Vec<_>, _>>()?;
-                let projected = if typed.len() == 1 && matches!(&typed[0].expr, Expr::Wildcard) {
-                    columns.clone()
-                } else {
-                    typed
-                        .iter()
-                        .map(|expr| TypedColumn {
-                            name: expr
-                                .symbol
-                                .clone()
-                                .unwrap_or_else(|| expression_name(&expr.expr)),
-                            field_type: expr.field_type.clone(),
-                            nullable: expr.nullable,
-                            origin: "project".to_string(),
-                        })
-                        .collect::<Vec<_>>()
-                };
+                let projected = projection_columns(&typed, &columns, "project");
                 columns = projected.clone();
                 RelationNode::Project {
                     input: Box::new(root),
@@ -369,15 +354,7 @@ pub fn analyze(
                     .iter()
                     .map(|e| type_expr(e, &columns, options.target))
                     .collect::<Result<Vec<_>, _>>()?;
-                let output = typed
-                    .iter()
-                    .map(|e| TypedColumn {
-                        name: e.symbol.clone().unwrap_or_else(|| expression_name(&e.expr)),
-                        field_type: e.field_type.clone(),
-                        nullable: e.nullable,
-                        origin: "distinct".to_string(),
-                    })
-                    .collect::<Vec<_>>();
+                let output = projection_columns(&typed, &columns, "distinct");
                 columns = output.clone();
                 RelationNode::Distinct {
                     input: Box::new(root),
@@ -935,6 +912,32 @@ fn type_expr(
 
 fn type_error(message: &str) -> DiagnosticBundle {
     DiagnosticBundle::one(Diagnostic::error("LQL103", message, Some(Span::empty(0))))
+}
+
+fn projection_columns(
+    expressions: &[TypedExpr],
+    input_columns: &[TypedColumn],
+    origin: &str,
+) -> Vec<TypedColumn> {
+    let mut columns = Vec::new();
+    for expr in expressions {
+        if matches!(&expr.expr, Expr::Wildcard)
+            || matches!(&expr.expr, Expr::Column(name) if name == "*")
+        {
+            columns.extend(input_columns.iter().cloned());
+        } else {
+            columns.push(TypedColumn {
+                name: expr
+                    .symbol
+                    .clone()
+                    .unwrap_or_else(|| expression_name(&expr.expr)),
+                field_type: expr.field_type.clone(),
+                nullable: expr.nullable,
+                origin: origin.to_string(),
+            });
+        }
+    }
+    columns
 }
 fn expression_name(expr: &Expr) -> String {
     match expr {

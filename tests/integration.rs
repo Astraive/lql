@@ -4,6 +4,12 @@ use lql::{
     QueryPolicy, Schema, Target, ValueType,
 };
 
+fn schema_without_region() -> Schema {
+    let mut schema = Schema::default_for(Target::DuckDB);
+    schema.columns.remove("region");
+    schema
+}
+
 #[test]
 fn every_catalog_builtin_renders_for_all_targets() {
     use lql::functions::{Arity, FUNCTION_CATALOG};
@@ -232,26 +238,88 @@ fn extend_replaces_existing_columns_and_keeps_new_columns_downstream() {
             .unwrap();
     assert!(added.contains("q.\"service\" AS \"service\""));
     assert!(added.contains("'west' AS \"region\""));
+    let wildcard_replacement = compile_to_duckdb(
+        r#"from events | project * | extend service = "replacement" | where service = "replacement" | project service"#,
+    )
+    .unwrap();
+    assert!(wildcard_replacement.contains("'replacement' AS \"service\""));
+    assert!(wildcard_replacement.contains("WHERE (q.\"service\" = 'replacement')"));
+    assert!(!wildcard_replacement.contains("SELECT q.*,"));
+    assert!(!wildcard_replacement.contains("AS *"));
 }
 
 #[test]
 fn extend_adds_new_column_after_wildcard_projection() {
     let plan = render_query(
-        r#"from events | project * | extend region = "west" | where region = "west" | project service, region"#,
+        r#"from events | project * | extend new_region = "west" | where new_region = "west" | project service, new_region"#,
         Target::DuckDB,
     )
     .unwrap();
 
-    assert!(plan.sql.contains("SELECT q.*, ? AS \"region\""));
-    assert!(plan.sql.contains("q.\"region\""));
+    assert!(plan.sql.contains("SELECT q.*, ? AS \"new_region\""));
+    assert!(plan.sql.contains("q.\"new_region\""));
     assert!(!plan.sql.contains("AS *"));
     assert_eq!(
         plan.output_schema
             .iter()
             .map(|column| column.name.as_str())
             .collect::<Vec<_>>(),
-        ["service", "region"]
+        ["service", "new_region"]
     );
+}
+
+#[test]
+fn extend_after_mixed_wildcard_projection_preserves_columns_and_duplicates() {
+    let plan = lql::render_query_with_options(
+        r#"from events | project *, service | extend region = "west""#,
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema_without_region(),
+        QueryPolicy::default(),
+    )
+    .unwrap();
+
+    assert!(plan.sql.contains("q.\"service\" AS \"service\""));
+    assert!(plan.sql.contains("SELECT q.*, ? AS \"region\""));
+    assert!(!plan.sql.contains("AS *"));
+    let names = plan
+        .output_schema
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(!names.contains(&"*"));
+    assert_eq!(
+        names.iter().filter(|name| **name == "service").count(),
+        2,
+        "{names:?}"
+    );
+    assert_eq!(names.last(), Some(&"region"));
+}
+
+#[test]
+fn extend_after_distinct_wildcard_preserves_columns() {
+    let plan = lql::render_query_with_options(
+        r#"from events | distinct * | extend region = "west""#,
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema_without_region(),
+        QueryPolicy::default(),
+    )
+    .unwrap();
+
+    assert!(plan.sql.contains("SELECT DISTINCT *"));
+    assert!(plan.sql.contains("SELECT q.*, ? AS \"region\""));
+    assert!(!plan.sql.contains("AS *"));
+    let names = plan
+        .output_schema
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(!names.contains(&"*"));
+    assert!(names.contains(&"service"));
+    assert_eq!(names.last(), Some(&"region"));
 }
 
 #[test]

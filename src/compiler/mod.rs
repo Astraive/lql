@@ -134,8 +134,10 @@ fn render_relation(
             let is_wildcard_projection = matches!(
                 input.as_ref(),
                 RelationNode::Project { expressions, .. }
-                    if expressions.len() == 1
-                        && matches!(&expressions[0].expr, Expr::Wildcard)
+                    | RelationNode::Distinct { expressions, .. }
+                    if expressions
+                        .iter()
+                        .any(|expression| is_wildcard_expr(&expression.expr))
             );
             if is_wildcard_projection && !input.columns().iter().any(|column| column.name == *name)
             {
@@ -172,25 +174,9 @@ fn render_relation(
             expressions,
             columns,
         } => {
+            let input_column_count = input.columns().len();
             let inner = render_relation(input, ctx)?;
-            let values = expressions
-                .iter()
-                .zip(columns)
-                .map(|(expr, column)| {
-                    let rendered = render_expr(expr, ctx, "q")?;
-                    if matches!(expr.expr, Expr::Wildcard)
-                        || matches!(&expr.expr, Expr::Column(name) if name == "*")
-                    {
-                        Ok(rendered)
-                    } else {
-                        Ok(format!(
-                            "{} AS {}",
-                            rendered,
-                            quote_identifier(&column.name, ctx.target)
-                        ))
-                    }
-                })
-                .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
+            let values = render_projection_values(expressions, input_column_count, columns, ctx)?;
             Ok(format!(
                 "SELECT {} FROM ({}) AS q",
                 values.join(", "),
@@ -202,25 +188,9 @@ fn render_relation(
             expressions,
             columns,
         } => {
+            let input_column_count = input.columns().len();
             let inner = render_relation(input, ctx)?;
-            let values = expressions
-                .iter()
-                .zip(columns)
-                .map(|(expr, column)| {
-                    let rendered = render_expr(expr, ctx, "q")?;
-                    if matches!(expr.expr, Expr::Wildcard)
-                        || matches!(&expr.expr, Expr::Column(name) if name == "*")
-                    {
-                        Ok(rendered)
-                    } else {
-                        Ok(format!(
-                            "{} AS {}",
-                            rendered,
-                            quote_identifier(&column.name, ctx.target)
-                        ))
-                    }
-                })
-                .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
+            let values = render_projection_values(expressions, input_column_count, columns, ctx)?;
             Ok(format!(
                 "SELECT DISTINCT {} FROM ({}) AS q",
                 values.join(", "),
@@ -619,6 +589,39 @@ fn render_expr(
             })
         }
     }
+}
+
+fn is_wildcard_expr(expression: &Expr) -> bool {
+    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
+}
+
+fn render_projection_values(
+    expressions: &[TypedExpr],
+    input_column_count: usize,
+    columns: &[TypedColumn],
+    ctx: &mut RenderContext,
+) -> Result<Vec<String>, DiagnosticBundle> {
+    let mut values = Vec::with_capacity(expressions.len());
+    let mut column_index = 0usize;
+    for expression in expressions {
+        let rendered = render_expr(expression, ctx, "q")?;
+        if is_wildcard_expr(&expression.expr) {
+            values.push(rendered);
+            column_index = column_index.saturating_add(input_column_count);
+        } else {
+            if let Some(column) = columns.get(column_index) {
+                values.push(format!(
+                    "{} AS {}",
+                    rendered,
+                    quote_identifier(&column.name, ctx.target)
+                ));
+            } else {
+                values.push(rendered);
+            }
+            column_index = column_index.saturating_add(1);
+        }
+    }
+    Ok(values)
 }
 
 fn typed_child(expr: &Expr) -> TypedExpr {

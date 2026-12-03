@@ -6,15 +6,81 @@ pub struct Pipeline {
     pub statements: Vec<Statement>,
 }
 
-/// A parsed query with its source-relative UTF-8 token and statement spans.
+/// A parsed query with its source-relative UTF-8 spans.
 ///
 /// The conventional [`Pipeline`] remains unchanged for callers that do not
-/// need source locations.
+/// need source locations. `node_spans` mirrors the pipeline structurally and
+/// is deliberately not serialized with the AST.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedPipeline {
     pub pipeline: Pipeline,
     pub token_spans: Vec<crate::error::Span>,
     pub statement_spans: Vec<crate::error::Span>,
+    pub node_spans: NodeSpans,
+}
+
+/// Exact parser-retained locations for statements and their semantic nodes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NodeSpans {
+    pub statements: Vec<StatementNodeSpans>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatementNodeSpans {
+    pub span: crate::error::Span,
+    pub source: Option<crate::error::Span>,
+    pub expressions: Vec<ExprNodeSpans>,
+    pub aggregations: Vec<AggregateNodeSpans>,
+}
+
+impl Default for StatementNodeSpans {
+    fn default() -> Self {
+        Self {
+            span: crate::error::Span::empty(0),
+            source: None,
+            expressions: Vec::new(),
+            aggregations: Vec::new(),
+        }
+    }
+}
+
+/// An expression location tree in AST child traversal order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExprNodeSpans {
+    pub span: crate::error::Span,
+    pub name: Option<crate::error::Span>,
+    pub alias: Option<crate::error::Span>,
+    pub children: Vec<ExprNodeSpans>,
+}
+
+impl Default for ExprNodeSpans {
+    fn default() -> Self {
+        Self {
+            span: crate::error::Span::empty(0),
+            name: None,
+            alias: None,
+            children: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateNodeSpans {
+    pub span: crate::error::Span,
+    pub function: crate::error::Span,
+    pub argument: Option<ExprNodeSpans>,
+    pub alias: Option<crate::error::Span>,
+}
+
+impl Default for AggregateNodeSpans {
+    fn default() -> Self {
+        Self {
+            span: crate::error::Span::empty(0),
+            function: crate::error::Span::empty(0),
+            argument: None,
+            alias: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

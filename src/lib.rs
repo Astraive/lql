@@ -80,13 +80,20 @@ pub fn analyze_pipeline(
     ir::analyze(pipeline, options)
 }
 
-/// Parse and analyze source while retaining token spans through semantic analysis.
+/// Parse and analyze source using structurally retained semantic spans.
 pub fn analyze_source(
     input: &str,
     options: &AnalysisOptions,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     let parsed = parse_spanned(input).map_err(|error| structured_error(input, error))?;
-    ir::analyze_with_spans(&parsed.pipeline, options, input, &parsed.token_spans, None)
+    ir::analyze_with_node_spans(
+        &parsed.pipeline,
+        options,
+        input,
+        &parsed.token_spans,
+        &parsed.node_spans,
+        None,
+    )
 }
 
 /// Parse, analyze and render a parameterized query plan.
@@ -134,6 +141,7 @@ pub fn render_query_with_options(
 ) -> Result<CompiledQuery, DiagnosticBundle> {
     let parsed = parse_spanned(input).map_err(|error| structured_error(input, error))?;
     let mut pipeline = parsed.pipeline;
+    let mut node_spans = parsed.node_spans;
     let synthetic_statement_index = prepare_pipeline(
         &mut pipeline,
         parameters,
@@ -142,17 +150,23 @@ pub fn render_query_with_options(
         input,
         &parsed.token_spans,
     )?;
+    if let Some(index) = synthetic_statement_index {
+        node_spans
+            .statements
+            .insert(index, ast::StatementNodeSpans::default());
+    }
     let options = AnalysisOptions {
         schema,
         target,
         policy,
         language_version: "0.1".to_string(),
     };
-    let typed = ir::analyze_with_spans(
+    let typed = ir::analyze_with_node_spans(
         &pipeline,
         &options,
         input,
         &parsed.token_spans,
+        &node_spans,
         synthetic_statement_index,
     )?;
     compiler::render(&typed, target)
@@ -887,5 +901,50 @@ mod tests {
         .unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "service");
+    }
+    #[test]
+    fn function_name_diagnostic_uses_structural_name_span() {
+        let input = "from events | project missing_fn(event_id)";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "missing_fn");
+    }
+
+    #[test]
+    fn aggregate_type_diagnostic_uses_argument_span() {
+        let input = "from events | summarize sum(service)";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "service");
+    }
+
+    #[test]
+    fn duplicate_aggregate_alias_uses_second_alias_span() {
+        let input = "from events | summarize count() as value, sum(duration_ms) as value";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(span.start, input.rfind("value").unwrap());
+        assert_eq!(&input[span.start..span.end], "value");
+    }
+
+    #[test]
+    fn semantic_spans_are_utf8_byte_offsets() {
+        let input = "# café\nfrom events | project absent_field";
+        let error = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let span = error.diagnostics[0].primary_span.unwrap();
+        assert_eq!(&input[span.start..span.end], "absent_field");
+        assert!(input.is_char_boundary(span.start) && input.is_char_boundary(span.end));
+    }
+
+    #[test]
+    fn parameter_binding_survives_structural_analysis() {
+        let query = render_query_with_parameters(
+            "from events | where service = $service",
+            Target::DuckDB,
+            &serde_json::json!({"service": {"type": "string", "value": "checkout"}}),
+        )
+        .unwrap();
+        assert_eq!(query.parameters.len(), 1);
+        assert_eq!(query.parameters[0].value, serde_json::json!("checkout"));
     }
 }

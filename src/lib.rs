@@ -18,7 +18,7 @@ pub mod validate;
 use crate::ast::Literal;
 use std::collections::HashSet;
 
-pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, Statement};
+pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline, Statement};
 pub use compiler::{BoundValue, CompiledQuery, Target};
 pub use error::{Diagnostic, DiagnosticBundle, LqlError, Severity, Span};
 pub use ir::{
@@ -45,7 +45,7 @@ pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Pipeline, L
 }
 
 /// Parse LQL input and retain exact UTF-8 byte ranges for its lexical tokens.
-pub fn parse_spanned(input: &str) -> Result<ast::ParsedPipeline, LqlError> {
+pub fn parse_spanned(input: &str) -> Result<ast::SpannedParsedPipeline, LqlError> {
     parse_spanned_with_max_depth(input, DEFAULT_MAX_DEPTH)
 }
 
@@ -53,7 +53,7 @@ pub fn parse_spanned(input: &str) -> Result<ast::ParsedPipeline, LqlError> {
 pub fn parse_spanned_with_max_depth(
     input: &str,
     max_depth: usize,
-) -> Result<ast::ParsedPipeline, LqlError> {
+) -> Result<ast::SpannedParsedPipeline, LqlError> {
     let tokens = lexer::Lexer::new(input).tokenize_spanned()?;
     parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth).parse_spanned()
 }
@@ -736,6 +736,18 @@ mod wasm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parsed_pipeline_retains_legacy_struct_literal_shape() {
+        let parsed = ParsedPipeline {
+            pipeline: Pipeline {
+                statements: Vec::new(),
+            },
+            token_spans: Vec::new(),
+            statement_spans: Vec::new(),
+        };
+        assert!(parsed.pipeline.statements.is_empty());
+    }
 
     #[test]
     fn full_pipeline_duckdb() {

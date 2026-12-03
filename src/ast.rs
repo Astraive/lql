@@ -6,13 +6,23 @@ pub struct Pipeline {
     pub statements: Vec<Statement>,
 }
 
-/// A parsed query with its source-relative UTF-8 spans.
+/// A parsed query with source-relative token and statement spans.
 ///
-/// The conventional [`Pipeline`] remains unchanged for callers that do not
-/// need source locations. `node_spans` mirrors the pipeline structurally and
-/// is deliberately not serialized with the AST.
+/// This legacy result remains constructible with its original fields. Use
+/// [`SpannedParsedPipeline`] when structural semantic spans are also needed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedPipeline {
+    pub pipeline: Pipeline,
+    pub token_spans: Vec<crate::error::Span>,
+    pub statement_spans: Vec<crate::error::Span>,
+}
+
+/// A parsed query with source-relative spans for tokens, statements and nodes.
+///
+/// `node_spans` mirrors the pipeline structurally and is deliberately not
+/// serialized with the AST.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpannedParsedPipeline {
     pub pipeline: Pipeline,
     pub token_spans: Vec<crate::error::Span>,
     pub statement_spans: Vec<crate::error::Span>,

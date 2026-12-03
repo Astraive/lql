@@ -70,9 +70,9 @@ impl Parser {
     }
 
     /// Parse and retain the original token byte ranges alongside the AST.
-    pub fn parse_spanned(&mut self) -> Result<ParsedPipeline, LqlError> {
+    pub fn parse_spanned(&mut self) -> Result<SpannedParsedPipeline, LqlError> {
         let pipeline = self.parse()?;
-        Ok(ParsedPipeline {
+        Ok(SpannedParsedPipeline {
             pipeline,
             token_spans: self.token_spans.take().unwrap_or_default(),
             statement_spans: std::mem::take(&mut self.statement_spans),
@@ -81,6 +81,7 @@ impl Parser {
             },
         })
     }
+
     pub fn parse(&mut self) -> Result<Pipeline, LqlError> {
         self.statement_spans.clear();
         self.node_spans.clear();
@@ -1001,7 +1002,7 @@ mod tests {
         let tokens = Lexer::new(input).tokenize().unwrap();
         Parser::new(tokens).parse().unwrap()
     }
-    fn parse_spanned(input: &str) -> ParsedPipeline {
+    fn parse_spanned(input: &str) -> SpannedParsedPipeline {
         let tokens = Lexer::new(input).tokenize_spanned().unwrap();
         Parser::from_spanned_tokens(tokens).parse_spanned().unwrap()
     }

@@ -131,6 +131,21 @@ fn render_relation(
             columns,
         } => {
             let inner = render_relation(input, ctx)?;
+            let is_wildcard_projection = matches!(
+                input.as_ref(),
+                RelationNode::Project { expressions, .. }
+                    if expressions.len() == 1
+                        && matches!(&expressions[0].expr, Expr::Wildcard)
+            );
+            if is_wildcard_projection && !input.columns().iter().any(|column| column.name == *name)
+            {
+                return Ok(format!(
+                    "SELECT q.*, {} AS {} FROM ({}) AS q",
+                    render_expr(expr, ctx, "q")?,
+                    quote_identifier(name, ctx.target),
+                    inner
+                ));
+            }
             let values = columns
                 .iter()
                 .map(|column| {

@@ -235,6 +235,26 @@ fn extend_replaces_existing_columns_and_keeps_new_columns_downstream() {
 }
 
 #[test]
+fn extend_adds_new_column_after_wildcard_projection() {
+    let plan = render_query(
+        r#"from events | project * | extend region = "west" | where region = "west" | project service, region"#,
+        Target::DuckDB,
+    )
+    .unwrap();
+
+    assert!(plan.sql.contains("SELECT q.*, ? AS \"region\""));
+    assert!(plan.sql.contains("q.\"region\""));
+    assert!(!plan.sql.contains("AS *"));
+    assert_eq!(
+        plan.output_schema
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>(),
+        ["service", "region"]
+    );
+}
+
+#[test]
 fn extend_resolves_and_replaces_computed_projection_alias() {
     let plan = render_query(
         "from events | project magnitude = abs(duration_ms) | extend adjusted = magnitude + 1 | extend magnitude = adjusted + 1 | where magnitude > 2 | project magnitude, adjusted",

@@ -341,18 +341,22 @@ pub fn analyze(
                     .iter()
                     .map(|expr| type_expr(expr, &columns, options.target))
                     .collect::<Result<Vec<_>, _>>()?;
-                let projected = typed
-                    .iter()
-                    .map(|expr| TypedColumn {
-                        name: expr
-                            .symbol
-                            .clone()
-                            .unwrap_or_else(|| expression_name(&expr.expr)),
-                        field_type: expr.field_type.clone(),
-                        nullable: expr.nullable,
-                        origin: "project".to_string(),
-                    })
-                    .collect::<Vec<_>>();
+                let projected = if typed.len() == 1 && matches!(&typed[0].expr, Expr::Wildcard) {
+                    columns.clone()
+                } else {
+                    typed
+                        .iter()
+                        .map(|expr| TypedColumn {
+                            name: expr
+                                .symbol
+                                .clone()
+                                .unwrap_or_else(|| expression_name(&expr.expr)),
+                            field_type: expr.field_type.clone(),
+                            nullable: expr.nullable,
+                            origin: "project".to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                };
                 columns = projected.clone();
                 RelationNode::Project {
                     input: Box::new(root),

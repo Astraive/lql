@@ -379,7 +379,9 @@ fn cli_help_and_version_flags_succeed() {
 #[test]
 fn docker_default_argument_is_a_supported_version_flag() {
     let dockerfile = include_str!("../Dockerfile");
-    assert!(dockerfile.lines().any(|line| line.trim() == r#"CMD ["--version"]"#));
+    assert!(dockerfile
+        .lines()
+        .any(|line| line.trim() == r#"CMD ["--version"]"#));
 
     let output = run(&["--version"]);
     assert!(output.status.success());
@@ -407,7 +409,9 @@ fn command_option_value_matching_action_flag_does_not_intercept_dispatch() {
         .recv_timeout(Duration::from_secs(5))
         .expect("collector should receive the query");
     assert!(
-        request.to_ascii_lowercase().contains("x-loza-service: --version"),
+        request
+            .to_ascii_lowercase()
+            .contains("x-loza-service: --version"),
         "{request}"
     );
 }

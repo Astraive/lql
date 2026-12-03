@@ -25,6 +25,7 @@
 - Derive advertised protocol targets from the canonical target definitions.
 - Give unaliased nonstandard aggregates function-specific output names to avoid collisions.
 - Validate the DuckDB schema configuration mapping before accessing its properties.
+- Expose serialization failures from Rust client query-value construction.
 
 
 - Replace existing columns when rendering extend stages.

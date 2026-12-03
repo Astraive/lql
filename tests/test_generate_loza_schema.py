@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -63,6 +64,56 @@ class LogicalTypeTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "first_service.*second_service.*service"):
                 generate_loza_schema.generate(root, defaults)
+    def test_duckdb_must_be_a_mapping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "defaults.yaml"
+            for value in ("null", "[]"):
+                path.write_text(f"duckdb: {value}\n", encoding="utf-8")
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "duckdb must be a mapping"):
+                    generate_loza_schema._physical_config(path)
+
+    def test_falsy_non_mapping_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "defaults.yaml"
+            for value in ("[]", "false", "0", "null", "!!null", '!!null ""', "&a"):
+                path.write_text(f"{value}\n", encoding="utf-8")
+                with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "configuration must be a mapping"
+                ):
+                    generate_loza_schema._physical_config(path)
+
+    def test_empty_document_uses_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "defaults.yaml"
+            expected = {
+                "table": "events",
+                "raw": "raw",
+                "projections": {},
+                "column_types": {},
+            }
+            for value in ("# no configuration\n", "---", "---\n...\n"):
+                path.write_text(value, encoding="utf-8")
+                with self.subTest(value=value):
+                    self.assertEqual(
+                        generate_loza_schema._physical_config(path), expected
+                    )
+
+    def test_root_mapping_preserves_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "defaults.yaml"
+            path.write_text(
+                "duckdb:\n  table: custom_events\n  raw_column: payload\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                generate_loza_schema._physical_config(path),
+                {
+                    "table": "custom_events",
+                    "raw": "payload",
+                    "projections": {},
+                    "column_types": {},
+                },
+            )
 
 if __name__ == "__main__":
     unittest.main()

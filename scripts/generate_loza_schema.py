@@ -71,8 +71,39 @@ def _flatten(properties: dict[str, Any], required: set[str], prefix: str = "") -
 
 
 def _physical_config(defaults_path: Path) -> dict[str, Any]:
-    config = yaml.safe_load(defaults_path.read_text(encoding="utf-8")) or {}
+    contents = defaults_path.read_text(encoding="utf-8")
+    config = yaml.safe_load(contents)
+    if config is None:
+        root_event = next(
+            (
+                event
+                for event in yaml.parse(contents, Loader=yaml.SafeLoader)
+                if isinstance(
+                    event,
+                    (
+                        yaml.ScalarEvent,
+                        yaml.SequenceStartEvent,
+                        yaml.MappingStartEvent,
+                    ),
+                )
+            ),
+            None,
+        )
+        if root_event is not None and not (
+            isinstance(root_event, yaml.ScalarEvent)
+            and root_event.tag is None
+            and root_event.implicit[0]
+            and root_event.value == ""
+            and root_event.style is None
+            and root_event.anchor is None
+        ):
+            raise ValueError("configuration must be a mapping")
+        config = {}
+    if not isinstance(config, dict):
+        raise ValueError("configuration must be a mapping")
     duckdb = config.get("duckdb", {})
+    if not isinstance(duckdb, dict):
+        raise ValueError("duckdb must be a mapping")
     schema = duckdb.get("schema", {})
     column_types = duckdb.get("column_types", {})
     if not isinstance(schema, dict) or not isinstance(column_types, dict):

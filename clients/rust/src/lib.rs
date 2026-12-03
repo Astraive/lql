@@ -427,14 +427,21 @@ fn malformed_message(message: &str) -> QueryError {
 }
 fn decode_column(value: &Value) -> Result<QueryColumn, QueryError> {
     if let Some(name) = value.as_str() {
+        if name.is_empty() {
+            return Err(malformed_message("LQL response has invalid columns"));
+        }
         return Ok(QueryColumn {
             name: name.into(),
             value_type: String::new(),
             nullable: false,
         });
     }
-    serde_json::from_value(value.clone())
-        .map_err(|error| malformed_error("LQL response has invalid columns", error))
+    let column: QueryColumn = serde_json::from_value(value.clone())
+        .map_err(|error| malformed_error("LQL response has invalid columns", error))?;
+    if column.name.is_empty() {
+        return Err(malformed_message("LQL response has invalid columns"));
+    }
+    Ok(column)
 }
 
 fn decode_columns(payload: &Value) -> Result<Vec<QueryColumn>, QueryError> {
@@ -519,7 +526,12 @@ mod response_column_tests {
 
     #[test]
     fn missing_or_invalid_columns_are_malformed_responses() {
-        for payload in [json!({"rows": []}), json!({"columns": [7], "rows": []})] {
+        for payload in [
+            json!({"rows": []}),
+            json!({"columns": [7], "rows": []}),
+            json!({"columns": [""], "rows": []}),
+            json!({"columns": [{"name": "", "type": "string"}], "rows": []}),
+        ] {
             let error = decode_columns(&payload).unwrap_err();
             assert_eq!(error.category, ErrorCategory::MalformedResponse);
         }

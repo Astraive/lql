@@ -137,6 +137,22 @@ impl RelationNode {
             | Self::TimeSeries { columns, .. } => columns,
         }
     }
+    pub(crate) fn preserves_wildcard_output(&self) -> bool {
+        match self {
+            Self::Project { expressions, .. } | Self::Distinct { expressions, .. } => expressions
+                .iter()
+                .any(|expression| is_wildcard_projection_expr(&expression.expr)),
+            Self::Filter { input, .. }
+            | Self::Sort { input, .. }
+            | Self::Limit { input, .. }
+            | Self::Offset { input, .. } => input.preserves_wildcard_output(),
+            Self::Extend { input, name, .. } => {
+                !input.columns().iter().any(|column| column.name == *name)
+                    && input.preserves_wildcard_output()
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -321,6 +337,15 @@ pub fn analyze(
                 }
             }
             Statement::Extend { name, expr } => {
+                let can_pass_wildcard = !columns.iter().any(|column| column.name == *name)
+                    && root.preserves_wildcard_output();
+                if let Some(duplicate) = duplicate_column_name(&columns) {
+                    if !can_pass_wildcard {
+                        return Err(type_error(&format!(
+                            "EXTEND cannot safely reproject duplicate output column '{duplicate}'; disambiguate the projection first"
+                        )));
+                    }
+                }
                 let typed = type_expr(expr, &columns, options.target)?;
                 columns.retain(|c| c.name != *name);
                 columns.push(TypedColumn {
@@ -691,7 +716,13 @@ fn type_expr(
             Ok(typed)
         }
         Expr::Column(name) => {
-            if let Some(column) = columns.iter().find(|c| c.name == *name) {
+            let mut matching_columns = columns.iter().filter(|column| column.name == *name);
+            if let Some(column) = matching_columns.next() {
+                if matching_columns.next().is_some() {
+                    return fail(format!(
+                        "ambiguous field '{name}' appears more than once in the current projection"
+                    ));
+                }
                 return Ok(TypedExpr {
                     expr: expr.clone(),
                     field_type: column.field_type.clone(),
@@ -912,6 +943,21 @@ fn type_expr(
 
 fn type_error(message: &str) -> DiagnosticBundle {
     DiagnosticBundle::one(Diagnostic::error("LQL103", message, Some(Span::empty(0))))
+}
+
+fn duplicate_column_name(columns: &[TypedColumn]) -> Option<&str> {
+    let mut names = HashSet::with_capacity(columns.len());
+    columns.iter().find_map(|column| {
+        if names.insert(column.name.as_str()) {
+            None
+        } else {
+            Some(column.name.as_str())
+        }
+    })
+}
+
+fn is_wildcard_projection_expr(expression: &Expr) -> bool {
+    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
 }
 
 fn projection_columns(

@@ -298,6 +298,47 @@ fn extend_after_mixed_wildcard_projection_preserves_columns_and_duplicates() {
 }
 
 #[test]
+fn extend_after_filtered_mixed_wildcard_preserves_duplicate_columns() {
+    let plan = lql::render_query_with_options(
+        r#"from events | project *, service | where duration_ms > 0 | extend region = "west""#,
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema_without_region(),
+        QueryPolicy::default(),
+    )
+    .unwrap();
+
+    assert!(plan.sql.contains("SELECT q.*, ? AS \"region\""));
+    assert!(!plan.sql.contains("AS *"));
+    let names = plan
+        .output_schema
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names.iter().filter(|name| **name == "service").count(), 2);
+    assert_eq!(names.last(), Some(&"region"));
+}
+
+#[test]
+fn extend_rejects_replacement_with_duplicate_output_columns() {
+    let error = lql::render_query_with_options(
+        r#"from events | project *, service | extend region = "west""#,
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        Schema::duckdb_default(),
+        QueryPolicy::default(),
+    )
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains("duplicate output column"),
+        "{error}"
+    );
+}
+
+#[test]
 fn extend_after_distinct_wildcard_preserves_columns() {
     let plan = lql::render_query_with_options(
         r#"from events | distinct * | extend region = "west""#,

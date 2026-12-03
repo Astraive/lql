@@ -131,14 +131,7 @@ fn render_relation(
             columns,
         } => {
             let inner = render_relation(input, ctx)?;
-            let is_wildcard_projection = matches!(
-                input.as_ref(),
-                RelationNode::Project { expressions, .. }
-                    | RelationNode::Distinct { expressions, .. }
-                    if expressions
-                        .iter()
-                        .any(|expression| is_wildcard_expr(&expression.expr))
-            );
+            let is_wildcard_projection = input.preserves_wildcard_output();
             if is_wildcard_projection && !input.columns().iter().any(|column| column.name == *name)
             {
                 return Ok(format!(

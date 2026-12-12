@@ -3,7 +3,7 @@ pub mod duckdb;
 
 use crate::ast::{AggFunction, BinOp, Expr, Literal, UnaryOp};
 use crate::error::{Diagnostic, DiagnosticBundle, Span};
-use crate::escape::quote_identifier;
+use crate::escape::{quote_identifier, quote_string_literal};
 use crate::functions::{is_builtin_function, validate_function_arity};
 use crate::ir::{RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline, ValueType};
 use serde::{Deserialize, Serialize};
@@ -156,54 +156,50 @@ fn render_relation(
             physical_columns,
         } => {
             let table = quote_identifier(source, ctx.target);
-            if physical_columns
-                .iter()
-                .any(|mapping| mapping.logical != mapping.physical || mapping.storage == "raw")
-            {
-                let values = columns
-                    .iter()
-                    .map(|column| {
-                        let mapping = physical_columns
-                            .iter()
-                            .find(|mapping| mapping.logical == column.name);
-                        let mut item = match mapping {
-                            Some(mapping) if mapping.storage == "raw" => {
-                                let expression = mapping.expression.as_deref().ok_or_else(|| {
-                                    DiagnosticBundle::one(Diagnostic::error(
-                                        "LQL202",
-                                        format!(
-                                            "raw mapping for column '{}' is missing a schema expression",
-                                            column.name
-                                        ),
-                                        Some(Span::empty(0)),
-                                    ))
-                                })?;
-                                SqlFragment::literal(expression)
-                            }
-                            Some(mapping) => SqlFragment::literal(format!(
-                                "{}.{}",
-                                table,
-                                quote_identifier(&mapping.physical, ctx.target)
-                            )),
-                            None => SqlFragment::literal(format!(
-                                "{}.{}",
-                                table,
-                                quote_identifier(&column.name, ctx.target)
-                            )),
-                        };
-                        item.push_str(" AS ");
-                        item.push_str(&quote_identifier(&column.name, ctx.target));
-                        Ok(item)
-                    })
-                    .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
-                let mut sql = SqlFragment::literal("SELECT ");
-                sql.push_joined(&values, ", ");
-                sql.push_str(" FROM ");
-                sql.push_str(&table);
-                Ok(sql)
-            } else {
-                Ok(SqlFragment::literal(format!("SELECT * FROM {}", table)))
+            if columns.is_empty() {
+                return Ok(SqlFragment::literal(format!("SELECT 1 FROM {}", table)));
             }
+            let values = columns
+                .iter()
+                .map(|column| {
+                    let mapping = physical_columns
+                        .iter()
+                        .find(|mapping| mapping.logical == column.name);
+                    let mut item = match mapping {
+                        Some(mapping) if mapping.storage == "raw" => {
+                            let expression = mapping.expression.as_deref().ok_or_else(|| {
+                                DiagnosticBundle::one(Diagnostic::error(
+                                    "LQL202",
+                                    format!(
+                                        "raw mapping for column '{}' is missing a schema expression",
+                                        column.name
+                                    ),
+                                    Some(Span::empty(0)),
+                                ))
+                            })?;
+                            SqlFragment::literal(expression)
+                        }
+                        Some(mapping) => SqlFragment::literal(format!(
+                            "{}.{}",
+                            table,
+                            quote_identifier(&mapping.physical, ctx.target)
+                        )),
+                        None => SqlFragment::literal(format!(
+                            "{}.{}",
+                            table,
+                            quote_identifier(&column.name, ctx.target)
+                        )),
+                    };
+                    item.push_str(" AS ");
+                    item.push_str(&quote_identifier(&column.name, ctx.target));
+                    Ok(item)
+                })
+                .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
+            let mut sql = SqlFragment::literal("SELECT ");
+            sql.push_joined(&values, ", ");
+            sql.push_str(" FROM ");
+            sql.push_str(&table);
+            Ok(sql)
         }
         RelationNode::Filter {
             input, predicate, ..
@@ -293,13 +289,27 @@ fn render_relation(
             input,
             aggregations,
             groups,
-            ..
+            columns,
         } => {
             let inner = render_relation(input, ctx)?;
-            let mut values = groups
+            let group_exprs = groups
                 .iter()
                 .map(|expr| render_expr(expr, ctx, "q"))
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut values = group_exprs
+                .iter()
+                .enumerate()
+                .map(|(index, expr)| {
+                    if let Some(column) = columns.get(index) {
+                        let mut item = expr.clone();
+                        item.push_str(" AS ");
+                        item.push_str(&quote_identifier(&column.name, ctx.target));
+                        item
+                    } else {
+                        expr.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
             values.extend(
                 aggregations
                     .iter()
@@ -315,7 +325,7 @@ fn render_relation(
                 sql.push_str(" GROUP BY ");
                 match ctx.target {
                     Target::ClickHouse => {
-                        sql.push_joined(&values[..groups.len()], ", ");
+                        sql.push_joined(&group_exprs, ", ");
                     }
                     Target::DuckDB | Target::PostgreSQL => {
                         let ordinals = (1..=groups.len())
@@ -542,7 +552,7 @@ fn render_expr(
                     }
                 },
                 BinOp::StartsWith => match ctx.target {
-                    Target::DuckDB => {
+                    Target::DuckDB | Target::PostgreSQL => {
                         let mut out = SqlFragment::literal("starts_with(");
                         out.push_fragment(left_value);
                         out.push_str(", ");
@@ -556,13 +566,6 @@ fn render_expr(
                         out.push_str(", ");
                         out.push_fragment(right_value);
                         out.push_str(")");
-                        out
-                    }
-                    Target::PostgreSQL => {
-                        let mut out = left_value;
-                        out.push_str(" LIKE (");
-                        out.push_fragment(right_value);
-                        out.push_str(" || '%')");
                         out
                     }
                 },
@@ -585,9 +588,9 @@ fn render_expr(
                     }
                     Target::PostgreSQL => {
                         let mut out = left_value;
-                        out.push_str(" LIKE ('%' || ");
+                        out.push_str(" LIKE ('%' || REPLACE(REPLACE(REPLACE(");
                         out.push_fragment(right_value);
-                        out.push_str(")");
+                        out.push_str(", '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'");
                         out
                     }
                 },
@@ -627,6 +630,13 @@ fn render_expr(
                         out
                     }
                 },
+                BinOp::Div if ctx.target == Target::PostgreSQL => {
+                    let mut out = SqlFragment::literal("CAST(");
+                    out.push_fragment(left_value);
+                    out.push_str(" AS DOUBLE PRECISION) / ");
+                    out.push_fragment(right_value);
+                    out
+                }
                 _ => {
                     let mut out = left_value;
                     out.push_str(&format!(" {} ", op));
@@ -723,11 +733,7 @@ fn render_expr(
                     out.push_str(")");
                     out
                 }
-                "typeof" => match ctx.target {
-                    Target::DuckDB => SqlFragment::wrap("TYPEOF(", next_arg(), ")"),
-                    Target::ClickHouse => SqlFragment::wrap("toTypeName(", next_arg(), ")"),
-                    Target::PostgreSQL => SqlFragment::wrap("pg_typeof(", next_arg(), ")"),
-                },
+                "typeof" => render_typeof(&next_arg(), ctx.target),
                 "replace" => {
                     let prefix = match ctx.target {
                         Target::DuckDB | Target::PostgreSQL => "REPLACE(",
@@ -762,10 +768,22 @@ fn render_expr(
                 "abs" => SqlFragment::wrap("ABS(", next_arg(), ")"),
                 "round" => {
                     let rest: Vec<SqlFragment> = vals.collect();
-                    let mut out = SqlFragment::literal("ROUND(");
-                    out.push_joined(&rest, ", ");
-                    out.push_str(")");
-                    out
+                    if ctx.target == Target::PostgreSQL && rest.len() == 2 {
+                        let mut iter = rest.into_iter();
+                        let value = iter.next().unwrap_or_default();
+                        let scale = iter.next().unwrap_or_default();
+                        let mut out = SqlFragment::literal("CAST(ROUND(CAST(");
+                        out.push_fragment(value);
+                        out.push_str(" AS NUMERIC), CAST(");
+                        out.push_fragment(scale);
+                        out.push_str(" AS INTEGER)) AS DOUBLE PRECISION)");
+                        out
+                    } else {
+                        let mut out = SqlFragment::literal("ROUND(");
+                        out.push_joined(&rest, ", ");
+                        out.push_str(")");
+                        out
+                    }
                 }
                 "floor" => SqlFragment::wrap("FLOOR(", next_arg(), ")"),
                 "ceil" => SqlFragment::wrap("CEIL(", next_arg(), ")"),
@@ -820,11 +838,15 @@ fn render_expr(
                             out
                         }
                         Target::ClickHouse => {
-                            let mut out = SqlFragment::literal("splitByString(");
+                            let mut out = SqlFragment::literal("if(isNull(");
+                            out.push_fragment_ref(&a0);
+                            out.push_str(") OR isNull(");
+                            out.push_fragment_ref(&a1);
+                            out.push_str("), emptyArrayString(), splitByString(ifNull(");
                             out.push_fragment(a1);
-                            out.push_str(", ");
+                            out.push_str(", ''), ifNull(");
                             out.push_fragment(a0);
-                            out.push_str(")");
+                            out.push_str(", '')))");
                             out
                         }
                         Target::PostgreSQL => {
@@ -875,6 +897,84 @@ fn render_expr(
                     )));
                 }
             })
+        }
+    }
+}
+
+fn render_typeof_template(template: &str, t: &SqlFragment) -> SqlFragment {
+    let mut out = SqlFragment::default();
+    for (idx, chunk) in template.split("{t}").enumerate() {
+        if idx > 0 {
+            out.push_fragment_ref(t);
+        }
+        if !chunk.is_empty() {
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
+fn render_typeof(expr: &SqlFragment, target: Target) -> SqlFragment {
+    match target {
+        Target::DuckDB => {
+            let t = SqlFragment::wrap("LOWER(TYPEOF(", expr.clone(), "))");
+            render_typeof_template(
+                "CASE \
+                 WHEN {t} LIKE '%[]' OR {t} LIKE 'array%' OR {t} LIKE 'list%' THEN 'array' \
+                 WHEN {t} = 'boolean' THEN 'bool' \
+                 WHEN {t} IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' \
+                 WHEN {t} IN ('float', 'double') THEN 'float' \
+                 WHEN {t} LIKE 'decimal%' THEN 'decimal' \
+                 WHEN {t} = 'varchar' THEN 'string' \
+                 WHEN {t} LIKE 'timestamp%' OR {t} = 'date' THEN 'timestamp' \
+                 WHEN {t} = 'interval' THEN 'duration' \
+                 WHEN {t} = 'json' THEN 'json' \
+                 WHEN {t} LIKE 'struct%' OR {t} LIKE 'map%' THEN 'object' \
+                 WHEN {t} = 'sqlnull' THEN 'unknown' \
+                 ELSE {t} END",
+                &t,
+            )
+        }
+        Target::ClickHouse => {
+            let t = SqlFragment::wrap(
+                "lower(replaceRegexpOne(replaceRegexpOne(toTypeName(",
+                expr.clone(),
+                "), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1'))",
+            );
+            render_typeof_template(
+                "CASE \
+                 WHEN {t} LIKE 'array(%' THEN 'array' \
+                 WHEN {t} = 'bool' THEN 'bool' \
+                 WHEN {t} IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' \
+                 WHEN {t} IN ('float32', 'float64') THEN 'float' \
+                 WHEN {t} LIKE 'decimal%' THEN 'decimal' \
+                 WHEN {t} IN ('string', 'uuid') OR {t} LIKE 'fixedstring%' THEN 'string' \
+                 WHEN {t} LIKE 'datetime%' OR {t} IN ('date', 'date32') THEN 'timestamp' \
+                 WHEN {t} LIKE 'interval%' THEN 'duration' \
+                 WHEN {t} = 'json' OR {t} LIKE 'object%' THEN 'json' \
+                 WHEN {t} LIKE 'map(%' OR {t} LIKE 'tuple(%' THEN 'object' \
+                 WHEN {t} = 'nothing' THEN 'unknown' \
+                 ELSE {t} END",
+                &t,
+            )
+        }
+        Target::PostgreSQL => {
+            let t = SqlFragment::wrap("LOWER(CAST(pg_typeof(", expr.clone(), ") AS TEXT))");
+            render_typeof_template(
+                "CASE \
+                 WHEN {t} LIKE '%[]' THEN 'array' \
+                 WHEN {t} = 'boolean' THEN 'bool' \
+                 WHEN {t} IN ('smallint', 'integer', 'bigint') THEN 'int' \
+                 WHEN {t} IN ('real', 'double precision') THEN 'float' \
+                 WHEN {t} LIKE 'numeric%' THEN 'decimal' \
+                 WHEN {t} IN ('text', 'bpchar', 'name', 'uuid') OR {t} LIKE 'character%' THEN 'string' \
+                 WHEN {t} LIKE 'timestamp%' OR {t} = 'date' THEN 'timestamp' \
+                 WHEN {t} = 'interval' THEN 'duration' \
+                 WHEN {t} IN ('json', 'jsonb') THEN 'json' \
+                 WHEN {t} IN ('record', 'hstore') THEN 'object' \
+                 ELSE {t} END",
+                &t,
+            )
         }
     }
 }
@@ -1036,43 +1136,6 @@ fn clickhouse_type(ty: &ValueType) -> &'static str {
     }
 }
 
-/// Escape a string value for embedding in a single-quoted SQL literal of the
-/// given dialect. ClickHouse treats backslash as an escape character, so it
-/// requires backslashes (and control characters) to be escaped in addition to
-/// doubling/escaping the quote. DuckDB and PostgreSQL use standard SQL
-/// semantics where only the single quote is special.
-pub(crate) fn escape_string_literal(value: &str, target: Target) -> String {
-    match target {
-        Target::ClickHouse => escape_clickhouse(value, '\''),
-        Target::DuckDB | Target::PostgreSQL => value.replace('\'', "''"),
-    }
-}
-
-/// Compatibility wrapper using [`crate::ir::QueryPolicy::default()`].
-///
-/// The default policy is permissive (no field, row, or complexity limits) and
-/// this function performs no scope binding. Use
-/// [`crate::compile_with_policy`] for untrusted input. New callers should use
-/// parse -> analyze -> render.
-pub(crate) fn escape_clickhouse(value: &str, quote: char) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Compatibility wrapper. New callers should use parse -> analyze -> render.
 pub fn compile(
     pipeline: &crate::ast::Pipeline,
@@ -1101,7 +1164,8 @@ pub fn compile_with_policy(
             message: d.to_string(),
             span: d.diagnostics.first().and_then(|d| d.primary_span),
         })?;
-    let plan = render(&typed, target).map_err(|d| crate::error::LqlError::Compile {
+    let optimized = crate::optimize::optimize(&typed);
+    let plan = render(&optimized, target).map_err(|d| crate::error::LqlError::Compile {
         message: d.to_string(),
         span: d.diagnostics.first().and_then(|d| d.primary_span),
     })?;
@@ -1119,7 +1183,7 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
                 // Use the shared, dialect-aware escaping helper so ClickHouse
                 // backslash/control-character escaping cannot drift from the
                 // renderer's own string-literal rules.
-                format!("'{}'", escape_string_literal(s, target))
+                quote_string_literal(s, target)
             }
             Value::Null => "NULL".to_string(),
             other => other.to_string(),
@@ -1164,15 +1228,44 @@ mod tests {
 
     #[test]
     fn string_literal_escaping_is_dialect_aware() {
-        assert_eq!(escape_string_literal("it's", Target::DuckDB), "it''s");
-        assert_eq!(escape_string_literal("it's", Target::PostgreSQL), "it''s");
-        assert_eq!(escape_string_literal("it's", Target::ClickHouse), "it\\'s");
-        assert_eq!(escape_string_literal("\\'", Target::ClickHouse), "\\\\\\'");
+        let inline_single = |target: Target, sql: &str, value: &str| {
+            let plan = CompiledQuery {
+                target,
+                sql: sql.to_string(),
+                parameters: vec![BoundValue {
+                    logical_type: ValueType::String,
+                    value: json!(value),
+                }],
+                output_schema: Vec::new(),
+                language_version: "0.1".to_string(),
+            };
+            inline_parameters(&plan)
+        };
+
         assert_eq!(
-            escape_string_literal("a\\nb", Target::ClickHouse),
-            "a\\\\nb"
+            inline_single(Target::DuckDB, "SELECT ?", "it's"),
+            "SELECT 'it''s'"
         );
-        assert_eq!(escape_string_literal("a\nb", Target::ClickHouse), "a\\nb");
+        assert_eq!(
+            inline_single(Target::PostgreSQL, "SELECT $1", "it's"),
+            "SELECT 'it''s'"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "it's"),
+            "SELECT 'it\\'s'"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "\\'"),
+            "SELECT '\\\\\\''"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "a\\nb"),
+            "SELECT 'a\\\\nb'"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "a\nb"),
+            "SELECT 'a\\nb'"
+        );
     }
 
     #[test]
@@ -1203,7 +1296,9 @@ mod tests {
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"raw\", '$.message') AS \"message\""));
+        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.message') AS \"message\""));
+        assert!(!sql.contains("\"events\".\"ts\""));
+        assert!(!sql.contains("'$.attrs'"));
     }
 
     #[test]
@@ -1230,7 +1325,40 @@ mod tests {
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"raw\", '$.raw') AS \"raw\""));
+        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.raw') AS \"raw\""));
+    }
+
+    #[test]
+    fn projection_only_collector_schema_emits_no_ts_or_raw_extractions() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {"name": "timestamp", "field_type": "timestamp", "physical": {"column": "timestamp", "storage": "projection"}},
+                        {"name": "level", "field_type": "string", "physical": {"column": "level", "storage": "projection"}},
+                        {"name": "event", "field_type": "string", "physical": {"column": "event_name", "storage": "projection"}},
+                        {"name": "collector", "field_type": "string", "physical": {"column": "collector", "storage": "projection"}},
+                        {"name": "environment", "field_type": "string", "physical": {"column": "environment", "storage": "projection"}}
+                    ]
+                }
+            }
+        });
+        let schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+        let plan = crate::render_query_with_options(
+            "from events | where level = \"error\" | project timestamp, level",
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::json!({"collector": "acme", "environment": "prod"}),
+            schema,
+            crate::ir::QueryPolicy::default(),
+        )
+        .unwrap();
+
+        assert!(!plan.sql.contains("\"events\".\"ts\""));
+        assert!(!plan.sql.contains("json_extract_string"));
+        assert!(!plan.sql.contains("event_name"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "schema_version": "v1",
-  "source_content_sha256": "3acb3de7d40519a5d39d5068b5e195017f8198a0f43e2097ded58a7deb89dc12",
+  "source_content_sha256": "f0e8abf111ac5ba7cf3bd219c7ded46792b70437e8d54181599080b5831e52b2",
   "source_revision": "https://github.com/Astraive/loza/spec/schemas/json/event.schema.json",
   "sources": {
     "events": {
@@ -280,7 +280,7 @@
         },
         {
           "description": "",
-          "field_type": "string",
+          "field_type": "timestamp",
           "name": "finished_at",
           "nullable": true,
           "physical": {
@@ -534,6 +534,19 @@
             "column": "outcome",
             "source": "events",
             "storage": "projection"
+          },
+          "sensitivity": "public",
+          "structured": false
+        },
+        {
+          "description": "",
+          "field_type": "string",
+          "name": "parent_span_id",
+          "nullable": true,
+          "physical": {
+            "column": "raw",
+            "source": "events",
+            "storage": "raw"
           },
           "sensitivity": "public",
           "structured": false
@@ -800,6 +813,32 @@
         },
         {
           "description": "",
+          "field_type": "string",
+          "name": "service.name",
+          "nullable": true,
+          "physical": {
+            "column": "raw",
+            "source": "events",
+            "storage": "raw"
+          },
+          "sensitivity": "public",
+          "structured": false
+        },
+        {
+          "description": "",
+          "field_type": "string",
+          "name": "service.version",
+          "nullable": true,
+          "physical": {
+            "column": "raw",
+            "source": "events",
+            "storage": "raw"
+          },
+          "sensitivity": "public",
+          "structured": false
+        },
+        {
+          "description": "",
           "field_type": "object",
           "name": "source",
           "nullable": true,
@@ -840,6 +879,32 @@
         {
           "description": "",
           "field_type": "string",
+          "name": "source.sdk.name",
+          "nullable": true,
+          "physical": {
+            "column": "raw",
+            "source": "events",
+            "storage": "raw"
+          },
+          "sensitivity": "public",
+          "structured": false
+        },
+        {
+          "description": "",
+          "field_type": "string",
+          "name": "source.sdk.version",
+          "nullable": true,
+          "physical": {
+            "column": "raw",
+            "source": "events",
+            "storage": "raw"
+          },
+          "sensitivity": "public",
+          "structured": false
+        },
+        {
+          "description": "",
+          "field_type": "string",
           "name": "span_id",
           "nullable": true,
           "physical": {
@@ -852,7 +917,7 @@
         },
         {
           "description": "",
-          "field_type": "string",
+          "field_type": "timestamp",
           "name": "started_at",
           "nullable": true,
           "physical": {
@@ -917,7 +982,7 @@
         },
         {
           "description": "",
-          "field_type": "string",
+          "field_type": "timestamp",
           "name": "timestamp",
           "nullable": false,
           "physical": {

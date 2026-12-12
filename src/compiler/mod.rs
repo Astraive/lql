@@ -77,42 +77,38 @@ fn render_relation(
             physical_columns,
         } => {
             let table = quote_identifier(source, ctx.target);
-            if physical_columns
-                .iter()
-                .any(|mapping| mapping.logical != mapping.physical || mapping.storage == "raw")
-            {
-                let values = columns
-                    .iter()
-                    .map(|column| {
-                        let mapping = physical_columns
-                            .iter()
-                            .find(|mapping| mapping.logical == column.name);
-                        let expression = match mapping {
-                            Some(mapping) if mapping.storage == "raw" => mapping
-                                .expression
-                                .as_deref()
-                                .expect("raw mapping has a schema expression")
-                                .to_string(),
-                            Some(mapping) => format!(
-                                "{}.{}",
-                                table,
-                                quote_identifier(&mapping.physical, ctx.target)
-                            ),
-                            None => {
-                                format!("{}.{}", table, quote_identifier(&column.name, ctx.target))
-                            }
-                        };
-                        format!(
-                            "{} AS {}",
-                            expression,
-                            quote_identifier(&column.name, ctx.target)
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                Ok(format!("SELECT {} FROM {}", values.join(", "), table))
-            } else {
-                Ok(format!("SELECT * FROM {}", table))
+            if columns.is_empty() {
+                return Ok(format!("SELECT 1 FROM {}", table));
             }
+            let values = columns
+                .iter()
+                .map(|column| {
+                    let mapping = physical_columns
+                        .iter()
+                        .find(|mapping| mapping.logical == column.name);
+                    let expression = match mapping {
+                        Some(mapping) if mapping.storage == "raw" => mapping
+                            .expression
+                            .as_deref()
+                            .expect("raw mapping has a schema expression")
+                            .to_string(),
+                        Some(mapping) => format!(
+                            "{}.{}",
+                            table,
+                            quote_identifier(&mapping.physical, ctx.target)
+                        ),
+                        None => {
+                            format!("{}.{}", table, quote_identifier(&column.name, ctx.target))
+                        }
+                    };
+                    format!(
+                        "{} AS {}",
+                        expression,
+                        quote_identifier(&column.name, ctx.target)
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok(format!("SELECT {} FROM {}", values.join(", "), table))
         }
         RelationNode::Filter {
             input, predicate, ..
@@ -814,7 +810,8 @@ pub fn compile_with_policy(
             message: d.to_string(),
             span: d.diagnostics.first().and_then(|d| d.primary_span),
         })?;
-    let plan = render(&typed, target).map_err(|d| crate::error::LqlError::Compile {
+    let optimized = crate::optimize::optimize(&typed);
+    let plan = render(&optimized, target).map_err(|d| crate::error::LqlError::Compile {
         message: d.to_string(),
         span: d.diagnostics.first().and_then(|d| d.primary_span),
     })?;

@@ -1,4 +1,9 @@
-# LQL 0.1 Product and Implementation Plan
+# LQL Product and Implementation Plan
+
+- **Current shipped crate version:** `0.5.1` (`Cargo.toml`, `lql.yaml`)
+- **Language version:** `0.1` (`src/protocol.rs`)
+- **Protocol version:** `1` (`src/protocol.rs`)
+- **Shipped targets:** DuckDB, ClickHouse, and PostgreSQL
 
 > [!WARNING]
 > **Status: HISTORICAL — archived 0.1 design plan.** This document is preserved for design history only and does not reflect the current release (`0.5.1`), CLI commands, or supported grammar. See [`README.md`](README.md) for current usage, supported targets, and security guidance.
@@ -11,50 +16,33 @@ parameterized query plan. SQL remains a backend implementation detail.
 
 LQL is a portable, typed, pipeline language. The compiler preserves the order of
 pipeline stages, produces deterministic diagnostics and machine-readable analysis,
-and lowers the same semantic plan to DuckDB or ClickHouse. It is a compiler and
-toolchain, not a database, authorization engine, or arbitrary-SQL escape hatch.
+and lowers the same semantic plan to DuckDB, ClickHouse, or PostgreSQL. It is a
+compiler and toolchain, not a database, authorization engine, or arbitrary-SQL
+escape hatch.
 
-## Starting point
+## Shipped `0.5.1` baseline
 
-The standalone Rust package currently parses pipeline queries and targets DuckDB
-and ClickHouse. It has a Rust API, CLI, WASM bindings, source-schema validation,
-JSON CLI envelopes, and these implemented stages:
+The standalone Rust crate (`lql` `0.5.1`) compiles pipeline queries for DuckDB,
+ClickHouse, and PostgreSQL. It ships with:
 
-- `from`, `where`, `summarize`, `sort`, `limit`/`take`, `distinct`, `project`,
-  `extend`, `top`, and `timeseries`;
-- scalar functions, aggregates, `between`, `in`, regex matching, and basic
-  duration literals;
-- a static default LOZA event schema.
+- Rust library API (`parse`, `analyze_source`, `render_query`, `render_query_with_options`, `compile_with_policy`, plus legacy `compile_to_*` compatibility wrappers);
+- native CLI (`compile`, `compile-ch`, `check`, `fields`, `serve --stdio`, `query`, `connect`, and `shell`, with `--json` and `--database-connection`);
+- persistent stdio JSON-RPC compiler service (`protocol_version = 1`, `language_version = "0.1"`) supporting `handshake`, `version`, `compile`, `check`, and `complete`;
+- `wasm_bindgen` browser exports (`compile_to_duckdb`, `compile_to_clickhouse`, `validate`, and `known_fields`);
+- typed relational IR (`RelationNode`), nested-subquery lowering, parameterized SQL output (`CompiledQuery`), trusted `scope` injection after `from`, `QueryPolicy` enforcement, and `v1` schema documents (`schemas/loza-v1.json`);
+- implemented pipeline stages: `from`, `where`, `summarize`, `sort`/`order`, `limit`/`take`, `offset`/`skip`, `distinct`, `project`/`select`, `extend`, `top`, and `timeseries`/`time_series`;
+- scalar function catalog (`FUNCTION_CATALOG` in `src/functions.rs`), aggregates (`count`, `sum`, `avg`, `min`, `max`, `p50`, `p95`, `p99`, `percentile`, `dcount`, `first`, `last`), `between`, `in`, regex (`matches` / `not matches`), duration literals, and named `$param` placeholders;
+- versioned specifications under [`docs/`](docs/README.md) with automated CI drift checks (`scripts/check_docs_drift.py`).
 
-The imported source still carries `0.3.0` package metadata. This roadmap names
-the first standalone public LQL release `0.1.0`; release implementation will
-align `Cargo.toml`, `lql.yaml`, artifacts, and compatibility fixtures at that
-cutover. Planning work does not publish or relabel the current crate.
+Sections below describing `let`, `project-away`, `project-rename`, `countif`/`sumif`, `union`, `join`, window functions, `format`, `explain`, and `complete --position` remain **planned** roadmap items beyond `0.5.1`.
 
-The existing enhancement checklist is obsolete: most listed syntax and JSON-CLI
-work is already present. The remaining product gaps are semantic correctness and
-complete platform contracts:
+### Remaining roadmap gaps (planned)
 
-1. Both SQL backends flatten every stage into one final `SELECT`. A later
-   `where`, `project`, `extend`, `distinct`, or `summarize` can therefore change
-   the meaning of an earlier stage or reference an alias before it exists.
-2. Validation is field-name based, rather than a typed, stage-aware analysis.
-   Dynamic fields are accepted through special cases; aliases, nullability,
-   aggregate context, and target capabilities are not modelled.
-3. Tokens and AST nodes do not retain real spans. Most semantic errors report
-   `0..0`, and diagnostics do not have stable codes, snippets, suggestions, or
-   recovery.
-4. Function metadata, validation, and backend SQL lowering are duplicated.
-   That allows capability/arity/type drift and prevents a reliable target parity
-   contract.
-5. Strings are inlined into SQL. Compiler output must instead carry SQL
-   placeholders and ordered bound values.
-6. The schema is hard-coded and not an explicit LOZA schema contract. The
-   Collector endpoint still accepts SQL rather than compiling trusted LQL
-   server-side.
-7. Tests primarily inspect fragments. They do not establish stage-order
-   semantics, parameter binding, differential backend behavior, or an execution
-   contract.
+1. Full multi-diagnostic parse recovery, canonical formatter (`lql format`), and `lql explain`.
+2. Explicit dynamic bracket indexing (`attrs["region"]`) and strict cast enforcement for dynamic attributes.
+3. Expanded telemetry analytics (`make-series` range/fill policy, `rate`, `delta`, moving averages, `countif`/`sumif`, `arg_min`/`arg_max`).
+4. Relational correlation (`union`, controlled `join`, window expressions, and named CTE definitions).
+5. Differential execution fixtures across DuckDB, ClickHouse, and PostgreSQL containers.
 
 ## 0.1 invariants
 
@@ -298,20 +286,19 @@ not by string filtering emitted SQL.
 
 ## Delivery sequence
 
-### Milestone 0 — freeze and specify (0.1.0-alpha.1)
+### Milestone 0 — freeze and specify (completed in `0.5.1`)
 
-- Replace this plan's old feature checklist with a versioned grammar,
-  semantic-rules, function-catalog, schema, policy, and JSON-protocol
-  specification under `docs/`.
-- Create a compatibility corpus from every current public example and test.
-  Record accepted syntax, AST/diagnostic behavior, and DuckDB/ClickHouse result
-  expectations before refactoring.
-- Establish public semver policy: the existing syntax is the `0.1` language
-  baseline; any later incompatible grammar or semantic change requires a
-  language-version gate and migration diagnostic.
+- Published versioned specifications under `docs/`:
+  - [`docs/grammar.md`](docs/grammar.md)
+  - [`docs/semantics.md`](docs/semantics.md)
+  - [`docs/function-catalog.md`](docs/function-catalog.md)
+  - [`docs/schema.md`](docs/schema.md)
+  - [`docs/policy.md`](docs/policy.md)
+  - [`docs/protocol.md`](docs/protocol.md)
+- Enforced automated CI drift checks (`scripts/check_docs_drift.py`) comparing `Cargo.toml`, `lql.yaml`, `src/functions.rs`, `src/protocol.rs`, `src/bin/lql.rs`, and `src/lib.rs` against `docs/` and `README.md`.
+- Established `language_version = "0.1"` and `protocol_version = 1` as the compatibility gate.
 
-**Exit:** specification review accepted; legacy corpus is executable; no behavior
-is changed.
+**Exit:** versioned specification suite published under `docs/` and verified on every PR.
 
 ### Milestone 1 — diagnostics and semantic core (0.1.0-alpha.2)
 

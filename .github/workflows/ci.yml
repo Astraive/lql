@@ -19,6 +19,7 @@ on:
       - "benches/**"
       - "tests/**"
       - "Dockerfile"
+      - "docs/**"
       - ".github/**"
       - "**/*.md"
       - ".gitignore"
@@ -42,6 +43,7 @@ on:
       - "benches/**"
       - "tests/**"
       - "Dockerfile"
+      - "docs/**"
       - ".github/**"
       - "**/*.md"
       - ".gitignore"
@@ -62,6 +64,17 @@ jobs:
         run: bash scripts/check-no-target-artifacts.sh
       - name: Guard self-test
         run: bash scripts/check-no-target-artifacts.sh --self-test
+
+  docs-drift:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check documentation parity with code contracts
+        run: python3 scripts/check_docs_drift.py
+      - name: Test docs drift check
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
   build:
     runs-on: ubuntu-latest

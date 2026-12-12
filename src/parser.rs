@@ -2,15 +2,17 @@ use crate::ast::*;
 use crate::error::{LqlError, Span};
 use crate::lexer::{SpannedToken, Token};
 
-/// Default maximum nesting depth for expressions (parentheses and function calls).
+/// Default maximum nesting depth for expressions (parentheses, function calls,
+/// and chained binary operators).
 ///
 /// Each nested expression descends through roughly nine parser frames, so a
 /// conservative limit keeps the parser well within the thread stack while still
 /// allowing realistic queries. Use [`Parser::with_max_depth`] to override it.
 pub const DEFAULT_MAX_DEPTH: usize = 128;
 
-/// Default maximum number of pipeline stages (including the initial `from` stage).
-pub const DEFAULT_MAX_STAGES: usize = 128;
+/// Default maximum number of stages (including the initial `from` stage) in a
+/// single pipeline.
+pub const DEFAULT_MAX_STAGES: usize = 64;
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -24,7 +26,7 @@ pub struct Parser {
     depth: usize,
     /// Maximum allowed expression nesting depth.
     max_depth: usize,
-    /// Maximum allowed number of pipeline stages.
+    /// Maximum allowed pipeline stages.
     max_stages: usize,
 }
 
@@ -103,12 +105,8 @@ impl Parser {
 
         // First statement must be 'from'
         if self.max_stages == 0 {
-            return Err(LqlError::Compile {
-                message: format!(
-                    "pipeline stage count exceeds the maximum limit of {}",
-                    self.max_stages
-                ),
-                span: Some(self.token_span(self.pos)),
+            return Err(LqlError::RecursionLimitExceeded {
+                max_depth: self.max_stages,
             });
         }
         let start = self.pos;
@@ -121,12 +119,8 @@ impl Parser {
         while self.pos < self.tokens.len() {
             self.expect_token(&Token::Pipe)?;
             if statements.len() >= self.max_stages {
-                return Err(LqlError::Compile {
-                    message: format!(
-                        "pipeline stage count exceeds the maximum limit of {}",
-                        self.max_stages
-                    ),
-                    span: Some(self.token_span(self.pos)),
+                return Err(LqlError::RecursionLimitExceeded {
+                    max_depth: self.max_stages,
                 });
             }
             let start = self.pos;
@@ -587,64 +581,54 @@ impl Parser {
 
     fn parse_or_expr(&mut self) -> Result<Expr, LqlError> {
         let mut left = self.parse_and_expr()?;
-        let mut chain_depth = 0usize;
-        while self.check(&Token::Or) {
-            if self.depth + 1 > self.max_depth {
-                self.depth -= chain_depth;
-                return Err(LqlError::RecursionLimitExceeded {
-                    max_depth: self.max_depth,
-                });
-            }
-            self.depth += 1;
-            chain_depth += 1;
-            self.advance();
-            let right = match self.parse_and_expr() {
-                Ok(expr) => expr,
-                Err(err) => {
-                    self.depth -= chain_depth;
-                    return Err(err);
+        let saved_depth = self.depth;
+        let result = (|| {
+            while self.check(&Token::Or) {
+                self.depth += 1;
+                if self.depth > self.max_depth {
+                    return Err(LqlError::RecursionLimitExceeded {
+                        max_depth: self.max_depth,
+                    });
                 }
-            };
-            self.compose_children(None, 2);
-            left = Expr::BinaryOp {
-                left: Box::new(left),
-                op: BinOp::Or,
-                right: Box::new(right),
-            };
-        }
-        self.depth -= chain_depth;
-        Ok(left)
+                self.advance();
+                let right = self.parse_and_expr()?;
+                self.compose_children(None, 2);
+                left = Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: BinOp::Or,
+                    right: Box::new(right),
+                };
+            }
+            Ok(left)
+        })();
+        self.depth = saved_depth;
+        result
     }
 
     fn parse_and_expr(&mut self) -> Result<Expr, LqlError> {
         let mut left = self.parse_not_expr()?;
-        let mut chain_depth = 0usize;
-        while self.check(&Token::And) {
-            if self.depth + 1 > self.max_depth {
-                self.depth -= chain_depth;
-                return Err(LqlError::RecursionLimitExceeded {
-                    max_depth: self.max_depth,
-                });
-            }
-            self.depth += 1;
-            chain_depth += 1;
-            self.advance();
-            let right = match self.parse_not_expr() {
-                Ok(expr) => expr,
-                Err(err) => {
-                    self.depth -= chain_depth;
-                    return Err(err);
+        let saved_depth = self.depth;
+        let result = (|| {
+            while self.check(&Token::And) {
+                self.depth += 1;
+                if self.depth > self.max_depth {
+                    return Err(LqlError::RecursionLimitExceeded {
+                        max_depth: self.max_depth,
+                    });
                 }
-            };
-            self.compose_children(None, 2);
-            left = Expr::BinaryOp {
-                left: Box::new(left),
-                op: BinOp::And,
-                right: Box::new(right),
-            };
-        }
-        self.depth -= chain_depth;
-        Ok(left)
+                self.advance();
+                let right = self.parse_not_expr()?;
+                self.compose_children(None, 2);
+                left = Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: BinOp::And,
+                    right: Box::new(right),
+                };
+            }
+            Ok(left)
+        })();
+        self.depth = saved_depth;
+        result
     }
 
     fn parse_not_expr(&mut self) -> Result<Expr, LqlError> {
@@ -758,75 +742,65 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Result<Expr, LqlError> {
         let mut left = self.parse_multiplicative()?;
-        let mut chain_depth = 0usize;
-        loop {
-            let op = match self.current() {
-                Token::Plus => BinOp::Add,
-                Token::Minus => BinOp::Sub,
-                _ => break,
-            };
-            if self.depth + 1 > self.max_depth {
-                self.depth -= chain_depth;
-                return Err(LqlError::RecursionLimitExceeded {
-                    max_depth: self.max_depth,
-                });
-            }
-            self.depth += 1;
-            chain_depth += 1;
-            self.advance();
-            let right = match self.parse_multiplicative() {
-                Ok(expr) => expr,
-                Err(err) => {
-                    self.depth -= chain_depth;
-                    return Err(err);
+        let saved_depth = self.depth;
+        let result = (|| {
+            loop {
+                let op = match self.current() {
+                    Token::Plus => BinOp::Add,
+                    Token::Minus => BinOp::Sub,
+                    _ => break,
+                };
+                self.depth += 1;
+                if self.depth > self.max_depth {
+                    return Err(LqlError::RecursionLimitExceeded {
+                        max_depth: self.max_depth,
+                    });
                 }
-            };
-            self.compose_children(None, 2);
-            left = Expr::BinaryOp {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            };
-        }
-        self.depth -= chain_depth;
-        Ok(left)
+                self.advance();
+                let right = self.parse_multiplicative()?;
+                self.compose_children(None, 2);
+                left = Expr::BinaryOp {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                };
+            }
+            Ok(left)
+        })();
+        self.depth = saved_depth;
+        result
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr, LqlError> {
         let mut left = self.parse_unary()?;
-        let mut chain_depth = 0usize;
-        loop {
-            let op = match self.current() {
-                Token::Star => BinOp::Mul,
-                Token::Slash => BinOp::Div,
-                Token::Percent => BinOp::Mod,
-                _ => break,
-            };
-            if self.depth + 1 > self.max_depth {
-                self.depth -= chain_depth;
-                return Err(LqlError::RecursionLimitExceeded {
-                    max_depth: self.max_depth,
-                });
-            }
-            self.depth += 1;
-            chain_depth += 1;
-            self.advance();
-            let right = match self.parse_unary() {
-                Ok(expr) => expr,
-                Err(err) => {
-                    self.depth -= chain_depth;
-                    return Err(err);
+        let saved_depth = self.depth;
+        let result = (|| {
+            loop {
+                let op = match self.current() {
+                    Token::Star => BinOp::Mul,
+                    Token::Slash => BinOp::Div,
+                    Token::Percent => BinOp::Mod,
+                    _ => break,
+                };
+                self.depth += 1;
+                if self.depth > self.max_depth {
+                    return Err(LqlError::RecursionLimitExceeded {
+                        max_depth: self.max_depth,
+                    });
                 }
-            };
-            self.compose_children(None, 2);
-            left = Expr::BinaryOp {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            };
-        }
-        self.depth -= chain_depth;
-        Ok(left)
+                self.advance();
+                let right = self.parse_unary()?;
+                self.compose_children(None, 2);
+                left = Expr::BinaryOp {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                };
+            }
+            Ok(left)
+        })();
+        self.depth = saved_depth;
+        result
     }
 
     fn parse_unary(&mut self) -> Result<Expr, LqlError> {
@@ -1353,16 +1327,103 @@ mod tests {
 
     #[test]
     fn depth_is_released_between_sibling_expressions() {
-        let terms = (0..100)
+        let project_items = (0..100)
             .map(|n| format!("f({n})"))
             .collect::<Vec<_>>()
             .join(", ");
-        let input = format!("from events | project {terms}");
-        assert!(
-            Parser::with_max_depth(Lexer::new(&input).tokenize().unwrap(), 2)
-                .parse()
-                .is_ok()
+        let project_input = format!("from events | project {project_items}");
+        let mut project_parser =
+            Parser::with_max_depth(Lexer::new(&project_input).tokenize().unwrap(), 2);
+        assert!(project_parser.parse().is_ok());
+        assert_eq!(project_parser.depth, 0);
+
+        let in_input = format!("from events | where x in ({project_items})");
+        let mut in_parser = Parser::with_max_depth(Lexer::new(&in_input).tokenize().unwrap(), 3);
+        assert!(in_parser.parse().is_ok());
+        assert_eq!(in_parser.depth, 0);
+    }
+
+    #[test]
+    fn chained_binary_operators_respect_max_depth() {
+        for (op, term) in [
+            (" and ", "a = 1"),
+            (" or ", "a = 1"),
+            (" + ", "1"),
+            (" * ", "1"),
+        ] {
+            let chain = std::iter::repeat_n(term, DEFAULT_MAX_DEPTH + 10)
+                .collect::<Vec<_>>()
+                .join(op);
+            let input = format!("from events | where {chain}");
+            let mut parser = Parser::new(Lexer::new(&input).tokenize().unwrap());
+            let result = parser.parse();
+            assert!(
+                matches!(
+                    result,
+                    Err(LqlError::RecursionLimitExceeded {
+                        max_depth: DEFAULT_MAX_DEPTH
+                    })
+                ),
+                "expected recursion limit error for chained '{op}', got {result:?}"
+            );
+            assert_eq!(
+                parser.depth, 0,
+                "parser depth must be restored after error for '{op}'"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_depth_is_restored_after_syntax_errors_in_chained_operators() {
+        for input in [
+            "from events | where a = 1 and b = 2 and",
+            "from events | where a = 1 or b = 2 or",
+            "from events | where 1 + 2 +",
+            "from events | where 1 * 2 *",
+        ] {
+            let mut parser = Parser::new(Lexer::new(input).tokenize().unwrap());
+            assert!(parser.parse().is_err());
+            assert_eq!(
+                parser.depth, 0,
+                "parser depth leaked after syntax error in '{input}'"
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_stages_respect_max_stages_limit() {
+        let at_limit = format!(
+            "from events{}",
+            " | limit 10".repeat(DEFAULT_MAX_STAGES - 1)
         );
+        let parsed = Parser::new(Lexer::new(&at_limit).tokenize().unwrap())
+            .parse()
+            .expect("pipeline at DEFAULT_MAX_STAGES should parse");
+        assert_eq!(parsed.statements.len(), DEFAULT_MAX_STAGES);
+
+        let over_limit = format!("from events{}", " | limit 10".repeat(DEFAULT_MAX_STAGES));
+        let err = Parser::new(Lexer::new(&over_limit).tokenize().unwrap())
+            .parse()
+            .expect_err("pipeline exceeding DEFAULT_MAX_STAGES must be rejected");
+        assert!(matches!(
+            err,
+            LqlError::RecursionLimitExceeded {
+                max_depth: DEFAULT_MAX_STAGES
+            }
+        ));
+
+        let custom_err = Parser::new(
+            Lexer::new("from events | limit 1 | limit 2")
+                .tokenize()
+                .unwrap(),
+        )
+        .with_max_stages(2)
+        .parse()
+        .expect_err("custom max_stages must reject excess stages");
+        assert!(matches!(
+            custom_err,
+            LqlError::RecursionLimitExceeded { max_depth: 2 }
+        ));
     }
 
     #[test]
@@ -1447,7 +1508,12 @@ mod tests {
         let tokens = Lexer::new(&input).tokenize().unwrap();
         let err = Parser::new(tokens).parse().unwrap_err();
         assert!(
-            err.to_string().contains("pipeline stage count"),
+            matches!(
+                err,
+                LqlError::RecursionLimitExceeded {
+                    max_depth: DEFAULT_MAX_STAGES
+                }
+            ),
             "unexpected error: {err}"
         );
 

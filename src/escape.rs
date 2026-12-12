@@ -33,13 +33,27 @@ pub fn quote_identifier(name: &str, target: Target) -> String {
 /// Escape the contents of a single-quoted SQL string literal for `target`.
 /// The caller supplies the surrounding single quotes.
 ///
-/// ClickHouse uses backslash escapes inside string literals, whereas DuckDB
-/// and PostgreSQL (with `standard_conforming_strings`) double embedded quotes.
-/// Escaping both quote and backslash here stops a value from ever breaking out
-/// of its literal, regardless of dialect.
+/// ClickHouse uses backslash escapes inside string literals, so backslashes,
+/// single quotes, and control characters (`\n`, `\r`, `\t`, `\0`) are escaped
+/// in a single pass. DuckDB and PostgreSQL (with `standard_conforming_strings`)
+/// double embedded single quotes.
 pub fn escape_string_literal(value: &str, target: Target) -> String {
     match target {
-        Target::ClickHouse => value.replace('\\', "\\\\").replace('\'', "\\'"),
+        Target::ClickHouse => {
+            let mut out = String::with_capacity(value.len());
+            for ch in value.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("\\'"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\0' => out.push_str("\\0"),
+                    c => out.push(c),
+                }
+            }
+            out
+        }
         Target::DuckDB | Target::PostgreSQL => value.replace('\'', "''"),
     }
 }
@@ -83,7 +97,20 @@ mod tests {
             escape_string_literal("a'\\b", Target::ClickHouse),
             "a\\'\\\\b"
         );
+        assert_eq!(escape_string_literal("\\'", Target::ClickHouse), "\\\\\\'");
+        assert_eq!(
+            escape_string_literal("a\\nb", Target::ClickHouse),
+            "a\\\\nb"
+        );
+        assert_eq!(
+            escape_string_literal("a\nb\rc\td\0e", Target::ClickHouse),
+            "a\\nb\\rc\\td\\0e"
+        );
         assert_eq!(quote_string_literal("a'b", Target::DuckDB), "'a''b'");
+        assert_eq!(
+            quote_string_literal("a'\\b\n", Target::ClickHouse),
+            "'a\\'\\\\b\\n'"
+        );
     }
 
     #[test]

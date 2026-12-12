@@ -94,11 +94,66 @@ impl std::fmt::Display for Token {
             Token::IntegerLit(n) => write!(f, "{}", n),
             Token::FloatLit(n) => write!(f, "{}", n),
             Token::BoolLit(b) => write!(f, "{}", b),
-            Token::NullLit => write!(f, "null"),
-            Token::DurationLit(d) => write!(f, "{}{:?}", d.value, d.unit),
+            Token::NullLit => f.write_str("null"),
+            Token::DurationLit(d) => write!(f, "{}{}", d.value, d.unit),
             Token::Parameter(name) => write!(f, "${}", name),
-            Token::Ident(s) => write!(f, "{}", s),
-            _ => write!(f, "{:?}", self),
+            Token::Ident(s) => f.write_str(s),
+            Token::From => f.write_str("from"),
+            Token::Where => f.write_str("where"),
+            Token::Summarize => f.write_str("summarize"),
+            Token::By => f.write_str("by"),
+            Token::Sort => f.write_str("sort"),
+            Token::Limit => f.write_str("limit"),
+            Token::Offset => f.write_str("offset"),
+            Token::Distinct => f.write_str("distinct"),
+            Token::Project => f.write_str("project"),
+            Token::Extend => f.write_str("extend"),
+            Token::Top => f.write_str("top"),
+            Token::Timeseries => f.write_str("timeseries"),
+            Token::As => f.write_str("as"),
+            Token::Asc => f.write_str("asc"),
+            Token::Desc => f.write_str("desc"),
+            Token::And => f.write_str("and"),
+            Token::Or => f.write_str("or"),
+            Token::Not => f.write_str("not"),
+            Token::In => f.write_str("in"),
+            Token::Between => f.write_str("between"),
+            Token::Like => f.write_str("=~"),
+            Token::NotLike => f.write_str("!~"),
+            Token::Contains => f.write_str("contains"),
+            Token::Has => f.write_str("has"),
+            Token::StartsWith => f.write_str("startswith"),
+            Token::EndsWith => f.write_str("endswith"),
+            Token::Matches => f.write_str("matches"),
+            Token::Ago => f.write_str("ago"),
+            Token::Count => f.write_str("count"),
+            Token::Sum => f.write_str("sum"),
+            Token::Avg => f.write_str("avg"),
+            Token::Min => f.write_str("min"),
+            Token::Max => f.write_str("max"),
+            Token::P50 => f.write_str("p50"),
+            Token::P95 => f.write_str("p95"),
+            Token::P99 => f.write_str("p99"),
+            Token::Percentile => f.write_str("percentile"),
+            Token::DCount => f.write_str("dcount"),
+            Token::First => f.write_str("first"),
+            Token::Last => f.write_str("last"),
+            Token::Eq => f.write_str("="),
+            Token::Neq => f.write_str("!="),
+            Token::Gt => f.write_str(">"),
+            Token::Lt => f.write_str("<"),
+            Token::Gte => f.write_str(">="),
+            Token::Lte => f.write_str("<="),
+            Token::Plus => f.write_str("+"),
+            Token::Minus => f.write_str("-"),
+            Token::Star => f.write_str("*"),
+            Token::Slash => f.write_str("/"),
+            Token::Percent => f.write_str("%"),
+            Token::LParen => f.write_str("("),
+            Token::RParen => f.write_str(")"),
+            Token::Comma => f.write_str(","),
+            Token::Dot => f.write_str("."),
+            Token::Pipe => f.write_str("|"),
         }
     }
 }
@@ -520,7 +575,7 @@ impl Lexer {
                     if start == self.pos {
                         return Err(LqlError::UnexpectedChar {
                             char: '$',
-                            pos: self.byte_pos().saturating_sub(1),
+                            pos: token_start,
                         });
                     }
                     let name: String = self.input[start..self.pos].iter().collect();
@@ -660,9 +715,9 @@ impl Lexer {
     }
 
     fn read_string(&mut self) -> Result<String, LqlError> {
+        let quote_start = self.byte_pos();
         let quote = self.input[self.pos];
         self.pos += 1; // skip opening quote
-        let _start = self.pos;
         let mut result = String::new();
         while self.pos < self.input.len() {
             let ch = self.input[self.pos];
@@ -687,11 +742,14 @@ impl Lexer {
             }
             self.pos += 1;
         }
-        Err(LqlError::UnexpectedEof)
+        Err(LqlError::UnclosedString {
+            span: Span::new(quote_start, quote_start + quote.len_utf8()),
+        })
     }
 
     fn read_number(&mut self) -> Result<Token, LqlError> {
         let start = self.pos;
+        let start_byte = self.byte_pos();
         while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
@@ -703,23 +761,31 @@ impl Lexer {
             }
             let num_text: String = self.input[start..unit_start].iter().collect();
             let unit: String = self.input[unit_start..self.pos].iter().collect();
-            if let Ok(value) = num_text.parse::<u64>() {
-                if let Some(duration_unit) = parse_duration_unit(&unit) {
-                    return Ok(Token::DurationLit(Duration {
-                        value,
-                        unit: duration_unit,
-                    }));
-                }
-                // Not a valid duration — treat as number + identifier
-                self.pos = unit_start;
-                let text: String = self.input[start..self.pos].iter().collect();
-                return text.parse::<i64>().map(Token::IntegerLit).map_err(|_| {
-                    LqlError::UnexpectedChar {
-                        char: '0',
-                        pos: start,
-                    }
-                });
+            if let Some(duration_unit) = parse_duration_unit(&unit) {
+                let end_byte = self.byte_pos();
+                return num_text
+                    .parse::<u64>()
+                    .map(|value| {
+                        Token::DurationLit(Duration {
+                            value,
+                            unit: duration_unit,
+                        })
+                    })
+                    .map_err(|_| LqlError::InvalidNumber {
+                        literal: self.input[start..self.pos].iter().collect(),
+                        span: Span::new(start_byte, end_byte),
+                    });
             }
+            // Not a valid duration — treat as number + identifier
+            self.pos = unit_start;
+            let end_byte = self.byte_pos();
+            let text: String = self.input[start..self.pos].iter().collect();
+            return text.parse::<i64>().map(Token::IntegerLit).map_err(|_| {
+                LqlError::InvalidNumber {
+                    literal: text,
+                    span: Span::new(start_byte, end_byte),
+                }
+            });
         }
         // Check for float
         if self.pos < self.input.len() && self.input[self.pos] == '.' {
@@ -727,20 +793,23 @@ impl Lexer {
             while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
+            let end_byte = self.byte_pos();
             let text: String = self.input[start..self.pos].iter().collect();
-            return text.parse::<f64>().map(Token::FloatLit).map_err(|_| {
-                LqlError::UnexpectedChar {
-                    char: '.',
-                    pos: start,
-                }
-            });
+            return text
+                .parse::<f64>()
+                .map(Token::FloatLit)
+                .map_err(|_| LqlError::InvalidNumber {
+                    literal: text,
+                    span: Span::new(start_byte, end_byte),
+                });
         }
+        let end_byte = self.byte_pos();
         let text: String = self.input[start..self.pos].iter().collect();
         text.parse::<i64>()
             .map(Token::IntegerLit)
-            .map_err(|_| LqlError::UnexpectedChar {
-                char: '0',
-                pos: start,
+            .map_err(|_| LqlError::InvalidNumber {
+                literal: text,
+                span: Span::new(start_byte, end_byte),
             })
     }
 
@@ -875,6 +944,220 @@ mod tests {
         assert_eq!(
             spans,
             spanned.iter().map(|token| token.span).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn token_display_formats_every_variant_as_lql_without_debug_names() {
+        let cases: Vec<(Token, &str)> = vec![
+            (Token::StringLit("hello".into()), "\"hello\""),
+            (Token::IntegerLit(42), "42"),
+            (Token::FloatLit(3.5), "3.5"),
+            (Token::BoolLit(true), "true"),
+            (Token::BoolLit(false), "false"),
+            (Token::NullLit, "null"),
+            (
+                Token::DurationLit(Duration {
+                    value: 500,
+                    unit: DurationUnit::Milliseconds,
+                }),
+                "500ms",
+            ),
+            (
+                Token::DurationLit(Duration {
+                    value: 10,
+                    unit: DurationUnit::Seconds,
+                }),
+                "10s",
+            ),
+            (
+                Token::DurationLit(Duration {
+                    value: 5,
+                    unit: DurationUnit::Minutes,
+                }),
+                "5m",
+            ),
+            (
+                Token::DurationLit(Duration {
+                    value: 1,
+                    unit: DurationUnit::Hours,
+                }),
+                "1h",
+            ),
+            (
+                Token::DurationLit(Duration {
+                    value: 7,
+                    unit: DurationUnit::Days,
+                }),
+                "7d",
+            ),
+            (
+                Token::DurationLit(Duration {
+                    value: 2,
+                    unit: DurationUnit::Weeks,
+                }),
+                "2w",
+            ),
+            (Token::Parameter("service".into()), "$service"),
+            (Token::Ident("events".into()), "events"),
+            (Token::From, "from"),
+            (Token::Where, "where"),
+            (Token::Summarize, "summarize"),
+            (Token::By, "by"),
+            (Token::Sort, "sort"),
+            (Token::Limit, "limit"),
+            (Token::Offset, "offset"),
+            (Token::Distinct, "distinct"),
+            (Token::Project, "project"),
+            (Token::Extend, "extend"),
+            (Token::Top, "top"),
+            (Token::Timeseries, "timeseries"),
+            (Token::As, "as"),
+            (Token::Asc, "asc"),
+            (Token::Desc, "desc"),
+            (Token::And, "and"),
+            (Token::Or, "or"),
+            (Token::Not, "not"),
+            (Token::In, "in"),
+            (Token::Between, "between"),
+            (Token::Like, "=~"),
+            (Token::NotLike, "!~"),
+            (Token::Contains, "contains"),
+            (Token::Has, "has"),
+            (Token::StartsWith, "startswith"),
+            (Token::EndsWith, "endswith"),
+            (Token::Matches, "matches"),
+            (Token::Ago, "ago"),
+            (Token::Count, "count"),
+            (Token::Sum, "sum"),
+            (Token::Avg, "avg"),
+            (Token::Min, "min"),
+            (Token::Max, "max"),
+            (Token::P50, "p50"),
+            (Token::P95, "p95"),
+            (Token::P99, "p99"),
+            (Token::Percentile, "percentile"),
+            (Token::DCount, "dcount"),
+            (Token::First, "first"),
+            (Token::Last, "last"),
+            (Token::Eq, "="),
+            (Token::Neq, "!="),
+            (Token::Gt, ">"),
+            (Token::Lt, "<"),
+            (Token::Gte, ">="),
+            (Token::Lte, "<="),
+            (Token::Plus, "+"),
+            (Token::Minus, "-"),
+            (Token::Star, "*"),
+            (Token::Slash, "/"),
+            (Token::Percent, "%"),
+            (Token::LParen, "("),
+            (Token::RParen, ")"),
+            (Token::Comma, ","),
+            (Token::Dot, "."),
+            (Token::Pipe, "|"),
+        ];
+
+        let forbidden_variant_names = [
+            "Pipe",
+            "RParen",
+            "LParen",
+            "Eq",
+            "Neq",
+            "Gt",
+            "Lt",
+            "Gte",
+            "Lte",
+            "Where",
+            "From",
+            "Hours",
+            "Minutes",
+            "Seconds",
+            "Milliseconds",
+            "Days",
+            "Weeks",
+            "StringLit",
+            "IntegerLit",
+            "FloatLit",
+            "BoolLit",
+            "NullLit",
+            "DurationLit",
+            "NotLike",
+            "StartsWith",
+            "EndsWith",
+            "DCount",
+        ];
+
+        for (token, expected) in &cases {
+            let formatted = token.to_string();
+            assert_eq!(formatted, *expected, "unexpected Display for {token:?}");
+            for forbidden in forbidden_variant_names {
+                assert!(
+                    !formatted.contains(forbidden),
+                    "Display for {token:?} leaked Rust variant name {forbidden}: {formatted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unclosed_string_reports_opening_quote_utf8_span() {
+        for (quote, input) in [
+            ('"', "from events # café\n| where message = \"unterminated"),
+            ('\'', "from events # café\n| where message = 'unterminated"),
+        ] {
+            let err = Lexer::new(input).tokenize_spanned().unwrap_err();
+            let diag = err.diagnostic();
+            assert_eq!(diag.code, "LQL002");
+            assert!(
+                diag.message.contains("unclosed string"),
+                "expected unclosed string message, got: {}",
+                diag.message
+            );
+            let span = diag.primary_span.expect("unclosed string must have a span");
+            let expected_start = input.find(quote).unwrap();
+            assert_eq!(span, Span::new(expected_start, expected_start + 1));
+            assert_eq!(&input[span.start..span.end], quote.to_string());
+        }
+    }
+
+    #[test]
+    fn overflowing_number_after_multibyte_utf8_reports_exact_span() {
+        let huge = "999999999999999999999999999999";
+        let input = format!("from events # café\n| where status = {huge}");
+        let err = Lexer::new(&input).tokenize_spanned().unwrap_err();
+        let diag = err.diagnostic();
+        assert_eq!(diag.code, "LQL001");
+        assert!(
+            diag.message.contains("invalid numeric literal"),
+            "unexpected message: {}",
+            diag.message
+        );
+        assert!(!diag.message.contains("'0'"));
+        assert!(!diag.message.contains("'.'"));
+        let span = diag.primary_span.expect("invalid number must have a span");
+        let expected_start = input.find(huge).unwrap();
+        assert_eq!(span, Span::new(expected_start, expected_start + huge.len()));
+        assert_eq!(&input[span.start..span.end], huge);
+    }
+
+    #[test]
+    fn unexpected_multibyte_char_spans_full_utf8_sequence() {
+        let input = "from events # café\n| where status = €";
+        let err = Lexer::new(input).tokenize_spanned().unwrap_err();
+        let diag = err.diagnostic();
+        assert_eq!(diag.code, "LQL001");
+        let span = diag.primary_span.expect("unexpected char must have a span");
+        let expected_start = input.find('€').unwrap();
+        assert_eq!(
+            span,
+            Span::new(expected_start, expected_start + '€'.len_utf8())
+        );
+        assert_eq!(&input[span.start..span.end], "€");
+        let rendered = diag.render(input);
+        assert_eq!(
+            rendered,
+            "error[LQL001] at 2:18: unexpected character '€' (\"€\")"
         );
     }
 }

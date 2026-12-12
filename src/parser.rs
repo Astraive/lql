@@ -984,11 +984,16 @@ impl Parser {
             return LqlError::UnexpectedEof;
         }
         let token = self.current().clone();
-        let pos = self.pos;
+        let span = self
+            .token_spans
+            .as_ref()
+            .and_then(|spans| spans.get(self.pos).copied())
+            .unwrap_or_else(|| Span::new(self.pos, self.pos.saturating_add(1)));
         LqlError::UnexpectedToken {
             token: format!("{}", token),
             expected: expected.to_string(),
-            pos,
+            pos: span.start,
+            span,
         }
     }
 }
@@ -1263,5 +1268,25 @@ mod tests {
         } else {
             assert!(largest.is_err());
         }
+    }
+
+    #[test]
+    fn unexpected_token_reports_exact_utf8_byte_span() {
+        let input = "from events | where message = \"café\"\n| limit nope";
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens).parse().unwrap_err();
+        let expected_span = source_span(input, "nope");
+        match &err {
+            LqlError::UnexpectedToken {
+                token, pos, span, ..
+            } => {
+                assert_eq!(token, "nope");
+                assert_eq!(*pos, expected_span.start);
+                assert_eq!(*span, expected_span);
+            }
+            other => panic!("expected UnexpectedToken, got {other:?}"),
+        }
+        assert_eq!(err.span(), Some(expected_span));
+        assert_eq!(&input[expected_span.start..expected_span.end], "nope");
     }
 }

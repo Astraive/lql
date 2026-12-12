@@ -40,8 +40,8 @@ pub fn parse(input: &str) -> Result<Pipeline, LqlError> {
 /// budget. Exceeding `max_depth` returns [`LqlError::RecursionLimitExceeded`]
 /// instead of overflowing the stack.
 pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Pipeline, LqlError> {
-    let tokens = lexer::Lexer::new(input).tokenize()?;
-    parser::Parser::with_max_depth(tokens, max_depth).parse()
+    let tokens = lexer::Lexer::new(input).tokenize_spanned()?;
+    parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth).parse()
 }
 
 /// Parse LQL input and retain token and statement byte ranges.
@@ -590,10 +590,9 @@ pub fn compile_with_policy(
 }
 
 /// Compile a query through the same analyze + policy + parameter-binding path
-/// used by `render_query*`, then inline the bind values for the legacy
-/// string-returning API. This is the single path behind the WASM and legacy
-/// compile wrappers, so neither can bypass policy or use a different schema.
-fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
+/// used by `render_query*`, retaining the structured [`DiagnosticBundle`] on
+/// failure.
+fn compile_compat_diagnostics(input: &str, target: Target) -> Result<String, DiagnosticBundle> {
     let plan = render_query_with_options(
         input,
         target,
@@ -601,12 +600,19 @@ fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
         &serde_json::Value::Null,
         Schema::default_for(target),
         QueryPolicy::default(),
-    )
-    .map_err(|bundle| LqlError::Compile {
+    )?;
+    Ok(compiler::inline_parameters(&plan))
+}
+
+/// Compile a query through the same analyze + policy + parameter-binding path
+/// used by `render_query*`, then inline the bind values for the legacy
+/// string-returning API. This is the single path behind the legacy
+/// compile wrappers, so they cannot bypass policy or use a different schema.
+fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
+    compile_compat_diagnostics(input, target).map_err(|bundle| LqlError::Compile {
         message: bundle.to_string(),
         span: bundle.diagnostics.first().and_then(|d| d.primary_span),
-    })?;
-    Ok(compiler::inline_parameters(&plan))
+    })
 }
 
 /// Compile a query using the compatibility SQL-only wrapper.
@@ -721,6 +727,16 @@ fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
     DiagnosticBundle::one(diagnostic)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn format_diagnostics_json(bundle: &DiagnosticBundle) -> String {
+    serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| bundle.to_string())
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn compile_for_wasm(input: &str, target: Target) -> Result<String, String> {
+    compile_compat_diagnostics(input, target).map_err(|bundle| format_diagnostics_json(&bundle))
+}
+
 // ── WASM bindings ──────────────────────────────────────────────────────────
 #[cfg(target_arch = "wasm32")]
 mod wasm {
@@ -728,21 +744,17 @@ mod wasm {
 
     #[wasm_bindgen]
     pub fn compile_to_duckdb(input: &str) -> Result<String, JsValue> {
-        super::compile_to_duckdb(input).map_err(|e| JsValue::from_str(&e.to_string()))
+        super::compile_for_wasm(input, super::Target::DuckDB).map_err(|e| JsValue::from_str(&e))
     }
     #[wasm_bindgen]
     pub fn compile_to_clickhouse(input: &str) -> Result<String, JsValue> {
-        super::compile_to_clickhouse(input).map_err(|e| JsValue::from_str(&e.to_string()))
+        super::compile_for_wasm(input, super::Target::ClickHouse).map_err(|e| JsValue::from_str(&e))
     }
     #[wasm_bindgen]
     pub fn validate(input: &str) -> Result<String, JsValue> {
         super::validate_query_diagnostics(input)
             .map(|_| "{}".to_string())
-            .map_err(|bundle| {
-                let message = serde_json::to_string(&bundle.diagnostics)
-                    .unwrap_or_else(|_| bundle.to_string());
-                JsValue::from_str(&message)
-            })
+            .map_err(|bundle| JsValue::from_str(&super::format_diagnostics_json(&bundle)))
     }
     #[wasm_bindgen]
     pub fn known_fields() -> String {
@@ -1037,5 +1049,45 @@ mod tests {
         let error = analyze_source(input, &options).unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "limit 1");
+    }
+
+    #[test]
+    fn parse_diagnostics_reports_exact_byte_span_for_unexpected_token() {
+        let input = "from events | where service = \"café\"\n| limit invalid_limit";
+        let bundle = parse_diagnostics(input).unwrap_err();
+        assert_eq!(bundle.diagnostics.len(), 1);
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, "LQL003");
+        let span = diag.primary_span.expect("expected primary_span");
+        assert_eq!(&input[span.start..span.end], "invalid_limit");
+    }
+
+    #[test]
+    fn wasm_compile_helpers_return_structured_diagnostic_json_arrays() {
+        let input = "from events | where servce = \"checkout\"";
+        for target in [Target::DuckDB, Target::ClickHouse] {
+            let err_json = compile_for_wasm(input, target).unwrap_err();
+            let diagnostics: Vec<Diagnostic> =
+                serde_json::from_str(&err_json).expect("expected JSON array of Diagnostics");
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, "LQL102");
+            assert_eq!(diagnostics[0].severity, Severity::Error);
+            let span = diagnostics[0].primary_span.expect("expected primary_span");
+            assert_eq!(&input[span.start..span.end], "servce");
+        }
+    }
+
+    #[test]
+    fn wasm_compile_helpers_preserve_syntax_error_spans_in_json() {
+        let input = "from events\n| limit not_a_number";
+        for target in [Target::DuckDB, Target::ClickHouse] {
+            let err_json = compile_for_wasm(input, target).unwrap_err();
+            let diagnostics: Vec<Diagnostic> =
+                serde_json::from_str(&err_json).expect("expected JSON array of Diagnostics");
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, "LQL003");
+            let span = diagnostics[0].primary_span.expect("expected primary_span");
+            assert_eq!(&input[span.start..span.end], "not_a_number");
+        }
     }
 }

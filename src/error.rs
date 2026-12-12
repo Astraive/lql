@@ -160,6 +160,7 @@ pub enum LqlError {
         token: String,
         expected: String,
         pos: usize,
+        span: Span,
     },
     #[error("expression nesting depth exceeds the configured limit of {max_depth}")]
     RecursionLimitExceeded { max_depth: usize },
@@ -195,11 +196,10 @@ impl LqlError {
 
     pub fn span(&self) -> Option<Span> {
         match self {
-            Self::UnexpectedChar { pos, .. } | Self::UnexpectedToken { pos, .. } => {
-                Some(Span::new(*pos, pos.saturating_add(1)))
-            }
+            Self::UnexpectedChar { pos, .. } => Some(Span::new(*pos, pos.saturating_add(1))),
             Self::UnexpectedEof | Self::RecursionLimitExceeded { .. } => None,
-            Self::UnknownFunction { span, .. }
+            Self::UnexpectedToken { span, .. }
+            | Self::UnknownFunction { span, .. }
             | Self::UnknownField { span, .. }
             | Self::TypeMismatch { span, .. }
             | Self::InvalidDuration { span, .. }
@@ -335,6 +335,29 @@ mod tests {
         assert_eq!(
             line_column(source, usize::MAX),
             line_column(source, source.len())
+        );
+    }
+
+    #[test]
+    fn unexpected_token_uses_exact_byte_span_in_diagnostic() {
+        let source = "from events\n| where level = \"café\" | bogus_stage";
+        let start = source.find("bogus_stage").unwrap();
+        let span = Span::new(start, start + "bogus_stage".len());
+        let err = LqlError::UnexpectedToken {
+            token: "bogus_stage".to_string(),
+            expected: "statement".to_string(),
+            pos: span.start,
+            span,
+        };
+        assert_eq!(err.span(), Some(span));
+        let diagnostic = err.diagnostic();
+        assert_eq!(diagnostic.code, "LQL003");
+        assert_eq!(diagnostic.primary_span, Some(span));
+        let rendered = diagnostic.render(source);
+        assert!(rendered.contains("at 2:26:"), "rendered was: {rendered}");
+        assert!(
+            rendered.contains("\"bogus_stage\""),
+            "rendered was: {rendered}"
         );
     }
 }

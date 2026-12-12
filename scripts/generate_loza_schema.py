@@ -27,6 +27,8 @@ def _logical_type(schema: dict[str, Any]) -> str:
         non_null = [item for item in types if item != "null"]
         types = non_null[0] if len(non_null) == 1 else None
     if isinstance(types, str):
+        if types == "string" and schema.get("format") == "date-time":
+            return "timestamp"
         if types not in TYPE_MAP:
             raise ValueError(f"canonical field uses unsupported JSON type {types!r}")
         return TYPE_MAP[types]
@@ -37,7 +39,7 @@ def _logical_type(schema: dict[str, Any]) -> str:
             return variants.pop()
         # A nested oneOf with multiple distinct variants resolves to "dynamic", so
         # "dynamic" is itself a valid logical type that a variant may resolve to.
-        if variants and variants <= set(TYPE_MAP.values()) | {"dynamic"}:
+        if variants and variants <= set(TYPE_MAP.values()) | {"timestamp", "dynamic"}:
             return "dynamic"
         raise ValueError("canonical field has an unsupported oneOf type")
     if schema.get("properties") is not None or schema.get("additionalProperties") is not None:
@@ -67,6 +69,18 @@ def _flatten(properties: dict[str, Any], required: set[str], prefix: str = "") -
         if isinstance(nested, dict):
             nested_required = set(spec.get("required", []))
             fields.extend(_flatten(nested, nested_required, path))
+        one_of = spec.get("oneOf")
+        if isinstance(one_of, list):
+            seen_nested = {field["name"] for field in fields}
+            for variant in one_of:
+                if not isinstance(variant, dict):
+                    continue
+                variant_props = variant.get("properties")
+                if isinstance(variant_props, dict):
+                    for sub_field in _flatten(variant_props, set(), path):
+                        if sub_field["name"] not in seen_nested:
+                            seen_nested.add(sub_field["name"])
+                            fields.append(sub_field)
     return fields
 
 

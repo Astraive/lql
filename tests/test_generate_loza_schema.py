@@ -40,6 +40,53 @@ class LogicalTypeTests(unittest.TestCase):
         schema = {"oneOf": [{"type": "string"}, {"type": "string"}]}
         self.assertEqual(_logical_type(schema), "string")
 
+    def test_date_time_string_maps_to_timestamp(self):
+        schema = {"type": "string", "format": "date-time"}
+        self.assertEqual(_logical_type(schema), "timestamp")
+
+    def test_flatten_emits_nested_object_subfields_inside_one_of(self):
+        props = {
+            "service": {
+                "oneOf": [
+                    {"type": "string", "minLength": 1},
+                    {
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1},
+                            "version": {"type": "string"},
+                        },
+                    },
+                ]
+            },
+            "source": {
+                "type": "object",
+                "properties": {
+                    "sdk": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "version": {"type": "string"},
+                                },
+                            },
+                        ]
+                    }
+                },
+            },
+        }
+        flattened = {f["name"]: f for f in generate_loza_schema._flatten(props, {"service"})}
+        self.assertEqual(flattened["service"]["field_type"], "dynamic")
+        self.assertFalse(flattened["service"]["nullable"])
+        self.assertEqual(flattened["service.name"]["field_type"], "string")
+        self.assertTrue(flattened["service.name"]["nullable"])
+        self.assertEqual(flattened["service.version"]["field_type"], "string")
+        self.assertEqual(flattened["source.sdk"]["field_type"], "dynamic")
+        self.assertEqual(flattened["source.sdk.name"]["field_type"], "string")
+        self.assertEqual(flattened["source.sdk.version"]["field_type"], "string")
+
     def test_unsupported_one_of_variant_is_still_rejected(self):
         # A variant with no representable type must remain an error.
         schema = {"oneOf": [{"type": "string"}, {}]}

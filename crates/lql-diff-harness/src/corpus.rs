@@ -146,7 +146,17 @@ impl Corpus {
             .get(schema_id)
             .ok_or_else(|| format!("unknown schema '{}' in corpus", schema_id))?;
         match schema_ref.kind.as_str() {
-            "bundled_loza_v1" => Ok(Schema::loza_v1(target)),
+            "bundled_loza_v1" => {
+                // Match the 17-column projected DDL seeded by the differential
+                // harness drivers (DuckDB/PostgreSQL `events`, ClickHouse
+                // `loza_events`) while still exercising raw JSON extraction for
+                // non-projected and nested dotted fields.
+                let mut schema = Schema::loza_v1(Target::DuckDB);
+                if target == Target::ClickHouse {
+                    schema.table = "loza_events".to_string();
+                }
+                Ok(schema)
+            }
             other => Err(format!("unsupported schema kind '{}'", other)),
         }
     }

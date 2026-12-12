@@ -150,8 +150,12 @@ fn filtered_timeseries_scans_only_level_and_timestamp() {
         );
         let expected_level = match target {
             Target::DuckDB => "\"events\".\"level\" AS \"level\"".to_string(),
-            Target::ClickHouse => "JSONExtractString(`raw`, 'level') AS `level`".to_string(),
-            Target::PostgreSQL => "(\"raw\"::jsonb ->> 'level') AS \"level\"".to_string(),
+            Target::ClickHouse => {
+                "JSONExtractString(`loza_events`.`raw`, 'level') AS `level`".to_string()
+            }
+            Target::PostgreSQL => {
+                "(\"loza_events\".\"raw\"::jsonb ->> 'level') AS \"level\"".to_string()
+            }
         };
         let expected_ts = match target {
             Target::DuckDB => "\"events\".\"timestamp\" AS \"timestamp\"".to_string(),

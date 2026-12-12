@@ -281,6 +281,10 @@ impl Schema {
             crate::compiler::Target::ClickHouse | crate::compiler::Target::PostgreSQL
         ) {
             schema.table = "loza_events".to_string();
+            schema.ts_column = "ts".to_string();
+            if schema.raw_column.is_empty() {
+                schema.raw_column = "raw".to_string();
+            }
             let raw_column = schema.raw_column.clone();
             let ts_column = schema.ts_column.clone();
             for (logical, (physical, storage)) in &mut schema.physical_columns {
@@ -339,7 +343,6 @@ impl Schema {
     /// names are escaped with the shared dialect-aware helpers so that a
     /// client-supplied name can never break out of its SQL literal.
     pub fn column_expr(&self, field: &str, target: crate::compiler::Target) -> String {
-        use crate::compiler::Target;
         let (column, storage) = self
             .physical_columns
             .get(field)
@@ -349,36 +352,7 @@ impl Schema {
             return quote_identifier(column, target);
         }
         let column = quote_identifier(column, target);
-        let escaped_segments: Vec<String> = field
-            .split('.')
-            .map(|segment| escape_string_literal(segment, target))
-            .collect();
-        match target {
-            Target::DuckDB => format!(
-                "json_extract_string({column}, '$.{}')",
-                escaped_segments.join(".")
-            ),
-            Target::ClickHouse => {
-                let args = escaped_segments
-                    .iter()
-                    .map(|segment| format!("'{segment}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("JSONExtractString({column}, {args})")
-            }
-            Target::PostgreSQL => {
-                if escaped_segments.len() == 1 {
-                    format!("({column}::jsonb ->> '{}')", escaped_segments[0])
-                } else {
-                    let path = escaped_segments
-                        .iter()
-                        .map(|segment| format!("'{segment}'"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("({column}::jsonb #>> ARRAY[{path}])")
-                }
-            }
-        }
+        raw_json_extract_expr(&column, field, target)
     }
 
     /// Get the table-qualified SQL expression for a field. Qualifying the
@@ -386,7 +360,6 @@ impl Schema {
     /// an unqualified `raw` reference inside a SELECT list to a later `AS "raw"`
     /// alias.
     pub fn qualified_column_expr(&self, field: &str, target: crate::compiler::Target) -> String {
-        use crate::compiler::Target;
         let table = quote_identifier(&self.table, target);
         let (column, storage) = self
             .physical_columns
@@ -397,17 +370,46 @@ impl Schema {
         if storage == "projection" {
             return qualified;
         }
-        let field = escape_string_literal(field, target);
-        match target {
-            Target::DuckDB => format!("json_extract_string({qualified}, '$.{field}')"),
-            Target::ClickHouse => format!("JSONExtractString({qualified}, '{field}')"),
-            Target::PostgreSQL => format!("({qualified}::jsonb ->> '{field}')"),
-        }
+        raw_json_extract_expr(&qualified, field, target)
     }
 
     /// Return all known field names for autocomplete/validation.
     pub fn field_names(&self) -> Vec<&str> {
         self.columns.keys().map(|s| s.as_str()).collect()
+    }
+}
+
+fn raw_json_extract_expr(column: &str, field: &str, target: crate::compiler::Target) -> String {
+    use crate::compiler::Target;
+    let escaped_segments: Vec<String> = field
+        .split('.')
+        .map(|segment| escape_string_literal(segment, target))
+        .collect();
+    match target {
+        Target::DuckDB => format!(
+            "json_extract_string({column}, '$.{}')",
+            escaped_segments.join(".")
+        ),
+        Target::ClickHouse => {
+            let args = escaped_segments
+                .iter()
+                .map(|segment| format!("'{segment}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("JSONExtractString({column}, {args})")
+        }
+        Target::PostgreSQL => {
+            if escaped_segments.len() == 1 {
+                format!("({column}::jsonb ->> '{}')", escaped_segments[0])
+            } else {
+                let path = escaped_segments
+                    .iter()
+                    .map(|segment| format!("'{segment}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({column}::jsonb #>> ARRAY[{path}])")
+            }
+        }
     }
 }
 

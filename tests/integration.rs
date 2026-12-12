@@ -1823,7 +1823,8 @@ fn clickhouse_and_postgres_compile_against_raw_loza_events_with_nested_paths() {
     let ch = render_query(query, Target::ClickHouse).unwrap();
     assert!(ch.sql.contains("FROM `loza_events`"), "{}", ch.sql);
     assert!(
-        ch.sql.contains("JSONExtractString(`raw`, 'error', 'code')"),
+        ch.sql
+            .contains("JSONExtractString(`loza_events`.`raw`, 'error', 'code')"),
         "{}",
         ch.sql
     );
@@ -1850,7 +1851,7 @@ fn clickhouse_and_postgres_compile_against_raw_loza_events_with_nested_paths() {
     assert!(pg.sql.contains("FROM \"loza_events\""), "{}", pg.sql);
     assert!(
         pg.sql
-            .contains("(\"raw\"::jsonb #>> ARRAY['error', 'code'])"),
+            .contains("(\"loza_events\".\"raw\"::jsonb #>> ARRAY['error', 'code'])"),
         "{}",
         pg.sql
     );

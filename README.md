@@ -80,7 +80,7 @@ When compiled for `wasm32-unknown-unknown` (`wasm-pack build . --target web --re
 - `compile_to_clickhouse(input: &str) -> Result<String, JsValue>` — returns ClickHouse SQL with parameters inlined (trusted-tooling-only), or an error message string.
 - `validate(input: &str) -> Result<String, JsValue>` — returns `"{}"` when valid, or a JSON array string of structured `Diagnostic` objects on failure.
 - `known_fields() -> String` — returns a JSON array string of known field names from the default `loza-v1` schema (fallback `"[]"`).
-- `language_catalog() -> String` — returns a JSON string describing the authoritative LQL language catalog (keywords, stages, operators, scalar functions, aggregates, and known fields; fallback `"{}"`).
+- `language_catalog() -> String` — returns a pretty-printed JSON `LanguageCatalog` describing LQL keywords, operators, functions, and known fields (fallback `"{}"`).
 
 PostgreSQL compilation is supported via the Rust library (`Target::PostgreSQL`, `render_query`, `compile_to_postgres`) and the JSON-RPC `compile` / `check` methods.
 

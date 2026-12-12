@@ -4347,7 +4347,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT q.`service` AS `service`, COUNT(*) AS `total` FROM (SELECT * FROM (SELECT if(JSONType(`loza_events`.`raw`, 'collector') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'collector'), NULL) AS `collector`, JSONExtract(`loza_events`.`raw`, 'environment', 'Nullable(String)') AS `environment`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE ((q.`collector` = {p0:String}) AND (q.`environment` = {p1:String}))) AS q GROUP BY q.`service`) AS q ORDER BY q.`service` ASC",
+        "sql": "SELECT * FROM (SELECT q.`service` AS `service`, COUNT(*) AS `total` FROM (SELECT * FROM (SELECT JSONExtract(`loza_events`.`raw`, 'collector', 'Nullable(String)') AS `collector`, JSONExtract(`loza_events`.`raw`, 'environment', 'Nullable(String)') AS `environment`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE ((q.`collector` = {p0:String}) AND (q.`environment` = {p1:String}))) AS q GROUP BY q.`service`) AS q ORDER BY q.`service` ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -4377,7 +4377,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT * FROM (SELECT CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.collector')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.collector') END AS \"collector\", json_extract_string(\"events\".\"raw\", '$.environment') AS \"environment\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE ((q.\"collector\" = ?) AND (q.\"environment\" = ?))) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT * FROM (SELECT json_extract_string(\"events\".\"raw\", '$.collector') AS \"collector\", json_extract_string(\"events\".\"raw\", '$.environment') AS \"environment\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE ((q.\"collector\" = ?) AND (q.\"environment\" = ?))) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -4407,7 +4407,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT * FROM (SELECT CASE WHEN jsonb_typeof(\"events\".\"raw\"::jsonb -> 'collector') = 'object' THEN (\"events\".\"raw\"::jsonb -> 'collector') END AS \"collector\", (\"events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE ((q.\"collector\" = $1) AND (q.\"environment\" = $2))) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT * FROM (SELECT (\"events\".\"raw\"::jsonb ->> 'collector') AS \"collector\", (\"events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE ((q.\"collector\" = $1) AND (q.\"environment\" = $2))) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
         "parameters": [
           {
             "logical_type": "string",

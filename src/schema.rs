@@ -276,6 +276,15 @@ impl Schema {
             .expect("valid bundled LOZA schema");
         let mut schema =
             Self::from_document(&document, "events").expect("valid bundled LOZA events schema");
+        // Trusted scope filters (`apply_scope_filter`) compare `collector` against a
+        // string slug (e.g. `collector = 'col-a'`), even though the generated event
+        // schema models `collector` as an object. Treat it as `FieldType::String` in
+        // the bundled default schema so raw JSON extraction yields comparable text
+        // across DuckDB, ClickHouse, and PostgreSQL.
+        if let Some(col) = schema.columns.get_mut("collector") {
+            col.field_type = FieldType::String;
+            col.is_nested = false;
+        }
         if matches!(target, crate::compiler::Target::ClickHouse) {
             schema.table = "loza_events".to_string();
         }
@@ -999,6 +1008,31 @@ mod sql_injection_regression_tests {
         assert_eq!(
             schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),
             "(\"events\".\"raw\"::jsonb ->> 'message')"
+        );
+    }
+
+    #[test]
+    fn loza_v1_extracts_collector_as_string_for_scope_filtering() {
+        let duckdb = Schema::loza_v1(crate::compiler::Target::DuckDB);
+        assert_eq!(
+            duckdb.columns.get("collector").map(|c| &c.field_type),
+            Some(&FieldType::String)
+        );
+        assert_eq!(
+            duckdb.qualified_column_expr("collector", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"events\".\"raw\", '$.collector')"
+        );
+
+        let clickhouse = Schema::loza_v1(crate::compiler::Target::ClickHouse);
+        assert_eq!(
+            clickhouse.qualified_column_expr("collector", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`loza_events`.`raw`, 'collector', 'Nullable(String)')"
+        );
+
+        let postgres = Schema::loza_v1(crate::compiler::Target::PostgreSQL);
+        assert_eq!(
+            postgres.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
+            "(\"events\".\"raw\"::jsonb ->> 'collector')"
         );
     }
 }

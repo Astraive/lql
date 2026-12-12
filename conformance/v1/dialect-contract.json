@@ -4,25 +4,6 @@
   "description": "Machine-readable dialect-difference contract and auditable known-failure manifest for LQL conformance v1",
   "dialect_differences": [
     {
-      "id": "integer_division",
-      "summary": "The `/` operator on two integer operands performs floating-point division in DuckDB and ClickHouse (2.5) and truncating integer division in PostgreSQL (2). Portable queries should use to_float(a) / b.",
-      "validation_mode": "per_engine_expected",
-      "per_engine_expected": {
-        "duckdb": {
-          "columns": ["ratio"],
-          "rows": [[2.5]]
-        },
-        "clickhouse": {
-          "columns": ["ratio"],
-          "rows": [[2.5]]
-        },
-        "postgresql": {
-          "columns": ["ratio"],
-          "rows": [[2]]
-        }
-      }
-    },
-    {
       "id": "null_sort_order",
       "summary": "Default NULL placement in ORDER BY ASC differs across engines when NULLS FIRST/LAST is unspecified: DuckDB/PostgreSQL place NULLs last in ASC, ClickHouse places NULLs last in ASC by default (configurable via nulls_direction).",
       "validation_mode": "unordered_rows_when_nullable_sort"

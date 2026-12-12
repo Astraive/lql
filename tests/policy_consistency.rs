@@ -216,3 +216,114 @@ fn parameter_limit_is_enforced_on_shared_render_path() {
         .to_string()
         .contains("parameter count exceeds policy limit"));
 }
+
+#[test]
+fn parameter_limit_rejects_repeated_param_references_above_cap() {
+    let policy = QueryPolicy::from_value(&json!({
+        "max_parameters": 2,
+    }))
+    .expect("valid policy");
+    let result = render_query_with_options(
+        "from events | where event_id = $a or service = $a or level = $a",
+        Target::DuckDB,
+        &json!({
+            "a": {"type": "string", "value": "val"},
+        }),
+        &Value::Null,
+        Schema::default_for(Target::DuckDB),
+        policy,
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err
+        .to_string()
+        .contains("parameter count exceeds policy limit"));
+}
+
+#[test]
+fn policy_max_time_ms_triggers_structured_timeout_diagnostic() {
+    // Immediate timeout via policy (max_time_ms = 0) on a valid query.
+    let policy = QueryPolicy {
+        max_time_ms: Some(0),
+        ..QueryPolicy::default()
+    };
+    let err = render_query_with_options(
+        "from events | where level = \"error\" | limit 10",
+        Target::DuckDB,
+        &Value::Null,
+        &Value::Null,
+        Schema::default_for(Target::DuckDB),
+        policy,
+    )
+    .unwrap_err();
+    assert_eq!(err.diagnostics[0].code, "LQL124");
+    assert!(err.to_string().contains("time limit"));
+
+    // Also verify real wall-clock timeout (1ms) via JSON-parsed policy on a large adversarial query.
+    let mut big_query = String::from("from events");
+    for i in 0..400 {
+        big_query.push_str(&format!(" | where service = \"svc-{i}\""));
+    }
+    let policy = QueryPolicy::from_value(&json!({ "max_time_ms": 1 })).expect("valid policy");
+    let limits = lql::CompileLimits {
+        max_query_bytes: 1024 * 1024,
+        max_tokens: 100_000,
+        ..lql::CompileLimits::default()
+    };
+    // Verify either it times out with LQL124 (on slower hardware) or succeeds cleanly without panicking.
+    if let Err(bundle) = lql::render_query_with_options_and_limits(
+        &big_query,
+        Target::DuckDB,
+        &Value::Null,
+        &Value::Null,
+        Schema::default_for(Target::DuckDB),
+        policy,
+        &limits,
+    ) {
+        assert_eq!(bundle.diagnostics[0].code, "LQL124");
+    }
+}
+
+#[test]
+fn wasm_adapter_enforces_limits_uniform_json_errors_and_panic_recovery() {
+    let limits = lql::CompileLimits {
+        max_query_bytes: 32,
+        ..lql::CompileLimits::default()
+    };
+
+    // 1. Input size limit rejected with uniform structured JSON diagnostic array across all three exports.
+    let oversized = "from events | where message = \"this query is longer than 32 bytes\"";
+    for err_json in [
+        lql::wasm_adapter::compile_to_duckdb(oversized, &limits).unwrap_err(),
+        lql::wasm_adapter::compile_to_clickhouse(oversized, &limits).unwrap_err(),
+        lql::wasm_adapter::validate(oversized, &limits).unwrap_err(),
+    ] {
+        let diagnostics: Vec<lql::Diagnostic> =
+            serde_json::from_str(&err_json).expect("WASM error must be JSON Diagnostic[]");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "LQL005");
+    }
+
+    // 2. Syntax/semantic errors return uniform structured JSON diagnostics across all three exports.
+    let bad_query = "from events | where @@@";
+    for err_json in [
+        lql::wasm_adapter::compile_to_duckdb(bad_query, &lql::CompileLimits::default())
+            .unwrap_err(),
+        lql::wasm_adapter::compile_to_clickhouse(bad_query, &lql::CompileLimits::default())
+            .unwrap_err(),
+        lql::wasm_adapter::validate(bad_query, &lql::CompileLimits::default()).unwrap_err(),
+    ] {
+        let diagnostics: Vec<lql::Diagnostic> =
+            serde_json::from_str(&err_json).expect("WASM error must be JSON Diagnostic[]");
+        assert!(!diagnostics.is_empty());
+        assert_eq!(diagnostics[0].code, "LQL001");
+    }
+
+    // 3. Internal panic is caught at the adapter boundary and returned as a structured LQL900 diagnostic.
+    let panic_json = lql::wasm_adapter::run_guarded(|| panic!("simulated wasm panic")).unwrap_err();
+    let diagnostics: Vec<lql::Diagnostic> =
+        serde_json::from_str(&panic_json).expect("panic error must be JSON Diagnostic[]");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "LQL900");
+    assert!(diagnostics[0].message.contains("simulated wasm panic"));
+}

@@ -415,3 +415,67 @@ fn command_option_value_matching_action_flag_does_not_intercept_dispatch() {
         "{request}"
     );
 }
+
+#[test]
+fn cli_offline_and_query_reject_oversized_stdin() {
+    let oversized = "a".repeat(lql::CompileLimits::default().max_query_bytes + 64);
+
+    // `lql compile --json` reading stdin
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["compile", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let _ = stdin.write_all(oversized.as_bytes());
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("exceeds maximum size"));
+
+    // `lql query --dsn ...` reading stdin
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["query", "--dsn", "loza://127.0.0.1:1/events"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let _ = stdin.write_all(oversized.as_bytes());
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exceeds maximum size"), "{stderr}");
+}
+
+#[test]
+fn cli_shell_rejects_oversized_stdin_line_and_keeps_running() {
+    let oversized = "x".repeat(lql::CompileLimits::default().max_query_bytes + 64);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["shell", "loza://127.0.0.1:1/events"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let _ = writeln!(stdin, "{oversized}");
+        let _ = writeln!(stdin, "\\q");
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exceeds maximum size"), "{stderr}");
+}

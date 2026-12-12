@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Default maximum byte length of a rendered source snippet in [`Diagnostic::render`].
+pub const DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES: usize = 160;
+
 /// A UTF-8 byte-offset span into the original query source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
@@ -81,6 +84,10 @@ impl Diagnostic {
         }
     }
     pub fn render(&self, source: &str) -> String {
+        self.render_with_max_snippet(source, DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES)
+    }
+
+    pub fn render_with_max_snippet(&self, source: &str, max_snippet_bytes: usize) -> String {
         let Some(span) = self.primary_span.map(|s| s.clamp_to(source)) else {
             return format!("{}[{}]: {}", self.severity, self.code, self.message);
         };
@@ -90,6 +97,16 @@ impl Diagnostic {
             format!(
                 "{}[{}] at {}:{}: {}",
                 self.severity, self.code, line, column, self.message
+            )
+        } else if snippet.len() > max_snippet_bytes {
+            let mut end = max_snippet_bytes.min(snippet.len());
+            while end > 0 && !snippet.is_char_boundary(end) {
+                end -= 1;
+            }
+            let truncated = format!("{}...", &snippet[..end]);
+            format!(
+                "{}[{}] at {}:{}: {} ({:?})",
+                self.severity, self.code, line, column, self.message, truncated
             )
         } else {
             format!(
@@ -123,9 +140,13 @@ impl DiagnosticBundle {
             .any(|d| d.severity == Severity::Error)
     }
     pub fn render(&self, source: &str) -> String {
+        self.render_with_max_snippet(source, DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES)
+    }
+
+    pub fn render_with_max_snippet(&self, source: &str, max_snippet_bytes: usize) -> String {
         self.diagnostics
             .iter()
-            .map(|d| d.render(source))
+            .map(|d| d.render_with_max_snippet(source, max_snippet_bytes))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -163,6 +184,12 @@ pub enum LqlError {
     },
     #[error("expression nesting depth exceeds the configured limit of {max_depth}")]
     RecursionLimitExceeded { max_depth: usize },
+    #[error("query size of {bytes} bytes exceeds the configured limit of {max_bytes} bytes")]
+    InputTooLarge { bytes: usize, max_bytes: usize },
+    #[error("token count exceeds the configured limit of {max_tokens}")]
+    TokenLimitExceeded { max_tokens: usize },
+    #[error("query compilation exceeded time limit of {max_time_ms}ms")]
+    CompileTimeout { max_time_ms: u64 },
     #[error("unknown function '{name}'")]
     UnknownFunction { name: String, span: Span },
     #[error("unknown field '{name}'")]
@@ -184,6 +211,9 @@ impl LqlError {
             Self::UnexpectedEof => "LQL002",
             Self::UnexpectedToken { .. } => "LQL003",
             Self::RecursionLimitExceeded { .. } => "LQL004",
+            Self::InputTooLarge { .. } => "LQL005",
+            Self::TokenLimitExceeded { .. } => "LQL006",
+            Self::CompileTimeout { .. } => "LQL124",
             Self::UnknownFunction { .. } => "LQL101",
             Self::UnknownField { .. } => "LQL102",
             Self::TypeMismatch { .. } => "LQL103",
@@ -198,7 +228,11 @@ impl LqlError {
             Self::UnexpectedChar { pos, .. } | Self::UnexpectedToken { pos, .. } => {
                 Some(Span::new(*pos, pos.saturating_add(1)))
             }
-            Self::UnexpectedEof | Self::RecursionLimitExceeded { .. } => None,
+            Self::UnexpectedEof
+            | Self::RecursionLimitExceeded { .. }
+            | Self::InputTooLarge { .. }
+            | Self::TokenLimitExceeded { .. }
+            | Self::CompileTimeout { .. } => None,
             Self::UnknownFunction { span, .. }
             | Self::UnknownField { span, .. }
             | Self::TypeMismatch { span, .. }
@@ -336,5 +370,37 @@ mod tests {
             line_column(source, usize::MAX),
             line_column(source, source.len())
         );
+    }
+
+    #[test]
+    fn diagnostic_render_truncates_oversized_snippets_safely() {
+        let long_ascii = "a".repeat(DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES + 100);
+        let diag = Diagnostic::error(
+            "LQL102",
+            "oversized token",
+            Some(Span::new(0, long_ascii.len())),
+        );
+        let rendered = diag.render(&long_ascii);
+        assert!(rendered.contains("..."));
+        assert!(rendered.len() < long_ascii.len());
+
+        // Multi-byte UTF-8 snippet truncation must never panic and must stay on a char boundary.
+        let multibyte = "é日💡".repeat(40);
+        let diag = Diagnostic::error(
+            "LQL102",
+            "multibyte token",
+            Some(Span::new(0, multibyte.len())),
+        );
+        for cap in [0, 1, 2, 3, 4, 5, 10, 17] {
+            let rendered = diag.render_with_max_snippet(&multibyte, cap);
+            assert!(rendered.contains("..."));
+        }
+
+        // Short snippets are rendered verbatim without ellipsis.
+        let short = "from events";
+        let diag = Diagnostic::error("LQL102", "short", Some(Span::new(5, 11)));
+        let rendered = diag.render(short);
+        assert!(rendered.contains("\"events\""));
+        assert!(!rendered.contains("..."));
     }
 }

@@ -1029,9 +1029,14 @@ fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
                     {
                         NeededColumns::All
                     } else {
+                        let keep_extended = set.contains(name.as_str())
+                            || !crate::optimize::is_safe_to_eliminate(&expr.expr);
                         let mut kept: Vec<TypedColumn> = columns
                             .iter()
-                            .filter(|column| set.contains(&column.name))
+                            .filter(|column| {
+                                set.contains(&column.name)
+                                    || (keep_extended && column.name == *name)
+                            })
                             .cloned()
                             .collect();
                         if kept.is_empty() {
@@ -1043,7 +1048,7 @@ fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
                             }
                         }
                         *columns = Arc::from(kept);
-                        let needs_extended = set.remove(name.as_str());
+                        let needs_extended = set.remove(name.as_str()) || keep_extended;
                         if needs_extended {
                             collect_expr_columns(&expr.expr, &mut set);
                         }

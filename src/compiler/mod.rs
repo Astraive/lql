@@ -75,12 +75,21 @@ fn render_relation(
             source,
             columns,
             physical_columns,
+            filtered,
         } => {
             let table = quote_identifier(source, ctx.target);
-            if physical_columns
-                .iter()
-                .any(|mapping| mapping.logical != mapping.physical || mapping.storage == "raw")
+            if *filtered
+                || physical_columns
+                    .iter()
+                    .any(|mapping| mapping.logical != mapping.physical || mapping.storage == "raw")
             {
+                if columns.is_empty() {
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL121",
+                        "no columns are allowed by policy for this source",
+                        Some(Span::empty(0)),
+                    )));
+                }
                 let values = columns
                     .iter()
                     .map(|column| {

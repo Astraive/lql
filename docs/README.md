@@ -50,6 +50,7 @@ When compiled for `wasm32`, `lql` exports the following `wasm_bindgen` functions
 - `compile_to_clickhouse(input: &str) -> Result<String, JsValue>`
 - `validate(input: &str) -> Result<String, JsValue>`
 - `known_fields() -> String`
+- `language_catalog() -> String`
 - `parse(input: &str) -> Result<String, JsValue>`
 - `ast(input: &str) -> Result<String, JsValue>`
 - `analyze(input: &str, target: Option<String>) -> Result<String, JsValue>`

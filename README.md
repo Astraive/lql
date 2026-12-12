@@ -85,6 +85,7 @@ When compiled for `wasm32-unknown-unknown` (`wasm-pack build . --target web --re
 - `compile_to_clickhouse(input: &str) -> Result<String, JsValue>` — returns ClickHouse SQL with parameters inlined (trusted-tooling-only), or an error message string.
 - `validate(input: &str) -> Result<String, JsValue>` — returns `"{}"` when valid, or a JSON array string of structured `Diagnostic` objects on failure.
 - `known_fields() -> String` — returns a sorted JSON array string of known field names from the default `loza-v1` schema (fallback `"[]"`).
+- `language_catalog() -> String` — returns a pretty-printed JSON `LanguageCatalog` describing LQL keywords, operators, functions, and known fields (fallback `"{}"`).
 - `parse(input: &str) -> Result<String, JsValue>` — parses LQL and returns the serialized `Pipeline` AST JSON, or a JSON array string of `Diagnostic` objects on failure.
 - `ast(input: &str) -> Result<String, JsValue>` — alias for `parse(input)`.
 - `analyze(input: &str, target: Option<String>) -> Result<String, JsValue>` — analyzes LQL for the optional target (default `"duckdb"`) and returns the serialized `TypedPipeline` JSON, or diagnostics JSON on failure.

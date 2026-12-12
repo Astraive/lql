@@ -4,6 +4,7 @@
 //! `parse` -> `analyze` -> `optimize` -> `compiler::render`.
 
 pub mod ast;
+pub mod catalog;
 pub mod compiler;
 pub mod complete;
 pub mod error;
@@ -23,6 +24,10 @@ use crate::ast::Literal;
 use std::collections::HashSet;
 
 pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline, Statement};
+pub use catalog::{
+    language_catalog, language_catalog_json, AritySpec, FunctionCatalogEntry, LanguageCatalog,
+    ReturnTypeSpec, CONTRACT_VERSION,
+};
 pub use compiler::{BoundValue, CompiledQuery, Target};
 pub use complete::{CompletionItem, CompletionKind, CompletionResult};
 pub use error::{Diagnostic, DiagnosticBundle, LqlError, Severity, Span};
@@ -38,6 +43,8 @@ pub use schema::Schema;
 
 /// Default maximum expression nesting depth (see [`parser::DEFAULT_MAX_DEPTH`]).
 pub use parser::DEFAULT_MAX_DEPTH;
+/// Default maximum number of pipeline stages (see [`parser::DEFAULT_MAX_STAGES`]).
+pub use parser::DEFAULT_MAX_STAGES;
 
 /// Parse LQL input into an AST pipeline using the default expression nesting
 /// budget of [`DEFAULT_MAX_DEPTH`].
@@ -748,7 +755,6 @@ pub fn ast(input: &str) -> Result<Pipeline, DiagnosticBundle> {
         .map(|parsed| parsed.pipeline)
         .map_err(|error| structured_error(input, error))
 }
-
 /// Get all known field names for autocomplete, sorted deterministically.
 pub fn known_fields() -> Vec<String> {
     let schema = Schema::default_for(Target::DuckDB);
@@ -836,6 +842,11 @@ mod wasm {
     #[wasm_bindgen]
     pub fn known_fields() -> String {
         serde_json::to_string(&super::known_fields()).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    #[wasm_bindgen]
+    pub fn language_catalog() -> String {
+        super::language_catalog_json()
     }
 
     #[wasm_bindgen]

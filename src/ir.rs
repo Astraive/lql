@@ -430,6 +430,7 @@ pub fn analyze_with_spans(
         token_spans,
         None,
         synthetic_statement_index,
+        false,
     )
 }
 
@@ -448,6 +449,26 @@ pub(crate) fn analyze_with_node_spans(
         token_spans,
         Some(node_spans),
         synthetic_statement_index,
+        false,
+    )
+}
+
+pub(crate) fn analyze_with_node_spans_for_render(
+    pipeline: &Pipeline,
+    options: &AnalysisOptions,
+    source: &str,
+    token_spans: &[Span],
+    node_spans: &NodeSpans,
+    synthetic_statement_index: Option<usize>,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    analyze_internal(
+        pipeline,
+        options,
+        source,
+        token_spans,
+        Some(node_spans),
+        synthetic_statement_index,
+        true,
     )
 }
 
@@ -458,6 +479,7 @@ fn analyze_internal(
     token_spans: &[Span],
     node_spans: Option<&NodeSpans>,
     synthetic_statement_index: Option<usize>,
+    coalesce_adjacent_filters: bool,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     let mut source_spans = node_spans.map_or_else(
         || SourceSpanCursor::new(source, token_spans),
@@ -544,10 +566,31 @@ fn analyze_internal(
                 if typed.field_type != ValueType::Bool {
                     return Err(type_error_at("where predicate must be bool", typed.span));
                 }
-                RelationNode::Filter {
-                    input: Box::new(root),
-                    predicate: typed,
-                    columns: columns.clone(),
+                if coalesce_adjacent_filters {
+                    if let RelationNode::Filter {
+                        input,
+                        predicate,
+                        columns: filter_columns,
+                    } = root
+                    {
+                        RelationNode::Filter {
+                            input,
+                            predicate: crate::optimizer::combine_and(predicate, typed),
+                            columns: filter_columns,
+                        }
+                    } else {
+                        RelationNode::Filter {
+                            input: Box::new(root),
+                            predicate: typed,
+                            columns: columns.clone(),
+                        }
+                    }
+                } else {
+                    RelationNode::Filter {
+                        input: Box::new(root),
+                        predicate: typed,
+                        columns: columns.clone(),
+                    }
                 }
             }
             Statement::Extend { name, expr } => {

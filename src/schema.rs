@@ -256,14 +256,22 @@ impl Schema {
 
     /// Load the bundled revisioned LOZA schema for a target.
     pub fn loza_v1(target: crate::compiler::Target) -> Self {
-        let document: Value = serde_json::from_str(include_str!("../schemas/loza-v1.json"))
-            .expect("valid bundled LOZA schema");
-        let mut schema =
-            Self::from_document(&document, "events").expect("valid bundled LOZA events schema");
-        if matches!(target, crate::compiler::Target::ClickHouse) {
-            schema.table = "loza_events".to_string();
+        use std::sync::OnceLock;
+        static DEFAULT_SCHEMA: OnceLock<Schema> = OnceLock::new();
+        static CLICKHOUSE_SCHEMA: OnceLock<Schema> = OnceLock::new();
+
+        match target {
+            crate::compiler::Target::ClickHouse => CLICKHOUSE_SCHEMA
+                .get_or_init(|| {
+                    let mut schema = DEFAULT_SCHEMA.get_or_init(parse_bundled_loza_v1).clone();
+                    schema.table = "loza_events".to_string();
+                    schema
+                })
+                .clone(),
+            crate::compiler::Target::DuckDB | crate::compiler::Target::PostgreSQL => {
+                DEFAULT_SCHEMA.get_or_init(parse_bundled_loza_v1).clone()
+            }
         }
-        schema
     }
 
     /// Canonical default schema for a target.
@@ -323,6 +331,12 @@ impl Schema {
     pub fn field_names(&self) -> Vec<&str> {
         self.columns.keys().map(|s| s.as_str()).collect()
     }
+}
+
+fn parse_bundled_loza_v1() -> Schema {
+    let document: Value = serde_json::from_str(include_str!("../schemas/loza-v1.json"))
+        .expect("valid bundled LOZA schema");
+    Schema::from_document(&document, "events").expect("valid bundled LOZA events schema")
 }
 
 fn parse_field_type(name: &str) -> Result<FieldType, String> {

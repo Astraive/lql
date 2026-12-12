@@ -1,7 +1,7 @@
 //! Loza Query Language (LQL)
 //!
 //! Public compilation follows one explicit sequence:
-//! `parse` -> `analyze` -> `compiler::render`.
+//! `parse` -> `analyze` -> `optimizer::optimize` -> `compiler::render`.
 
 pub mod ast;
 pub mod compiler;
@@ -10,6 +10,7 @@ pub mod escape;
 pub mod functions;
 pub mod ir;
 pub mod lexer;
+pub mod optimizer;
 pub mod parser;
 pub mod protocol;
 pub mod schema;
@@ -25,6 +26,7 @@ pub use ir::{
     analyze, AnalysisOptions, QueryPolicy, RelationNode, TypedColumn, TypedExpr, TypedPipeline,
     ValueType,
 };
+pub use optimizer::optimize;
 pub use schema::Schema;
 
 /// Default maximum expression nesting depth (see [`parser::DEFAULT_MAX_DEPTH`]).
@@ -121,7 +123,8 @@ pub fn render_query(input: &str, target: Target) -> Result<CompiledQuery, Diagno
         Target::PostgreSQL => AnalysisOptions::postgres(),
     };
     let typed = analyze_source(input, &options)?;
-    compiler::render(&typed, target)
+    let optimized = optimizer::optimize(typed);
+    compiler::render(&optimized, target)
 }
 /// Parse, bind named `$name` parameters, and render with trusted scope.
 pub fn render_query_with_parameters(
@@ -178,7 +181,7 @@ pub fn render_query_with_options(
         policy,
         language_version: "0.1".to_string(),
     };
-    let typed = ir::analyze_with_node_spans(
+    let typed = ir::analyze_with_node_spans_for_render(
         &pipeline,
         &options,
         input,
@@ -186,7 +189,8 @@ pub fn render_query_with_options(
         &node_spans,
         synthetic_statement_index,
     )?;
-    compiler::render(&typed, target)
+    let optimized = optimizer::optimize(typed);
+    compiler::render(&optimized, target)
 }
 fn prepare_pipeline(
     pipeline: &mut Pipeline,
@@ -564,7 +568,7 @@ pub fn compile_with_policy(
         policy,
         language_version: "0.1".to_string(),
     };
-    let typed = ir::analyze_with_node_spans(
+    let typed = ir::analyze_with_node_spans_for_render(
         &pipeline,
         &options,
         input,
@@ -579,7 +583,8 @@ pub fn compile_with_policy(
             .first()
             .and_then(|diagnostic| diagnostic.primary_span),
     })?;
-    let plan = compiler::render(&typed, target).map_err(|bundle| LqlError::Compile {
+    let optimized = optimizer::optimize(typed);
+    let plan = compiler::render(&optimized, target).map_err(|bundle| LqlError::Compile {
         message: bundle.to_string(),
         span: bundle
             .diagnostics

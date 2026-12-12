@@ -1,0 +1,19 @@
+[package]
+name = "lql-diff-harness"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated 3-engine differential conformance harness for LQL (DuckDB, ClickHouse, PostgreSQL)"
+license = "MIT"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+duckdb = { version = "1.1", features = ["download-lib", "chrono"] }
+lql = { path = "../.." }
+postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rust_decimal = { version = "1", features = ["db-postgres"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"

@@ -50,6 +50,7 @@ fn main() {
         }
         "fields" => run_fields(json_output),
         "manifest" => run_manifest(),
+        "catalog" => println!("{}", lql::language_catalog_json()),
         "query" => run_query(&args[command_index + 1..], json_output),
         "connect" | "shell" => run_shell(&args[command_index + 1..]),
         _ => emit_message_error(json_output, &format!("unknown command: {}", command)),

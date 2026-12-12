@@ -278,7 +278,7 @@ mod tests {
 
         assert_eq!(manifest.functions.len(), 25);
         assert_eq!(manifest.aggregates.len(), 12);
-        assert_eq!(manifest.canonical_fields.len(), 80);
+        assert_eq!(manifest.canonical_fields.len(), 85);
         assert_eq!(manifest.aliases.len(), 16);
         assert_eq!(manifest.comments.line, "#");
         assert!(manifest.comments.block.is_none());

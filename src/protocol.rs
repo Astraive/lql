@@ -582,4 +582,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn stdio_check_preserves_diagnostic_schema_with_exact_utf8_syntax_spans() {
+        let query = "from events # café\nwhere message = \"é\"";
+        let expected_start = query.find("where").unwrap();
+        let expected_end = expected_start + "where".len();
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": 22, "method": "check", "protocol_version": 1,
+                "language_version": "0.1",
+                "params": { "query": query, "target": "duckdb" }
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["error"]["code"], "check_failed");
+        let diag = &response["error"]["diagnostics"][0];
+        assert_eq!(diag["code"], "LQL0003");
+        assert_eq!(diag["severity"], "error");
+        assert_eq!(diag["message"], "unexpected token 'where', expected |");
+        assert_eq!(diag["primary_span"]["start"], expected_start);
+        assert_eq!(diag["primary_span"]["end"], expected_end);
+        assert!(diag["labels"].is_array());
+    }
 }

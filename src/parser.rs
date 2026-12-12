@@ -147,7 +147,7 @@ impl Parser {
         while self.pos < self.tokens.len() {
             let loop_start = self.pos;
             if !self.check(&Token::Pipe) {
-                let err = self.unexpected("'|'");
+                let err = self.unexpected("|");
                 diagnostics.push(self.diagnostic_for_error(err));
                 self.recover_to_next_pipe(loop_start);
                 if self.pos <= loop_start {
@@ -237,10 +237,9 @@ impl Parser {
 
     fn diagnostic_for_error(&self, error: LqlError) -> Diagnostic {
         let span = match &error {
-            LqlError::UnexpectedEof => Some(self.eof_span()),
-            LqlError::UnexpectedToken { .. } | LqlError::RecursionLimitExceeded { .. } => {
-                Some(self.current_span())
-            }
+            LqlError::UnexpectedEof { span } => span.or_else(|| Some(self.eof_span())),
+            LqlError::UnexpectedToken { span, .. } => Some(*span),
+            LqlError::RecursionLimitExceeded { .. } => Some(self.current_span()),
             LqlError::Compile { span, .. } => span.or_else(|| Some(self.current_span())),
             _ => error.span().or_else(|| Some(self.current_span())),
         };
@@ -927,7 +926,7 @@ impl Parser {
 
     fn parse_primary_inner(&mut self) -> Result<Expr, LqlError> {
         let Some(token) = self.current().cloned() else {
-            return Err(LqlError::UnexpectedEof);
+            return Err(self.unexpected("expression"));
         };
         let start = self.pos;
         let expr_start = self.expression_spans.len();
@@ -1029,7 +1028,7 @@ impl Parser {
                 return Ok(expr);
             }
             Token::Count | Token::Sum | Token::Avg | Token::Min | Token::Max => {
-                let name = format!("{:?}", token).to_lowercase();
+                let name = token.to_string();
                 self.advance();
                 if self.check(&Token::LParen) {
                     self.advance();
@@ -1158,13 +1157,15 @@ impl Parser {
 
     fn unexpected(&self, expected: &str) -> LqlError {
         let Some(token) = self.current() else {
-            return LqlError::UnexpectedEof;
+            return LqlError::UnexpectedEof {
+                span: Some(self.eof_span()),
+            };
         };
         let span = self.token_span(self.pos);
         LqlError::UnexpectedToken {
             token: format!("{}", token),
             expected: expected.to_string(),
-            pos: span.start,
+            span,
         }
     }
 }
@@ -1475,9 +1476,9 @@ mod tests {
             .parse()
             .unwrap_err();
         match err {
-            LqlError::UnexpectedToken { pos, .. } => {
-                assert_eq!(pos, expected_start);
-                assert!(input.is_char_boundary(pos));
+            LqlError::UnexpectedToken { span, .. } => {
+                assert_eq!(span, Span::new(expected_start, expected_end));
+                assert!(input.is_char_boundary(span.start));
             }
             other => panic!("expected UnexpectedToken, got {other:?}"),
         }

@@ -1,7 +1,7 @@
 //! Loza Query Language (LQL)
 //!
 //! Public compilation follows one explicit sequence:
-//! `parse` -> `analyze` -> `compiler::render`.
+//! `parse` -> `analyze` -> `optimize` -> `compiler::render`.
 
 pub mod ast;
 pub mod compiler;
@@ -10,6 +10,7 @@ pub mod escape;
 pub mod functions;
 pub mod ir;
 pub mod lexer;
+pub mod optimize;
 pub mod parser;
 pub mod protocol;
 pub mod schema;
@@ -27,6 +28,7 @@ pub use ir::{
     analyze, AnalysisOptions, QueryPolicy, RelationNode, TypedColumn, TypedExpr, TypedPipeline,
     ValueType,
 };
+pub use optimize::optimize;
 pub use schema::Schema;
 
 /// Default maximum expression nesting depth (see [`parser::DEFAULT_MAX_DEPTH`]).
@@ -179,7 +181,8 @@ pub fn render_query(input: &str, target: Target) -> Result<CompiledQuery, Diagno
         Target::PostgreSQL => AnalysisOptions::postgres(),
     };
     let typed = analyze_source(input, &options)?;
-    compiler::render(&typed, target)
+    let optimized = optimize::optimize(&typed);
+    compiler::render(&optimized, target)
 }
 /// Parse, bind named `$name` parameters, and render with trusted scope.
 pub fn render_query_with_parameters(
@@ -261,7 +264,8 @@ pub fn render_query_with_options(
         &node_spans,
         synthetic_statement_index,
     )?;
-    compiler::render(&typed, target).map_err(|bundle| bundle.with_locations(input))
+    let optimized = optimize::optimize(&typed);
+    compiler::render(&optimized, target).map_err(|bundle| bundle.with_locations(input))
 }
 fn prepare_pipeline(
     pipeline: &mut Pipeline,
@@ -1139,5 +1143,91 @@ mod tests {
         assert_eq!(rpc_diag["code"], "LQL1002");
         assert_eq!(rpc_diag["line"], 2);
         assert_eq!(rpc_diag["column"], 9);
+    }
+
+    #[test]
+    fn syntax_diagnostics_report_exact_utf8_spans_and_lql_tokens_across_entry_points() {
+        // Missing `|` before `where` on line 2 after multi-byte UTF-8 comment & string.
+        let missing_pipe = "from events # café\nwhere message = \"é\"";
+        let expected_start = missing_pipe.find("where").unwrap();
+        let expected_span = Span::new(expected_start, expected_start + "where".len());
+
+        for bundle in [
+            parse_diagnostics(missing_pipe).unwrap_err(),
+            analyze_source(missing_pipe, &AnalysisOptions::duckdb()).unwrap_err(),
+            render_query(missing_pipe, Target::DuckDB).unwrap_err(),
+        ] {
+            let diag = &bundle.diagnostics[0];
+            assert_eq!(diag.code, DiagnosticCode::UnexpectedToken);
+            assert_eq!(diag.primary_span, Some(expected_span));
+            assert_eq!(diag.message, "unexpected token 'where', expected |");
+            assert!(!diag.message.contains("Pipe"));
+            assert!(!diag.message.contains("Where"));
+            assert!(!diag.message.contains("at position"));
+            let rendered = diag.render(missing_pipe);
+            assert!(rendered.contains("error[LQL0003]: unexpected token 'where', expected |"));
+            assert!(rendered.contains("--> 2:1"));
+        }
+
+        // Missing `)` before `|`: expected symbol must be `)` instead of `RParen`.
+        let missing_rparen = "from events\n| where (message = \"é\" | limit 5";
+        let pipe_start = missing_rparen.rfind('|').unwrap();
+        let bundle = parse_diagnostics(missing_rparen).unwrap_err();
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, DiagnosticCode::UnexpectedToken);
+        assert_eq!(
+            diag.primary_span,
+            Some(Span::new(pipe_start, pipe_start + 1))
+        );
+        assert_eq!(diag.message, "unexpected token '|', expected )");
+        assert!(!diag.message.contains("RParen"));
+        assert!(!diag.message.contains("Pipe"));
+        let rendered = diag.render(missing_rparen);
+        assert!(rendered.contains("error[LQL0003]: unexpected token '|', expected )"));
+        assert!(rendered.contains("--> 2:24"));
+    }
+
+    #[test]
+    fn unexpected_eof_reports_eof_span_and_coordinates() {
+        let input = "from events # café\n| where level =";
+        let bundle = parse_diagnostics(input).unwrap_err();
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, DiagnosticCode::UnexpectedEof);
+        assert_eq!(diag.primary_span, Some(Span::empty(input.len())));
+        let rendered = diag.render(input);
+        assert!(rendered.contains("error[LQL0002]: unexpected end of input"));
+        assert!(rendered.contains("--> 2:16"));
+    }
+
+    #[test]
+    fn unclosed_string_and_overflowing_number_render_accurate_coordinates() {
+        let unclosed_double = "from events # café\n| where message = \"héllo";
+        let quote_offset = unclosed_double.find('"').unwrap();
+        let bundle = render_query(unclosed_double, Target::DuckDB).unwrap_err();
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, DiagnosticCode::UnterminatedString);
+        assert_eq!(
+            diag.primary_span,
+            Some(Span::new(quote_offset, quote_offset + 1))
+        );
+        let rendered = diag.render(unclosed_double);
+        assert!(rendered.contains("error[LQL0005]: unclosed string literal"));
+        assert!(rendered.contains("--> 2:19"));
+
+        let huge = "999999999999999999999999999999";
+        let overflowing = format!("from events | where message = \"café\" and status = {huge}");
+        let huge_offset = overflowing.find(huge).unwrap();
+        let bundle = analyze_source(&overflowing, &AnalysisOptions::duckdb()).unwrap_err();
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, DiagnosticCode::InvalidNumber);
+        assert_eq!(
+            diag.primary_span,
+            Some(Span::new(huge_offset, huge_offset + huge.len()))
+        );
+        assert!(!diag.message.contains("'0'"));
+        assert!(!diag.message.contains("'.'"));
+        let rendered = diag.render(&overflowing);
+        assert!(rendered.contains(&format!("error[LQL0006]: invalid numeric literal '{huge}'")));
+        assert!(rendered.contains("--> 1:51"));
     }
 }

@@ -157,6 +157,21 @@ pub fn render_query_with_options(
     policy: QueryPolicy,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
     let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    render_parsed_query_with_options(input, parsed, target, parameters, scope, schema, policy)
+}
+
+/// Analyze and render an already-parsed pipeline with explicit parameters,
+/// scope, schema, and policy. Avoids reparsing when the caller already parsed
+/// the query (for example, to inspect the `from` source for schema selection).
+pub fn render_parsed_query_with_options(
+    input: &str,
+    parsed: ast::SpannedParsedPipeline,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+) -> Result<CompiledQuery, DiagnosticBundle> {
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
     let synthetic_statement_index = prepare_pipeline(
@@ -706,7 +721,7 @@ pub fn known_fields() -> Vec<String> {
     schema.columns.keys().cloned().collect()
 }
 
-fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
+pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
     let mut diagnostic = error.diagnostic();
     let needle = match &error {
         LqlError::UnknownField { name, .. } => Some(name.as_str()),

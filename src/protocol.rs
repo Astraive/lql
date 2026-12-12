@@ -1,6 +1,8 @@
-use crate::{Diagnostic, DiagnosticBundle, QueryPolicy, Schema, Source, Target};
+use crate::{
+    CompiledQuery, Diagnostic, DiagnosticBundle, Pipeline, QueryPolicy, Schema, Source, Target,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{value::RawValue, Value};
 use std::io::{self, BufRead, Write};
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -10,6 +12,12 @@ pub const LANGUAGE_VERSION: &str = "0.1";
 /// the trailing newline. Lines longer than this are rejected before parsing so
 /// an untrusted client cannot exhaust process memory with one request.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum retained capacity of the reusable stdio line buffer between
+/// requests. Larger lines are still accepted up to `MAX_LINE_BYTES`, then the
+/// buffer is shrunk back so a single large request does not pin megabytes.
+const LINE_BUF_INITIAL_CAPACITY: usize = 4 * 1024;
+const LINE_BUF_MAX_RETAINED_CAPACITY: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -80,24 +88,97 @@ fn analysis_options(target: Target) -> crate::AnalysisOptions {
     }
 }
 
-/// Outcome of reading one bounded line from the stdio stream.
+#[derive(Debug, Deserialize)]
+struct IncomingRpcRequest<'a> {
+    #[serde(borrow)]
+    id: &'a RawValue,
+    method: &'a str,
+    protocol_version: u32,
+    language_version: &'a str,
+    #[serde(default, borrow)]
+    params: Option<&'a RawValue>,
+}
+
+#[derive(Clone, Copy)]
+enum ResponseId<'a> {
+    Raw(&'a RawValue),
+    Null,
+}
+
+impl Serialize for ResponseId<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ResponseId::Raw(raw) => raw.serialize(serializer),
+            ResponseId::Null => serializer.serialize_unit(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OutgoingSuccess<'a, T: Serialize> {
+    id: ResponseId<'a>,
+    result: T,
+}
+
+#[derive(Serialize)]
+struct OutgoingError<'a> {
+    id: ResponseId<'a>,
+    error: RpcError,
+}
+
+#[derive(Serialize)]
+struct HandshakeResult {
+    compiler_version: &'static str,
+    language_version: &'static str,
+    protocol_version: u32,
+    targets: [&'static str; 3],
+}
+
+#[derive(Serialize)]
+struct VersionResult {
+    compiler_version: &'static str,
+    language_version: &'static str,
+    protocol_version: u32,
+}
+
+#[derive(Serialize)]
+struct CompileResult {
+    plan: CompiledQuery,
+}
+
+#[derive(Serialize)]
+struct CheckResult {
+    ok: bool,
+}
+
+#[derive(Serialize)]
+struct CompleteResult {
+    items: Vec<String>,
+}
+
+/// Outcome of reading one bounded line from the stdio stream into a reusable
+/// byte buffer.
 enum BoundedLine {
     /// The underlying reader reached EOF with no remaining bytes.
     Eof,
-    /// A complete line was read (newline stripped, `\r` parity with `lines()`).
-    Line(Vec<u8>),
+    /// A complete line was read into `buf` (newline stripped, `\r` parity with `lines()`).
+    Line,
     /// The line exceeded `max` bytes; its remainder was drained through the
     /// newline so that the next line can still be processed.
     TooLong,
 }
 
-/// Read a single line while keeping allocation bounded to `max` bytes.
+/// Read a single line into `buf` while keeping allocation bounded to `max` bytes.
 ///
 /// Unlike `BufRead::lines`, this never accumulates an unbounded line into a
 /// `String`. Once the limit is reached, accumulation stops and the rest of the
 /// line is discarded up to (and including) the next newline.
-fn read_line_bounded<R: BufRead>(reader: &mut R, max: usize) -> io::Result<BoundedLine> {
-    let mut buf = Vec::new();
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> io::Result<BoundedLine> {
+    buf.clear();
     let mut too_long = false;
     loop {
         let available = reader.fill_buf()?;
@@ -107,7 +188,7 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Bound
             } else if buf.is_empty() {
                 Ok(BoundedLine::Eof)
             } else {
-                Ok(BoundedLine::Line(buf))
+                Ok(BoundedLine::Line)
             };
         }
         if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
@@ -118,11 +199,12 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Bound
                 if buf.last() == Some(&b'\r') {
                     buf.pop();
                 }
-                return Ok(BoundedLine::Line(buf));
+                return Ok(BoundedLine::Line);
             }
             // The line is oversized. Consume through the newline and report it
             // without ever copying the oversized payload into `buf`.
             reader.consume(pos + 1);
+            buf.clear();
             return Ok(BoundedLine::TooLong);
         }
         // No newline in the buffered chunk: copy it only while within budget.
@@ -137,128 +219,188 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Bound
     }
 }
 
-fn write_response<W: Write>(writer: &mut W, response: &RpcResponse) -> io::Result<()> {
+fn clamp_line_buffer(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > LINE_BUF_MAX_RETAINED_CAPACITY {
+        buf.shrink_to(LINE_BUF_MAX_RETAINED_CAPACITY);
+    }
+}
+
+fn write_response<W: Write, T: Serialize>(writer: &mut W, response: &T) -> io::Result<()> {
     serde_json::to_writer(&mut *writer, response)?;
     writer.write_all(b"\n")?;
     writer.flush()
 }
 
+fn write_success<W: Write, T: Serialize>(
+    writer: &mut W,
+    id: ResponseId<'_>,
+    result: T,
+) -> io::Result<()> {
+    write_response(writer, &OutgoingSuccess { id, result })
+}
+
+fn write_error<W: Write>(writer: &mut W, id: ResponseId<'_>, error: RpcError) -> io::Result<()> {
+    write_response(writer, &OutgoingError { id, error })
+}
+
 pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> io::Result<()> {
     let mut reader = reader;
+    let mut line_buf = Vec::with_capacity(LINE_BUF_INITIAL_CAPACITY);
     loop {
-        match read_line_bounded(&mut reader, MAX_LINE_BYTES)? {
+        match read_line_bounded(&mut reader, &mut line_buf, MAX_LINE_BYTES)? {
             BoundedLine::Eof => break,
             BoundedLine::TooLong => {
-                write_response(
+                write_error(
                     &mut writer,
-                    &failure(
-                        Value::Null,
+                    ResponseId::Null,
+                    rpc_error(
                         "line_too_long",
                         &format!("request line exceeds {MAX_LINE_BYTES} bytes"),
                         None,
                     ),
                 )?;
             }
-            BoundedLine::Line(bytes) => {
-                let line = String::from_utf8_lossy(&bytes);
+            BoundedLine::Line => {
+                let line = String::from_utf8_lossy(&line_buf);
                 if line.trim().is_empty() {
+                    clamp_line_buffer(&mut line_buf);
                     continue;
                 }
-                let response = match serde_json::from_str::<RpcRequest>(&line) {
-                    Ok(request) => handle(request),
-                    Err(error) => RpcResponse {
-                        id: Value::Null,
-                        result: None,
-                        error: Some(RpcError {
-                            code: "invalid_request".to_string(),
-                            message: error.to_string(),
-                            diagnostics: None,
-                        }),
-                    },
-                };
-                write_response(&mut writer, &response)?;
+                match serde_json::from_str::<IncomingRpcRequest<'_>>(&line) {
+                    Ok(request) => handle_and_write(&mut writer, request)?,
+                    Err(error) => write_error(
+                        &mut writer,
+                        ResponseId::Null,
+                        rpc_error("invalid_request", &error.to_string(), None),
+                    )?,
+                }
             }
         }
+        clamp_line_buffer(&mut line_buf);
     }
     Ok(())
 }
 
-fn handle(request: RpcRequest) -> RpcResponse {
+fn handle_and_write<W: Write>(writer: &mut W, request: IncomingRpcRequest<'_>) -> io::Result<()> {
+    let id = ResponseId::Raw(request.id);
     if request.protocol_version != PROTOCOL_VERSION || request.language_version != LANGUAGE_VERSION
     {
-        return failure(
-            request.id,
-            "version_mismatch",
-            "protocol or language version mismatch",
-            None,
+        return write_error(
+            writer,
+            id,
+            rpc_error(
+                "version_mismatch",
+                "protocol or language version mismatch",
+                None,
+            ),
         );
     }
-    match request.method.as_str() {
-        "handshake" => success(
-            request.id,
-            json!({
-                "compiler_version": env!("CARGO_PKG_VERSION"),
-                "language_version": LANGUAGE_VERSION,
-                "protocol_version": PROTOCOL_VERSION,
-                "targets": Target::ALL.map(Target::canonical_name)
-            }),
+    match request.method {
+        "handshake" => write_success(
+            writer,
+            id,
+            HandshakeResult {
+                compiler_version: env!("CARGO_PKG_VERSION"),
+                language_version: LANGUAGE_VERSION,
+                protocol_version: PROTOCOL_VERSION,
+                targets: Target::ALL.map(Target::canonical_name),
+            },
         ),
-        "version" => success(
-            request.id,
-            json!({
-                "compiler_version": env!("CARGO_PKG_VERSION"),
-                "language_version": LANGUAGE_VERSION,
-                "protocol_version": PROTOCOL_VERSION
-            }),
+        "version" => write_success(
+            writer,
+            id,
+            VersionResult {
+                compiler_version: env!("CARGO_PKG_VERSION"),
+                language_version: LANGUAGE_VERSION,
+                protocol_version: PROTOCOL_VERSION,
+            },
         ),
-        "compile" => compile(request.id, request.params),
-        "check" => check(request.id, request.params),
-        "complete" => success(request.id, json!({ "items": crate::known_fields() })),
-        _ => failure(
-            request.id,
-            "method_not_found",
-            "unsupported protocol method",
-            None,
+        "compile" => {
+            let raw_params = request.params.map(RawValue::get).unwrap_or("null");
+            let params = match serde_json::from_str::<CompileParams>(raw_params) {
+                Ok(params) => params,
+                Err(error) => {
+                    return write_error(
+                        writer,
+                        id,
+                        rpc_error("invalid_params", &error.to_string(), None),
+                    );
+                }
+            };
+            match compile_params(params) {
+                Ok(plan) => write_success(writer, id, CompileResult { plan }),
+                Err(error) => write_error(writer, id, error),
+            }
+        }
+        "check" => {
+            let raw_params = request.params.map(RawValue::get).unwrap_or("null");
+            let params = match serde_json::from_str::<CheckParams>(raw_params) {
+                Ok(params) => params,
+                Err(error) => {
+                    return write_error(
+                        writer,
+                        id,
+                        rpc_error("invalid_params", &error.to_string(), None),
+                    );
+                }
+            };
+            match check_params(params) {
+                Ok(()) => write_success(writer, id, CheckResult { ok: true }),
+                Err(error) => write_error(writer, id, error),
+            }
+        }
+        "complete" => write_success(
+            writer,
+            id,
+            CompleteResult {
+                items: crate::known_fields(),
+            },
+        ),
+        _ => write_error(
+            writer,
+            id,
+            rpc_error("method_not_found", "unsupported protocol method", None),
         ),
     }
 }
 
-fn compile(id: Value, params: Value) -> RpcResponse {
-    let params = match serde_json::from_value::<CompileParams>(params) {
-        Ok(params) => params,
-        Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
+fn compile_params(params: CompileParams) -> Result<CompiledQuery, RpcError> {
+    let target = parse_target(&params.target)
+        .map_err(|()| rpc_error("invalid_target", "unsupported target", None))?;
+    let policy = QueryPolicy::from_value(&params.policy)
+        .map_err(|error| rpc_error("invalid_policy", &error, None))?;
+    let result = if params.schema.is_null() {
+        let schema = Schema::loza_v1(target);
+        crate::render_query_with_options(
+            &params.query,
+            target,
+            &params.parameters,
+            &params.scope,
+            schema,
+            policy,
+        )
+    } else {
+        let parsed = crate::parse_with_node_spans(&params.query).map_err(|error| {
+            let message = crate::structured_error(&params.query, error).to_string();
+            rpc_error("invalid_schema", &message, None)
+        })?;
+        let schema = schema_for_parsed_query(&parsed.pipeline, &params.schema)
+            .map_err(|error| rpc_error("invalid_schema", &error, None))?;
+        crate::render_parsed_query_with_options(
+            &params.query,
+            parsed,
+            target,
+            &params.parameters,
+            &params.scope,
+            schema,
+            policy,
+        )
     };
-    let target = match parse_target(&params.target) {
-        Ok(target) => target,
-        Err(()) => return failure(id, "invalid_target", "unsupported target", None),
-    };
-    let policy = match QueryPolicy::from_value(&params.policy) {
-        Ok(policy) => policy,
-        Err(error) => return failure(id, "invalid_policy", &error, None),
-    };
-    let schema = match schema_for_query(&params.query, &params.schema, target) {
-        Ok(schema) => schema,
-        Err(error) => return failure(id, "invalid_schema", &error, None),
-    };
-    match crate::render_query_with_options(
-        &params.query,
-        target,
-        &params.parameters,
-        &params.scope,
-        schema,
-        policy,
-    ) {
-        Ok(plan) => success(id, json!({ "plan": plan })),
-        Err(bundle) => failure(id, "compile_failed", "LQL compilation failed", Some(bundle)),
-    }
+    result.map_err(|bundle| rpc_error("compile_failed", "LQL compilation failed", Some(bundle)))
 }
 
-fn schema_for_query(query: &str, document: &Value, target: Target) -> Result<Schema, String> {
-    let default = || Schema::loza_v1(target);
-    if document.is_null() {
-        return Ok(default());
-    }
-    let pipeline = crate::parse_diagnostics(query).map_err(|error| error.to_string())?;
+fn schema_for_parsed_query(pipeline: &Pipeline, document: &Value) -> Result<Schema, String> {
     let Some(crate::Statement::From(source)) = pipeline.statements.first() else {
         return Err("query must start with a source".to_string());
     };
@@ -270,48 +412,58 @@ fn schema_for_query(query: &str, document: &Value, target: Target) -> Result<Sch
     };
     Schema::from_document(document, source_name)
 }
+
+fn check_params(params: CheckParams) -> Result<(), RpcError> {
+    let target = parse_target(&params.target)
+        .map_err(|()| rpc_error("invalid_target", "unsupported target", None))?;
+    crate::analyze_source(&params.query, &analysis_options(target))
+        .map(|_| ())
+        .map_err(|bundle| rpc_error("check_failed", "LQL check failed", Some(bundle)))
+}
+
+fn rpc_error(code: &str, message: &str, diagnostics: Option<DiagnosticBundle>) -> RpcError {
+    RpcError {
+        code: code.to_string(),
+        message: message.to_string(),
+        diagnostics: diagnostics.map(|b| b.diagnostics),
+    }
+}
+
+#[cfg(test)]
+fn handle(request: RpcRequest) -> RpcResponse {
+    let line = serde_json::to_string(&request).expect("serialize test request");
+    let mut output = Vec::new();
+    serve_stdio(io::Cursor::new(format!("{line}\n")), &mut output).expect("serve test request");
+    serde_json::from_slice(&output).expect("parse test response")
+}
+
+#[cfg(test)]
+fn compile(id: Value, params: Value) -> RpcResponse {
+    handle(RpcRequest {
+        id,
+        method: "compile".to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        language_version: LANGUAGE_VERSION.to_string(),
+        params,
+    })
+}
+
+#[cfg(test)]
 fn check(id: Value, params: Value) -> RpcResponse {
-    let params = match serde_json::from_value::<CheckParams>(params) {
-        Ok(params) => params,
-        Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
-    };
-    let target = match parse_target(&params.target) {
-        Ok(target) => target,
-        Err(()) => return failure(id, "invalid_target", "unsupported target", None),
-    };
-    match crate::analyze_source(&params.query, &analysis_options(target)) {
-        Ok(_) => success(id, json!({ "ok": true })),
-        Err(bundle) => failure(id, "check_failed", "LQL check failed", Some(bundle)),
-    }
-}
-fn success(id: Value, result: Value) -> RpcResponse {
-    RpcResponse {
+    handle(RpcRequest {
         id,
-        result: Some(result),
-        error: None,
-    }
-}
-fn failure(
-    id: Value,
-    code: &str,
-    message: &str,
-    diagnostics: Option<DiagnosticBundle>,
-) -> RpcResponse {
-    RpcResponse {
-        id,
-        result: None,
-        error: Some(RpcError {
-            code: code.to_string(),
-            message: message.to_string(),
-            diagnostics: diagnostics.map(|b| b.diagnostics),
-        }),
-    }
+        method: "check".to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        language_version: LANGUAGE_VERSION.to_string(),
+        params,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use serde_json::json;
+    use std::io::{BufWriter, Cursor};
 
     #[test]
     fn stdio_compile_returns_plan_and_bindings() {
@@ -581,5 +733,200 @@ mod tests {
                 "advertised target {target} must compile"
             );
         }
+    }
+
+    struct CountingWriter {
+        buf: Vec<u8>,
+        write_calls: usize,
+        flush_calls: usize,
+    }
+
+    impl CountingWriter {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                write_calls: 0,
+                flush_calls: 0,
+            }
+        }
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_calls += 1;
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_calls += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stdio_buffered_writer_flushes_single_write_and_is_byte_identical() {
+        let requests = [
+            json!({
+                "id": 100,
+                "method": "handshake",
+                "protocol_version": 1,
+                "language_version": "0.1"
+            }),
+            json!({
+                "id": 101,
+                "method": "compile",
+                "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "from events | where level = \"error\" | project service, message | take 5",
+                    "target": "duckdb",
+                    "scope": {"collector": "acme", "environment": "prod"}
+                }
+            }),
+            json!({
+                "id": "req-102",
+                "method": "check",
+                "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "from events | where level = \"warn\"",
+                    "target": "clickhouse"
+                }
+            }),
+        ];
+        let input = requests
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let mut unbuffered = Vec::new();
+        serve_stdio(Cursor::new(&input), &mut unbuffered).unwrap();
+
+        let mut counting = CountingWriter::new();
+        {
+            let buffered = BufWriter::new(&mut counting);
+            serve_stdio(Cursor::new(&input), buffered).unwrap();
+        }
+
+        assert_eq!(counting.buf, unbuffered);
+        assert_eq!(
+            counting.write_calls,
+            requests.len(),
+            "BufWriter should coalesce each JSON-RPC response line into one write call"
+        );
+        assert_eq!(counting.flush_calls, requests.len());
+    }
+
+    #[test]
+    fn stdio_single_pass_custom_schema_matches_render_query_with_options() {
+        let schema_doc = json!({
+            "schema_version": "v1",
+            "sources": {
+                "audit": {
+                    "physical": "audit_rows",
+                    "fields": [
+                        {
+                            "name": "message",
+                            "field_type": "string",
+                            "nullable": false,
+                            "physical": {
+                                "source": "audit_rows",
+                                "column": "payload",
+                                "storage": "raw"
+                            }
+                        },
+                        {
+                            "name": "collector",
+                            "field_type": "string",
+                            "nullable": false,
+                            "physical": {
+                                "source": "audit_rows",
+                                "column": "collector",
+                                "storage": "raw"
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let query = "from audit | where message = $msg | project message | take 10";
+        let parameters = json!({"msg": {"type": "string", "value": "login"}});
+        let scope = json!({"collector": "tenant-a"});
+        let policy_val = json!({"allowed_sources": ["audit"], "max_result_rows": 100});
+
+        let expected_schema = Schema::from_document(&schema_doc, "audit").unwrap();
+        let expected_policy = QueryPolicy::from_value(&policy_val).unwrap();
+        let expected_plan = crate::render_query_with_options(
+            query,
+            Target::DuckDB,
+            &parameters,
+            &scope,
+            expected_schema,
+            expected_policy,
+        )
+        .unwrap();
+
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": 200,
+                "method": "compile",
+                "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": query,
+                    "target": "duckdb",
+                    "parameters": parameters,
+                    "scope": scope,
+                    "schema": schema_doc,
+                    "policy": policy_val
+                }
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert!(response["error"].is_null());
+        let actual_plan: CompiledQuery =
+            serde_json::from_value(response["result"]["plan"].clone()).unwrap();
+        assert_eq!(actual_plan, expected_plan);
+
+        // Invalid syntax with custom schema still returns invalid_schema.
+        let bad_input = format!(
+            "{}\n",
+            json!({
+                "id": 201,
+                "method": "compile",
+                "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "not a valid query !!!",
+                    "target": "duckdb",
+                    "schema": schema_doc
+                }
+            })
+        );
+        let mut bad_output = Vec::new();
+        serve_stdio(Cursor::new(bad_input), &mut bad_output).unwrap();
+        let bad_response: Value = serde_json::from_slice(&bad_output).unwrap();
+        assert_eq!(bad_response["error"]["code"], "invalid_schema");
+    }
+
+    #[test]
+    fn line_buffer_clamps_capacity_after_large_line() {
+        let mut buf = Vec::with_capacity(LINE_BUF_INITIAL_CAPACITY);
+        let large_line = format!("{}\n", "a".repeat(LINE_BUF_MAX_RETAINED_CAPACITY * 2));
+        let mut reader = Cursor::new(large_line);
+        assert!(matches!(
+            read_line_bounded(&mut reader, &mut buf, MAX_LINE_BYTES).unwrap(),
+            BoundedLine::Line
+        ));
+        assert!(buf.capacity() > LINE_BUF_MAX_RETAINED_CAPACITY);
+        clamp_line_buffer(&mut buf);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() <= LINE_BUF_MAX_RETAINED_CAPACITY);
     }
 }

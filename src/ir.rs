@@ -937,18 +937,26 @@ fn schema_columns(schema: &Schema) -> Vec<TypedColumn> {
             origin: schema.source.clone(),
         })
         .collect::<Vec<_>>();
-    for (name, ty) in [
-        (schema.ts_column.as_str(), ValueType::Timestamp),
-        (schema.raw_column.as_str(), ValueType::Json),
-    ] {
-        if !result.iter().any(|c| c.name == name) {
-            result.push(TypedColumn {
-                name: name.to_string(),
-                field_type: ty,
-                nullable: true,
-                origin: schema.source.clone(),
-            });
-        }
+    if !schema.ts_column.is_empty()
+        && !result.iter().any(|c| {
+            c.name == schema.ts_column
+                || schema.physical_column(&c.name) == Some(schema.ts_column.as_str())
+        })
+    {
+        result.push(TypedColumn {
+            name: schema.ts_column.clone(),
+            field_type: ValueType::Timestamp,
+            nullable: true,
+            origin: schema.source.clone(),
+        });
+    }
+    if !schema.raw_column.is_empty() && !result.iter().any(|c| c.name == schema.raw_column) {
+        result.push(TypedColumn {
+            name: schema.raw_column.clone(),
+            field_type: ValueType::Json,
+            nullable: true,
+            origin: schema.source.clone(),
+        });
     }
     result.sort_by(|a, b| a.name.cmp(&b.name));
     result

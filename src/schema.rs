@@ -242,12 +242,35 @@ impl Schema {
                 },
             );
         }
+        let ts_column = match source_document.get("ts_column") {
+            Some(Value::Null) | None => {
+                if columns.contains_key("timestamp") {
+                    "timestamp".to_string()
+                } else {
+                    "ts".to_string()
+                }
+            }
+            Some(value) => {
+                let ts_col = value
+                    .as_str()
+                    .ok_or_else(|| format!("source '{source}' ts_column must be a string"))?;
+                if !is_valid_ident(ts_col) {
+                    return Err(format!(
+                        "source '{source}' has an invalid ts_column '{ts_col}'"
+                    ));
+                }
+                if !is_safe_schema_name(ts_col) {
+                    return Err(format!("source '{source}' has an unsafe ts_column name"));
+                }
+                ts_col.to_string()
+            }
+        };
         Ok(Self {
             source: source.to_string(),
             table: table.to_string(),
             columns,
             raw_column,
-            ts_column: "ts".to_string(),
+            ts_column,
             nullability,
             sensitivity,
             physical_columns,
@@ -464,12 +487,146 @@ mod revisioned_document_tests {
         let schema = Schema::from_document(&document, "audit").expect("schema document");
         assert_eq!(schema.source, "audit");
         assert_eq!(schema.table, "audit_rows");
+        assert_eq!(schema.ts_column, "ts");
         assert_eq!(
             schema.column_expr("message", crate::compiler::Target::DuckDB),
             "json_extract_string(\"payload\", '$.message')"
         );
         assert!(!schema.nullable("message"));
         assert!(schema.is_sensitive("message"));
+    }
+
+    #[test]
+    fn from_document_resolves_explicit_and_fallback_ts_column() {
+        let with_timestamp = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [{
+                        "name": "timestamp",
+                        "field_type": "timestamp",
+                        "physical": {
+                            "column": "timestamp",
+                            "storage": "projection"
+                        }
+                    }]
+                }
+            }
+        });
+        let schema = Schema::from_document(&with_timestamp, "events").expect("timestamp fallback");
+        assert_eq!(schema.ts_column, "timestamp");
+
+        let with_explicit_ts = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "ts_column": "occurred_at",
+                    "fields": [{
+                        "name": "timestamp",
+                        "field_type": "timestamp",
+                        "physical": {
+                            "column": "occurred_at",
+                            "storage": "projection"
+                        }
+                    }]
+                }
+            }
+        });
+        let schema =
+            Schema::from_document(&with_explicit_ts, "events").expect("explicit ts_column");
+        assert_eq!(schema.ts_column, "occurred_at");
+
+        let invalid_ts = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "ts_column": "ts; DROP TABLE events",
+                    "fields": [{
+                        "name": "message",
+                        "field_type": "string",
+                        "physical": {
+                            "column": "raw",
+                            "storage": "raw"
+                        }
+                    }]
+                }
+            }
+        });
+        assert!(Schema::from_document(&invalid_ts, "events").is_err());
+
+        let non_string_ts = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "ts_column": 123,
+                    "fields": [{
+                        "name": "message",
+                        "field_type": "string",
+                        "physical": {
+                            "column": "raw",
+                            "storage": "raw"
+                        }
+                    }]
+                }
+            }
+        });
+        assert!(Schema::from_document(&non_string_ts, "events").is_err());
+    }
+
+    #[test]
+    fn compiled_sql_omits_synthetic_ts_when_timestamp_field_exists() {
+        let document = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "ts_column": "timestamp",
+                    "fields": [
+                        {
+                            "name": "timestamp",
+                            "field_type": "timestamp",
+                            "physical": { "column": "timestamp", "storage": "projection" }
+                        },
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        },
+                        {
+                            "name": "message",
+                            "field_type": "string",
+                            "physical": { "column": "raw", "storage": "raw" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&document, "events").expect("schema");
+        let compiled = crate::render_query_with_options(
+            "from events | take 5",
+            crate::compiler::Target::DuckDB,
+            &json!({}),
+            &json!({}),
+            schema,
+            crate::QueryPolicy::default(),
+        )
+        .expect("compiled query");
+        assert!(
+            !compiled.sql.contains(r#"."ts""#),
+            "compiled SQL unexpectedly projected missing ts column: {}",
+            compiled.sql
+        );
+        assert!(
+            compiled
+                .sql
+                .contains(r#""events"."timestamp" AS "timestamp""#),
+            "compiled SQL should project timestamp column: {}",
+            compiled.sql
+        );
     }
 
     fn document_with_names(name: &str, column: &str, table: &str) -> serde_json::Value {

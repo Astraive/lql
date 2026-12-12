@@ -828,7 +828,10 @@ fn parameter_order_follows_generated_sql_text() {
         Target::DuckDB,
     )
     .unwrap();
-    assert!(plan.sql.find("quantile_cont(").unwrap() < plan.sql.find("NOW() -").unwrap());
+    assert!(
+        plan.sql.find("quantile_cont(").unwrap()
+            < plan.sql.find("CAST(NOW() AS TIMESTAMP) -").unwrap()
+    );
     assert_eq!(plan.parameters[0].value, serde_json::json!(0.95));
     assert_eq!(plan.parameters[1].value, serde_json::json!(24));
 }
@@ -874,7 +877,7 @@ fn duration_arithmetic_and_bucketing_use_native_intervals() {
         "from events | where timestamp >= now() - 24h | project bin(timestamp, 5m)",
     )
     .unwrap();
-    assert!(duckdb.contains("NOW() - (24 * INTERVAL '1 hour')"));
+    assert!(duckdb.contains("CAST(NOW() AS TIMESTAMP) - (24 * INTERVAL '1 hour')"));
     assert!(duckdb.contains("time_bucket((5 * INTERVAL '1 minute')"));
 
     let clickhouse = compile_to_clickhouse(

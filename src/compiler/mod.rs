@@ -88,11 +88,18 @@ fn render_relation(
                             .iter()
                             .find(|mapping| mapping.logical == column.name);
                         let expression = match mapping {
-                            Some(mapping) if mapping.storage == "raw" => mapping
-                                .expression
-                                .as_deref()
-                                .expect("raw mapping has a schema expression")
-                                .to_string(),
+                            Some(mapping) if mapping.storage == "raw" => {
+                                let raw_expr = mapping
+                                    .expression
+                                    .as_deref()
+                                    .expect("raw mapping has a schema expression");
+                                if ctx.target == Target::DuckDB {
+                                    let raw_col = quote_identifier(&mapping.physical, ctx.target);
+                                    format!("CASE WHEN json_valid({raw_col}) THEN {raw_expr} END")
+                                } else {
+                                    raw_expr.to_string()
+                                }
+                            }
                             Some(mapping) => format!(
                                 "{}.{}",
                                 table,
@@ -194,13 +201,26 @@ fn render_relation(
             input,
             aggregations,
             groups,
-            ..
+            columns,
         } => {
             let inner = render_relation(input, ctx)?;
-            let mut values = groups
-                .iter()
-                .map(|expr| render_expr(expr, ctx, "q"))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut group_exprs = Vec::with_capacity(groups.len());
+            let mut values = Vec::with_capacity(groups.len() + aggregations.len());
+            for (index, expr) in groups.iter().enumerate() {
+                let rendered = render_expr(expr, ctx, "q")?;
+                group_exprs.push(rendered.clone());
+                if matches!(expr.expr, Expr::Column(_) | Expr::Alias { .. }) {
+                    values.push(rendered);
+                } else if let Some(col) = columns.get(index) {
+                    values.push(format!(
+                        "{} AS {}",
+                        rendered,
+                        quote_identifier(&col.name, ctx.target)
+                    ));
+                } else {
+                    values.push(rendered);
+                }
+            }
             values.extend(
                 aggregations
                     .iter()
@@ -210,7 +230,7 @@ fn render_relation(
             let mut sql = format!("SELECT {} FROM ({}) AS q", values.join(", "), inner);
             if !groups.is_empty() {
                 let group_values = match ctx.target {
-                    Target::ClickHouse => values[..groups.len()].to_vec(),
+                    Target::ClickHouse => group_exprs,
                     Target::DuckDB | Target::PostgreSQL => (1..=groups.len())
                         .map(|ordinal| ordinal.to_string())
                         .collect(),
@@ -492,7 +512,10 @@ fn render_expr(
                     "CASE WHEN {} THEN {} ELSE {} END",
                     values[0], values[1], values[2]
                 ),
-                "ago" => format!("NOW() - {}", values[0]),
+                "ago" => match ctx.target {
+                    Target::DuckDB => format!("CAST(NOW() AS TIMESTAMP) - {}", values[0]),
+                    _ => format!("NOW() - {}", values[0]),
+                },
                 "tolower" => format!("LOWER({})", values[0]),
                 "toupper" => format!("UPPER({})", values[0]),
                 "strlen" => format!("LENGTH({})", values[0]),
@@ -550,7 +573,10 @@ fn render_expr(
                     Target::PostgreSQL => format!("LN({})", values[0]),
                 },
                 "coalesce" => format!("COALESCE({})", values.join(", ")),
-                "now" => "NOW()".to_string(),
+                "now" => match ctx.target {
+                    Target::DuckDB => "CAST(NOW() AS TIMESTAMP)".to_string(),
+                    _ => "NOW()".to_string(),
+                },
                 "isempty" => format!("({} IS NULL OR {} = '')", values[0], values[0]),
                 "isnotempty" => format!("({} IS NOT NULL AND {} != '')", values[0], values[0]),
                 "array_length" => match ctx.target {
@@ -916,7 +942,9 @@ mod tests {
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"raw\", '$.message') AS \"message\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"raw\") THEN json_extract_string(\"raw\", '$.message') END AS \"message\""
+        ));
     }
 
     #[test]
@@ -943,6 +971,8 @@ mod tests {
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"raw\", '$.raw') AS \"raw\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"raw\") THEN json_extract_string(\"raw\", '$.raw') END AS \"raw\""
+        ));
     }
 }

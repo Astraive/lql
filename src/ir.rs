@@ -981,6 +981,11 @@ fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
                     {
                         NeededColumns::All
                     } else {
+                        let must_preserve_extended =
+                            !crate::optimize::is_safe_to_eliminate(&expr.expr);
+                        if must_preserve_extended {
+                            set.insert(name.clone());
+                        }
                         let mut kept: Vec<TypedColumn> = columns
                             .iter()
                             .filter(|column| set.contains(&column.name))

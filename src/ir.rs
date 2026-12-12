@@ -807,167 +807,12 @@ fn analyze_internal(
             columns: columns.clone(),
         };
     }
-    prune_scan_columns(&mut root, RequiredColumns::All);
     Ok(TypedPipeline {
         output_schema: columns,
         root,
         language_version: options.language_version.clone(),
         target: options.target,
     })
-}
-
-enum RequiredColumns {
-    All,
-    Some(HashSet<String>),
-}
-
-fn collect_expr_columns(expr: &Expr, columns: &mut HashSet<String>) {
-    match expr {
-        Expr::Column(name) if name != "*" => {
-            columns.insert(name.clone());
-        }
-        Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => {
-            collect_expr_columns(expr, columns);
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            collect_expr_columns(left, columns);
-            collect_expr_columns(right, columns);
-        }
-        Expr::InList { expr, values, .. } => {
-            collect_expr_columns(expr, columns);
-            for value in values {
-                collect_expr_columns(value, columns);
-            }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_columns(expr, columns);
-            collect_expr_columns(low, columns);
-            collect_expr_columns(high, columns);
-        }
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_expr_columns(arg, columns);
-            }
-        }
-        Expr::Column(_) | Expr::Wildcard | Expr::Literal(_) | Expr::Parameter(_) => {}
-    }
-}
-
-fn prune_scan_columns(node: &mut RelationNode, needed: RequiredColumns) {
-    match node {
-        RelationNode::Scan {
-            columns,
-            physical_columns,
-            ..
-        } => {
-            if let RequiredColumns::Some(required) = needed {
-                columns.retain(|column| required.contains(&column.name));
-                physical_columns.retain(|mapping| required.contains(&mapping.logical));
-            }
-        }
-        RelationNode::Filter {
-            input, predicate, ..
-        } => {
-            let input_needed = match needed {
-                RequiredColumns::All => RequiredColumns::All,
-                RequiredColumns::Some(mut required) => {
-                    collect_expr_columns(&predicate.expr, &mut required);
-                    RequiredColumns::Some(required)
-                }
-            };
-            prune_scan_columns(input, input_needed);
-        }
-        RelationNode::Sort { input, keys, .. } => {
-            let input_needed = match needed {
-                RequiredColumns::All => RequiredColumns::All,
-                RequiredColumns::Some(mut required) => {
-                    for (expr, _) in keys {
-                        collect_expr_columns(&expr.expr, &mut required);
-                    }
-                    RequiredColumns::Some(required)
-                }
-            };
-            prune_scan_columns(input, input_needed);
-        }
-        RelationNode::Limit { input, .. } | RelationNode::Offset { input, .. } => {
-            prune_scan_columns(input, needed);
-        }
-        RelationNode::Extend {
-            input,
-            name,
-            expr,
-            columns,
-        } => {
-            let preserves_wildcard = input.preserves_wildcard_output()
-                && !input.columns().iter().any(|column| column.name == *name);
-            let input_needed = match needed {
-                RequiredColumns::All => RequiredColumns::All,
-                RequiredColumns::Some(mut required) => {
-                    if !preserves_wildcard {
-                        let has_any_needed =
-                            columns.iter().any(|column| required.contains(&column.name));
-                        if has_any_needed {
-                            columns.retain(|column| required.contains(&column.name));
-                        } else {
-                            // Keep at least the extended column so `SELECT ... FROM (...)` is never empty.
-                            columns.retain(|column| column.name == *name);
-                            required.insert(name.clone());
-                        }
-                    }
-                    let computes_extended = required.remove(name) || preserves_wildcard;
-                    if computes_extended {
-                        collect_expr_columns(&expr.expr, &mut required);
-                    }
-                    RequiredColumns::Some(required)
-                }
-            };
-            prune_scan_columns(input, input_needed);
-        }
-        RelationNode::Project {
-            input, expressions, ..
-        }
-        | RelationNode::Distinct {
-            input, expressions, ..
-        } => {
-            let input_needed = if expressions
-                .iter()
-                .any(|expression| is_wildcard_projection_expr(&expression.expr))
-            {
-                RequiredColumns::All
-            } else {
-                let mut required = HashSet::new();
-                for expression in expressions {
-                    collect_expr_columns(&expression.expr, &mut required);
-                }
-                RequiredColumns::Some(required)
-            };
-            prune_scan_columns(input, input_needed);
-        }
-        RelationNode::Aggregate {
-            input,
-            aggregations,
-            groups,
-            ..
-        } => {
-            let mut required = HashSet::new();
-            for group in groups {
-                collect_expr_columns(&group.expr, &mut required);
-            }
-            for aggregation in aggregations {
-                if let Some(arg) = &aggregation.arg {
-                    collect_expr_columns(&arg.expr, &mut required);
-                }
-            }
-            prune_scan_columns(input, RequiredColumns::Some(required));
-        }
-        RelationNode::TimeSeries { input, .. } => {
-            let mut required = HashSet::new();
-            required.insert("timestamp".to_string());
-            prune_scan_columns(input, RequiredColumns::Some(required));
-        }
-    }
 }
 fn validate_policy_fields(
     statement: &Statement,
@@ -1112,18 +957,12 @@ fn numeric_binary_type(
     op: &BinOp,
     left: &ValueType,
     right: &ValueType,
-    target: Target,
+    _target: Target,
 ) -> ValueType {
-    if left == &ValueType::Float || right == &ValueType::Float {
+    if matches!(op, BinOp::Div) || left == &ValueType::Float || right == &ValueType::Float {
         ValueType::Float
     } else if left == &ValueType::Decimal || right == &ValueType::Decimal {
-        if matches!(op, BinOp::Div) && target != Target::PostgreSQL {
-            ValueType::Float
-        } else {
-            ValueType::Decimal
-        }
-    } else if matches!(op, BinOp::Div) && target != Target::PostgreSQL {
-        ValueType::Float
+        ValueType::Decimal
     } else {
         ValueType::Int
     }
@@ -1650,32 +1489,15 @@ mod policy_tests {
                 .expect("mixed numeric arithmetic should analyze");
             assert_eq!(typed.output_schema[0].field_type, ValueType::Float);
         }
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Int,
-                &ValueType::Int,
-                Target::DuckDB
-            ),
-            ValueType::Float
-        );
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Decimal,
-                &ValueType::Int,
-                Target::PostgreSQL
-            ),
-            ValueType::Decimal
-        );
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Decimal,
-                &ValueType::Int,
-                Target::DuckDB
-            ),
-            ValueType::Float
-        );
+        for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+            assert_eq!(
+                numeric_binary_type(&BinOp::Div, &ValueType::Int, &ValueType::Int, target),
+                ValueType::Float
+            );
+            assert_eq!(
+                numeric_binary_type(&BinOp::Div, &ValueType::Decimal, &ValueType::Int, target),
+                ValueType::Float
+            );
+        }
     }
 }

@@ -160,6 +160,7 @@ pub enum LqlError {
         token: String,
         expected: String,
         pos: usize,
+        span: Span,
     },
     #[error("expression nesting depth exceeds the configured limit of {max_depth}")]
     RecursionLimitExceeded { max_depth: usize },
@@ -195,9 +196,8 @@ impl LqlError {
 
     pub fn span(&self) -> Option<Span> {
         match self {
-            Self::UnexpectedChar { pos, .. } | Self::UnexpectedToken { pos, .. } => {
-                Some(Span::new(*pos, pos.saturating_add(1)))
-            }
+            Self::UnexpectedChar { pos, .. } => Some(Span::new(*pos, pos.saturating_add(1))),
+            Self::UnexpectedToken { span, .. } => Some(*span),
             Self::UnexpectedEof | Self::RecursionLimitExceeded { .. } => None,
             Self::UnknownFunction { span, .. }
             | Self::UnknownField { span, .. }

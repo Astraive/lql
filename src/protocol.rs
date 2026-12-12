@@ -58,6 +58,14 @@ struct CheckParams {
     query: String,
     #[serde(default = "default_target")]
     target: String,
+    #[serde(default)]
+    parameters: Value,
+    #[serde(default)]
+    schema: Value,
+    #[serde(default)]
+    policy: Value,
+    #[serde(default)]
+    scope: Value,
 }
 fn default_target() -> String {
     "duckdb".to_string()
@@ -69,14 +77,6 @@ fn parse_target(target: &str) -> Result<Target, ()> {
         "clickhouse" => Ok(Target::ClickHouse),
         "postgres" | "postgresql" => Ok(Target::PostgreSQL),
         _ => Err(()),
-    }
-}
-
-fn analysis_options(target: Target) -> crate::AnalysisOptions {
-    match target {
-        Target::DuckDB => crate::AnalysisOptions::duckdb(),
-        Target::ClickHouse => crate::AnalysisOptions::clickhouse(),
-        Target::PostgreSQL => crate::AnalysisOptions::postgres(),
     }
 }
 
@@ -279,7 +279,22 @@ fn check(id: Value, params: Value) -> RpcResponse {
         Ok(target) => target,
         Err(()) => return failure(id, "invalid_target", "unsupported target", None),
     };
-    match crate::analyze_source(&params.query, &analysis_options(target)) {
+    let policy = match QueryPolicy::from_value(&params.policy) {
+        Ok(policy) => policy,
+        Err(error) => return failure(id, "invalid_policy", &error, None),
+    };
+    let schema = match schema_for_query(&params.query, &params.schema, target) {
+        Ok(schema) => schema,
+        Err(error) => return failure(id, "invalid_schema", &error, None),
+    };
+    match crate::check_query_with_options(
+        &params.query,
+        target,
+        &params.parameters,
+        &params.scope,
+        schema,
+        policy,
+    ) {
         Ok(_) => success(id, json!({ "ok": true })),
         Err(bundle) => failure(id, "check_failed", "LQL check failed", Some(bundle)),
     }
@@ -581,5 +596,65 @@ mod tests {
                 "advertised target {target} must compile"
             );
         }
+    }
+
+    #[test]
+    fn stdio_check_enforces_query_policy_and_parameters() {
+        let disallowed = check(
+            json!(30),
+            json!({
+                "query": "from traces | limit 10",
+                "target": "duckdb",
+                "policy": {
+                    "allowed_sources": ["events"],
+                    "max_result_rows": 100
+                }
+            }),
+        );
+        let err = disallowed.error.expect("disallowed source must fail check");
+        assert_eq!(err.code, "check_failed");
+        let diags = err.diagnostics.expect("diagnostics must be present");
+        assert!(!diags.is_empty());
+
+        let with_param = check(
+            json!(31),
+            json!({
+                "query": "from events | where service = $svc | limit 10",
+                "target": "duckdb",
+                "parameters": { "svc": { "type": "string", "value": "api" } },
+                "policy": {
+                    "allowed_sources": ["events"],
+                    "max_result_rows": 100
+                }
+            }),
+        );
+        assert!(
+            with_param.error.is_none(),
+            "valid parameterized check failed: {:?}",
+            with_param.error
+        );
+        assert_eq!(with_param.result.unwrap()["ok"], true);
+
+        let missing_param = check(
+            json!(32),
+            json!({
+                "query": "from events | where service = $svc | limit 10",
+                "target": "duckdb",
+                "parameters": {}
+            }),
+        );
+        assert_eq!(missing_param.error.unwrap().code, "check_failed");
+    }
+
+    #[test]
+    fn stdio_check_reports_exact_byte_span_for_double_equals() {
+        let query = r#"from events | where service == "api""#;
+        let response = check(json!(33), json!({"query": query, "target": "duckdb"}));
+        let err = response.error.expect("invalid query must fail check");
+        assert_eq!(err.code, "check_failed");
+        let diags = err.diagnostics.expect("diagnostics must be present");
+        assert_eq!(diags[0].code, "LQL003");
+        let span = diags[0].primary_span.expect("primary_span must be present");
+        assert_eq!(&query[span.start..span.end], "==");
     }
 }

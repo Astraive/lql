@@ -86,7 +86,9 @@ pub fn parse_diagnostics_with_max_depth(
     input: &str,
     max_depth: usize,
 ) -> Result<Pipeline, DiagnosticBundle> {
-    parse_with_max_depth(input, max_depth).map_err(|error| structured_error(input, error))
+    parse_with_node_spans_and_max_depth(input, max_depth)
+        .map(|parsed| parsed.pipeline)
+        .map_err(|error| structured_error(input, error))
 }
 
 /// Analyze an AST against explicit schema, target and policy options.
@@ -148,14 +150,15 @@ pub fn render_query_with_context(
     )
 }
 
-pub fn render_query_with_options(
+/// Parse, bind parameters, apply scope, and analyze against policy without rendering SQL.
+pub fn check_query_with_options(
     input: &str,
     target: Target,
     parameters: &serde_json::Value,
     scope: &serde_json::Value,
     schema: Schema,
     policy: QueryPolicy,
-) -> Result<CompiledQuery, DiagnosticBundle> {
+) -> Result<TypedPipeline, DiagnosticBundle> {
     let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
@@ -178,14 +181,25 @@ pub fn render_query_with_options(
         policy,
         language_version: "0.1".to_string(),
     };
-    let typed = ir::analyze_with_node_spans(
+    ir::analyze_with_node_spans(
         &pipeline,
         &options,
         input,
         &parsed.token_spans,
         &node_spans,
         synthetic_statement_index,
-    )?;
+    )
+}
+
+pub fn render_query_with_options(
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    let typed = check_query_with_options(input, target, parameters, scope, schema, policy)?;
     compiler::render(&typed, target)
 }
 fn prepare_pipeline(

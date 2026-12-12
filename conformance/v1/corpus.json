@@ -1054,14 +1054,16 @@
     {
       "id": "arith_integer_division_dialect",
       "category": "arithmetic",
-      "description": "Integer / integer division (intentional cross-engine dialect difference: truncating in PG vs float in DuckDB/CH)",
+      "description": "Integer / integer division produces floating-point results across DuckDB, ClickHouse, and PostgreSQL",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id = \"evt-10\" | project ratio = duration_ms / 100",
       "ordering": "ordered",
-      "dialect_rule": "integer_division",
+      "float_tolerance": 1e-6,
       "expect": {
-        "kind": "cross_engine_parity"
+        "kind": "rows",
+        "columns": ["ratio"],
+        "rows": [[2.5]]
       }
     },
     {
@@ -1222,14 +1224,15 @@
     {
       "id": "builtin_typeof_dialect",
       "category": "builtins",
-      "description": "typeof() returns engine-native type names (intentional dialect difference)",
+      "description": "typeof() returns normalized canonical LQL type names across DuckDB, ClickHouse, and PostgreSQL",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id = \"evt-01\" | project t_str = typeof(service), t_int = typeof(duration_ms)",
       "ordering": "ordered",
-      "dialect_rule": "typeof_labels",
       "expect": {
-        "kind": "cross_engine_parity"
+        "kind": "rows",
+        "columns": ["t_str", "t_int"],
+        "rows": [["string", "int"]]
       }
     },
     {

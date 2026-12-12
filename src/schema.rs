@@ -38,9 +38,14 @@ pub struct Schema {
     nullability: HashMap<String, bool>,
     sensitivity: HashSet<String>,
     physical_columns: HashMap<String, (String, String)>,
+    inject_synthetic_columns: bool,
 }
 
 impl Schema {
+    /// Whether `schema_columns` should inject legacy synthetic `ts`/`raw` columns.
+    pub fn inject_synthetic_columns(&self) -> bool {
+        self.inject_synthetic_columns
+    }
     /// Physical storage column for a logical field, if explicitly mapped.
     pub fn physical_column(&self, logical: &str) -> Option<&str> {
         self.physical_columns
@@ -55,18 +60,11 @@ impl Schema {
             .map(|(_, storage)| storage.as_str())
     }
 
-    /// Whether this schema reads any fields from a raw JSON column
-    /// (either via explicit `storage: "raw"` mappings or by default when no
-    /// explicit physical column mappings are present).
-    pub(crate) fn uses_raw_storage(&self) -> bool {
-        self.physical_columns.is_empty()
-            || self
-                .physical_columns
-                .values()
-                .any(|(_, storage)| storage == "raw")
-    }
-
-    /// Create the default DuckDB schema (used by the collector).
+    /// Create the legacy flat DuckDB schema.
+    ///
+    /// Prefer [`Schema::loza_v1`] or [`Schema::default_for`] so field definitions
+    /// stay aligned with the canonical `schemas/loza-v1.json` contract.
+    #[deprecated(note = "use Schema::loza_v1 or Schema::default_for")]
     pub fn duckdb_default() -> Self {
         let mut columns = HashMap::new();
         let fields = vec![
@@ -130,6 +128,7 @@ impl Schema {
             columns,
             raw_column: "raw".to_string(),
             ts_column: "timestamp".to_string(),
+            inject_synthetic_columns: true,
         }
     }
 
@@ -170,9 +169,7 @@ impl Schema {
         let mut nullability = HashMap::new();
         let mut sensitivity = HashSet::new();
         let mut physical_columns = HashMap::new();
-        let mut raw_column = "raw".to_string();
-        let mut has_timestamp_field = false;
-        let mut first_timestamp_field = None;
+        let mut raw_column = String::new();
         for field in fields {
             let name = field
                 .get("name")
@@ -222,12 +219,6 @@ impl Schema {
             if storage == "raw" {
                 raw_column = physical_column.to_string();
             }
-            if name == "timestamp" {
-                has_timestamp_field = true;
-            }
-            if field_type == FieldType::Timestamp && first_timestamp_field.is_none() {
-                first_timestamp_field = Some(name.to_string());
-            }
             let nullable = field
                 .get("nullable")
                 .and_then(Value::as_bool)
@@ -261,10 +252,10 @@ impl Schema {
                 },
             );
         }
-        let ts_column = if has_timestamp_field {
-            "timestamp".to_string()
+        let ts_column = if columns.contains_key("ts") {
+            "ts".to_string()
         } else {
-            first_timestamp_field.unwrap_or_default()
+            String::new()
         };
         Ok(Self {
             source: source.to_string(),
@@ -275,6 +266,7 @@ impl Schema {
             nullability,
             sensitivity,
             physical_columns,
+            inject_synthetic_columns: false,
         })
     }
 
@@ -299,7 +291,12 @@ impl Schema {
         Self::loza_v1(target)
     }
 
-    /// Create the default ClickHouse schema.
+    /// Create the legacy flat ClickHouse schema.
+    ///
+    /// Prefer [`Schema::loza_v1`] or [`Schema::default_for`] so field definitions
+    /// stay aligned with the canonical `schemas/loza-v1.json` contract.
+    #[deprecated(note = "use Schema::loza_v1 or Schema::default_for")]
+    #[allow(deprecated)]
     pub fn clickhouse_default() -> Self {
         let mut schema = Self::duckdb_default();
         schema.table = "loza_events".to_string();
@@ -343,6 +340,30 @@ impl Schema {
         }
     }
 
+    /// Get the table-qualified SQL expression for a field. Qualifying the
+    /// physical column with its table identifier prevents DuckDB from binding
+    /// an unqualified `raw` reference inside a SELECT list to a later `AS "raw"`
+    /// alias.
+    pub fn qualified_column_expr(&self, field: &str, target: crate::compiler::Target) -> String {
+        use crate::compiler::Target;
+        let table = quote_identifier(&self.table, target);
+        let (column, storage) = self
+            .physical_columns
+            .get(field)
+            .map(|(column, storage)| (column.as_str(), storage.as_str()))
+            .unwrap_or((self.raw_column.as_str(), "raw"));
+        let qualified = format!("{table}.{}", quote_identifier(column, target));
+        if storage == "projection" {
+            return qualified;
+        }
+        let field = escape_string_literal(field, target);
+        match target {
+            Target::DuckDB => format!("json_extract_string({qualified}, '$.{field}')"),
+            Target::ClickHouse => format!("JSONExtractString({qualified}, '{field}')"),
+            Target::PostgreSQL => format!("({qualified}::jsonb ->> '{field}')"),
+        }
+    }
+
     /// Return all known field names for autocomplete/validation.
     pub fn field_names(&self) -> Vec<&str> {
         self.columns.keys().map(|s| s.as_str()).collect()
@@ -383,6 +404,7 @@ fn is_valid_field_name(value: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
@@ -459,49 +481,23 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn default_schemas_set_ts_column_to_declared_timestamp() {
         let duckdb = Schema::duckdb_default();
         assert_eq!(duckdb.ts_column, "timestamp");
-        assert!(duckdb.uses_raw_storage());
 
         let clickhouse = Schema::clickhouse_default();
         assert_eq!(clickhouse.ts_column, "timestamp");
-        assert!(clickhouse.uses_raw_storage());
 
         let loza = Schema::loza_v1(crate::compiler::Target::DuckDB);
-        assert_eq!(loza.ts_column, "timestamp");
-        assert!(loza.uses_raw_storage());
+        assert!(!loza.inject_synthetic_columns());
+        assert!(loza.ts_column.is_empty());
         assert!(!loza.has_field("ts"));
     }
 
     #[test]
-    fn from_document_derives_ts_column_from_declared_fields() {
-        // Prefers an explicit `timestamp` field even if another Timestamp-typed field comes first.
-        let with_timestamp = serde_json::json!({
-            "schema_version": "v1",
-            "sources": {
-                "events": {
-                    "physical": "events",
-                    "fields": [
-                        {
-                            "name": "started_at",
-                            "field_type": "timestamp",
-                            "physical": { "column": "started_at", "storage": "projection" }
-                        },
-                        {
-                            "name": "timestamp",
-                            "field_type": "string",
-                            "physical": { "column": "timestamp", "storage": "projection" }
-                        }
-                    ]
-                }
-            }
-        });
-        let schema = Schema::from_document(&with_timestamp, "events").unwrap();
-        assert_eq!(schema.ts_column, "timestamp");
-        assert!(!schema.uses_raw_storage());
-
-        // Falls back to the first FieldType::Timestamp field when `timestamp` is absent.
+    fn from_document_preserves_explicit_ts_and_omits_undeclared_ts() {
+        // Explicit `ts` field sets ts_column to "ts".
         let with_custom_ts = serde_json::json!({
             "schema_version": "v1",
             "sources": {
@@ -517,11 +513,6 @@ mod tests {
                             "name": "ts",
                             "field_type": "timestamp",
                             "physical": { "column": "ts", "storage": "projection" }
-                        },
-                        {
-                            "name": "ended_at",
-                            "field_type": "timestamp",
-                            "physical": { "column": "ended_at", "storage": "projection" }
                         }
                     ]
                 }
@@ -530,9 +521,9 @@ mod tests {
         let schema = Schema::from_document(&with_custom_ts, "events").unwrap();
         assert_eq!(schema.ts_column, "ts");
         assert!(schema.has_field("ts"));
-        assert!(!schema.uses_raw_storage());
+        assert!(!schema.inject_synthetic_columns());
 
-        // Empty string when neither `timestamp` nor any Timestamp-typed field is declared.
+        // Empty string when `ts` is not declared.
         let without_ts = serde_json::json!({
             "schema_version": "v1",
             "sources": {
@@ -550,7 +541,7 @@ mod tests {
         });
         let schema = Schema::from_document(&without_ts, "events").unwrap();
         assert_eq!(schema.ts_column, "");
-        assert!(!schema.uses_raw_storage());
+        assert!(!schema.inject_synthetic_columns());
     }
 }
 
@@ -657,6 +648,7 @@ mod revisioned_document_tests {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod sql_injection_regression_tests {
     use super::*;
     use serde_json::json;
@@ -728,6 +720,54 @@ mod sql_injection_regression_tests {
         assert_eq!(
             schema.column_expr("error.code", crate::compiler::Target::DuckDB),
             "json_extract_string(\"payload\", '$.error.code')"
+        );
+    }
+
+    #[test]
+    fn from_document_does_not_inject_undeclared_ts_or_raw() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "timestamp",
+                            "field_type": "timestamp",
+                            "physical": { "column": "timestamp", "storage": "projection" }
+                        },
+                        {
+                            "name": "level",
+                            "field_type": "string",
+                            "physical": { "column": "level", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&document, "events").expect("projection-only schema");
+        assert!(!schema.inject_synthetic_columns());
+        assert!(schema.ts_column.is_empty());
+        assert!(schema.raw_column.is_empty());
+        assert!(!schema.has_field("ts"));
+        assert!(!schema.has_field("raw"));
+    }
+
+    #[test]
+    fn qualified_column_expr_qualifies_raw_column_for_every_dialect() {
+        let document = document_with("raw", "message");
+        let schema = Schema::from_document(&document, "events").expect("raw schema");
+        assert_eq!(
+            schema.qualified_column_expr("message", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"events\".\"raw\", '$.message')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("message", crate::compiler::Target::ClickHouse),
+            "JSONExtractString(`events`.`raw`, 'message')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),
+            "(\"events\".\"raw\"::jsonb ->> 'message')"
         );
     }
 }

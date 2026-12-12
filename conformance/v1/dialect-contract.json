@@ -5,20 +5,20 @@
   "dialect_differences": [
     {
       "id": "typeof_labels",
-      "summary": "typeof() delegates to engine-native type inspection (TYPEOF / toTypeName / pg_typeof) and returns dialect-specific type label strings.",
+      "summary": "typeof() normalizes engine-native type inspection (TYPEOF / toTypeName / pg_typeof) to canonical LQL type names.",
       "validation_mode": "per_engine_expected",
       "per_engine_expected": {
         "duckdb": {
           "columns": ["t_str", "t_int"],
-          "rows": [["VARCHAR", "BIGINT"]]
+          "rows": [["string", "int"]]
         },
         "clickhouse": {
           "columns": ["t_str", "t_int"],
-          "rows": [["String", "Nullable(Int64)"]]
+          "rows": [["string", "int"]]
         },
         "postgresql": {
           "columns": ["t_str", "t_int"],
-          "rows": [["text", "bigint"]]
+          "rows": [["string", "int"]]
         }
       }
     },

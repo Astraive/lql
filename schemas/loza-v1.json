@@ -33,7 +33,7 @@
         },
         {
           "description": "",
-          "field_type": "object",
+          "field_type": "string",
           "name": "collector",
           "nullable": true,
           "physical": {
@@ -42,7 +42,7 @@
             "storage": "raw"
           },
           "sensitivity": "public",
-          "structured": true
+          "structured": false
         },
         {
           "description": "",

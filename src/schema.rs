@@ -800,6 +800,21 @@ mod sql_injection_regression_tests {
             "((\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean)"
         );
 
+        // Scope fields (`collector`, `environment`) must extract as strings
+        // so trusted scope predicates compare text against bound string params.
+        assert_eq!(
+            schema.column_expr("collector", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"raw\", '$.collector')"
+        );
+        assert_eq!(
+            schema.column_expr("collector", crate::compiler::Target::ClickHouse),
+            "JSONExtractString(`raw`, 'collector')"
+        );
+        assert_eq!(
+            schema.column_expr("collector", crate::compiler::Target::PostgreSQL),
+            "(\"raw\"::jsonb ->> 'collector')"
+        );
+
         // Structured and dynamic fields must not be silently stringified.
         assert_eq!(
             schema.column_expr("attrs", crate::compiler::Target::DuckDB),

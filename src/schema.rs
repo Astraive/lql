@@ -322,30 +322,7 @@ impl Schema {
     /// names are escaped with the shared dialect-aware helpers so that a
     /// client-supplied name can never break out of its SQL literal.
     pub fn column_expr(&self, field: &str, target: crate::compiler::Target) -> String {
-        use crate::compiler::Target;
-        let (column, storage) = self
-            .physical_columns
-            .get(field)
-            .map(|(column, storage)| (column.as_str(), storage.as_str()))
-            .unwrap_or((self.raw_column.as_str(), "raw"));
-        if storage == "projection" {
-            return quote_identifier(column, target);
-        }
-        let field_type = self
-            .columns
-            .get(field)
-            .map(|info| &info.field_type)
-            .unwrap_or(&FieldType::String);
-        let column = quote_identifier(column, target);
-        let segments: Vec<String> = field
-            .split('.')
-            .map(|segment| escape_string_literal(segment, target))
-            .collect();
-        match target {
-            Target::DuckDB => duckdb_raw_expr(&column, &segments, field_type),
-            Target::ClickHouse => clickhouse_raw_expr(&column, &segments, field_type),
-            Target::PostgreSQL => postgres_raw_expr(&column, &segments, field_type),
-        }
+        self.field_sql_expr(field, target, false)
     }
 
     /// Get the table-qualified SQL expression for a field. Qualifying the
@@ -353,22 +330,46 @@ impl Schema {
     /// an unqualified `raw` reference inside a SELECT list to a later `AS "raw"`
     /// alias.
     pub fn qualified_column_expr(&self, field: &str, target: crate::compiler::Target) -> String {
+        self.field_sql_expr(field, target, true)
+    }
+
+    fn field_sql_expr(
+        &self,
+        field: &str,
+        target: crate::compiler::Target,
+        qualify_table: bool,
+    ) -> String {
         use crate::compiler::Target;
-        let table = quote_identifier(&self.table, target);
         let (column, storage) = self
             .physical_columns
             .get(field)
             .map(|(column, storage)| (column.as_str(), storage.as_str()))
             .unwrap_or((self.raw_column.as_str(), "raw"));
-        let qualified = format!("{table}.{}", quote_identifier(column, target));
+        let column_sql = if qualify_table {
+            format!(
+                "{}.{}",
+                quote_identifier(&self.table, target),
+                quote_identifier(column, target)
+            )
+        } else {
+            quote_identifier(column, target)
+        };
         if storage == "projection" {
-            return qualified;
+            return column_sql;
         }
-        let field = escape_string_literal(field, target);
+        let field_type = self
+            .columns
+            .get(field)
+            .map(|info| &info.field_type)
+            .unwrap_or(&FieldType::String);
+        let segments: Vec<String> = field
+            .split('.')
+            .map(|segment| escape_string_literal(segment, target))
+            .collect();
         match target {
-            Target::DuckDB => format!("json_extract_string({qualified}, '$.{field}')"),
-            Target::ClickHouse => format!("JSONExtractString({qualified}, '{field}')"),
-            Target::PostgreSQL => format!("({qualified}::jsonb ->> '{field}')"),
+            Target::DuckDB => duckdb_raw_expr(&column_sql, &segments, field_type),
+            Target::ClickHouse => clickhouse_raw_expr(&column_sql, &segments, field_type),
+            Target::PostgreSQL => postgres_raw_expr(&column_sql, &segments, field_type),
         }
     }
 
@@ -993,7 +994,7 @@ mod sql_injection_regression_tests {
         );
         assert_eq!(
             schema.qualified_column_expr("message", crate::compiler::Target::ClickHouse),
-            "JSONExtractString(`events`.`raw`, 'message')"
+            "JSONExtract(`events`.`raw`, 'message', 'Nullable(String)')"
         );
         assert_eq!(
             schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),

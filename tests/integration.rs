@@ -1958,44 +1958,46 @@ fn raw_nested_typed_and_null_queries_compile_across_all_targets() {
     // 1. Nested string raw field
     let q_nested = r#"from events | where deployment.environment = "prod" | project event_id"#;
     assert!(compile_to_duckdb(q_nested).unwrap().contains(
-        "json_extract_string(\"raw\", '$.deployment.environment') AS \"deployment.environment\""
+        "json_extract_string(\"events\".\"raw\", '$.deployment.environment') AS \"deployment.environment\""
     ));
     assert!(compile_to_clickhouse(q_nested)
         .unwrap()
-        .contains("JSONExtract(`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`"));
+        .contains("JSONExtract(`loza_events`.`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`"));
     assert!(compile_to_postgres(q_nested).unwrap().contains(
-        "(\"raw\"::jsonb -> 'deployment' ->> 'environment') AS \"deployment.environment\""
+        "(\"events\".\"raw\"::jsonb -> 'deployment' ->> 'environment') AS \"deployment.environment\""
     ));
 
     // 2. Numeric raw field
     let q_int = "from events | where delivery_attempts > 1 | project event_id";
     assert!(compile_to_duckdb(q_int)
         .unwrap()
-        .contains("TRY_CAST(json_extract_string(\"raw\", '$.delivery_attempts') AS BIGINT) AS \"delivery_attempts\""));
+        .contains("TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) AS \"delivery_attempts\""));
     assert!(compile_to_clickhouse(q_int).unwrap().contains(
-        "JSONExtract(`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
+        "JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
     ));
     assert!(compile_to_postgres(q_int)
         .unwrap()
-        .contains("CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"raw\"::jsonb ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\""));
+        .contains("CASE WHEN jsonb_typeof(\"events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"events\".\"raw\"::jsonb ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\""));
 
     // 3. Boolean nested raw field
     let q_bool = "from events | where error.retriable = true | project event_id";
     assert!(compile_to_duckdb(q_bool)
         .unwrap()
-        .contains("TRY_CAST(json_extract_string(\"raw\", '$.error.retriable') AS BOOLEAN) AS \"error.retriable\""));
+        .contains("TRY_CAST(json_extract_string(\"events\".\"raw\", '$.error.retriable') AS BOOLEAN) AS \"error.retriable\""));
     assert!(compile_to_clickhouse(q_bool).unwrap().contains(
-        "JSONExtract(`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
+        "JSONExtract(`loza_events`.`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
     ));
     assert!(compile_to_postgres(q_bool)
         .unwrap()
-        .contains("CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\""));
+        .contains("CASE WHEN jsonb_typeof(\"events\".\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"events\".\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\""));
 
     // 4. Null check on ClickHouse uses Nullable(String) extraction + IS NULL
     let q_null = "from events | where environment = null | project event_id";
     let ch_null = compile_to_clickhouse(q_null).unwrap();
     assert!(
-        ch_null.contains("JSONExtract(`raw`, 'environment', 'Nullable(String)') AS `environment`"),
+        ch_null.contains(
+            "JSONExtract(`loza_events`.`raw`, 'environment', 'Nullable(String)') AS `environment`"
+        ),
         "{ch_null}"
     );
     assert!(ch_null.contains("IS NULL"), "{ch_null}");

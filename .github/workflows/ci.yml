@@ -118,5 +118,7 @@ jobs:
       contents: read
     uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@269995989ea97083a298f4e13e530126e8097f5a # main
     with:
+      loza_ref: 269995989ea97083a298f4e13e530126e8097f5a
       lql_ref: ${{ github.sha }}
+      lozana_ref: 776248acd0ca6840778bd3018568f31fe0112f31
       build_lql_from_source: true

@@ -195,9 +195,10 @@ impl LqlError {
 
     pub fn span(&self) -> Option<Span> {
         match self {
-            Self::UnexpectedChar { pos, .. } | Self::UnexpectedToken { pos, .. } => {
-                Some(Span::new(*pos, pos.saturating_add(1)))
+            Self::UnexpectedChar { char, pos } => {
+                Some(Span::new(*pos, pos.saturating_add(char.len_utf8())))
             }
+            Self::UnexpectedToken { pos, .. } => Some(Span::new(*pos, pos.saturating_add(1))),
             Self::UnexpectedEof | Self::RecursionLimitExceeded { .. } => None,
             Self::UnknownFunction { span, .. }
             | Self::UnknownField { span, .. }
@@ -336,5 +337,33 @@ mod tests {
             line_column(source, usize::MAX),
             line_column(source, source.len())
         );
+    }
+
+    #[test]
+    fn unexpected_char_span_uses_utf8_byte_width() {
+        let source = "aé日💡z";
+        for (pos, ch) in source.char_indices() {
+            let err = LqlError::UnexpectedChar { char: ch, pos };
+            let span = err.span().expect("UnexpectedChar should have a span");
+            assert_eq!(span, Span::new(pos, pos + ch.len_utf8()));
+            assert!(source.is_char_boundary(span.start));
+            assert!(source.is_char_boundary(span.end));
+            assert_eq!(&source[span.start..span.end], ch.to_string());
+            let rendered = err.diagnostic().render(source);
+            assert!(
+                rendered.contains(&format!("({:?})", ch.to_string())),
+                "rendered diagnostic should include full character snippet: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_token_span_retains_single_byte_width() {
+        let err = LqlError::UnexpectedToken {
+            token: "limit".to_string(),
+            expected: "from".to_string(),
+            pos: 12,
+        };
+        assert_eq!(err.span(), Some(Span::new(12, 13)));
     }
 }

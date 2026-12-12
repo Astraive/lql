@@ -346,6 +346,7 @@ impl Lexer {
 
     fn read_number(&mut self) -> Result<Token, LqlError> {
         let start = self.pos;
+        let start_byte = self.byte_pos();
         while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
@@ -372,7 +373,7 @@ impl Lexer {
                         return text.parse::<i64>().map(Token::IntegerLit).map_err(|_| {
                             LqlError::UnexpectedChar {
                                 char: '0',
-                                pos: start,
+                                pos: start_byte,
                             }
                         });
                     }
@@ -393,7 +394,7 @@ impl Lexer {
             return text.parse::<f64>().map(Token::FloatLit).map_err(|_| {
                 LqlError::UnexpectedChar {
                     char: '.',
-                    pos: start,
+                    pos: start_byte,
                 }
             });
         }
@@ -402,7 +403,7 @@ impl Lexer {
             .map(Token::IntegerLit)
             .map_err(|_| LqlError::UnexpectedChar {
                 char: '0',
-                pos: start,
+                pos: start_byte,
             })
     }
 
@@ -589,5 +590,60 @@ mod tests {
             spans,
             spanned.iter().map(|token| token.span).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn read_number_overflow_reports_utf8_byte_offset_after_multibyte_text() {
+        let input =
+            "from events | where message = \"café💡\" and duration_ms = 999999999999999999999999";
+        let expected_byte_pos = input.find("999999999999999999999999").unwrap();
+        let err = Lexer::new(input).tokenize_spanned().unwrap_err();
+        match &err {
+            LqlError::UnexpectedChar { char: '0', pos } => {
+                assert_eq!(*pos, expected_byte_pos);
+            }
+            other => panic!("expected UnexpectedChar for integer overflow, got {other:?}"),
+        }
+        let span = err.span().unwrap();
+        assert!(input.is_char_boundary(span.start));
+        assert!(input.is_char_boundary(span.end));
+        assert_eq!(span.start, expected_byte_pos);
+    }
+
+    #[test]
+    fn read_number_overflow_with_unknown_suffix_reports_utf8_byte_offset() {
+        // 9223372036854775808 is i64::MAX + 1 (valid u64, overflows i64), hitting
+        // the unknown-duration-suffix fallback branch in Lexer::read_number.
+        let input =
+            "from events | where message = \"café💡\" and duration_ms = 9223372036854775808xyz";
+        let expected_byte_pos = input.find("9223372036854775808xyz").unwrap();
+        let err = Lexer::new(input).tokenize_spanned().unwrap_err();
+        match &err {
+            LqlError::UnexpectedChar { char: '0', pos } => {
+                assert_eq!(*pos, expected_byte_pos);
+            }
+            other => panic!("expected UnexpectedChar for suffix overflow, got {other:?}"),
+        }
+        let span = err.span().unwrap();
+        assert!(input.is_char_boundary(span.start));
+        assert!(input.is_char_boundary(span.end));
+        assert_eq!(span.start, expected_byte_pos);
+    }
+
+    #[test]
+    fn multibyte_unexpected_char_span_matches_char_boundaries() {
+        let input = "from events | where message = \"é\" and 💡";
+        let expected_byte_pos = input.find('💡').unwrap();
+        let err = Lexer::new(input).tokenize_spanned().unwrap_err();
+        match &err {
+            LqlError::UnexpectedChar { char: '💡', pos } => {
+                assert_eq!(*pos, expected_byte_pos);
+            }
+            other => panic!("expected UnexpectedChar for emoji, got {other:?}"),
+        }
+        let span = err.span().unwrap();
+        assert!(input.is_char_boundary(span.start));
+        assert!(input.is_char_boundary(span.end));
+        assert_eq!(&input[span.start..span.end], "💡");
     }
 }

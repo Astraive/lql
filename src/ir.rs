@@ -395,9 +395,11 @@ impl<'a> SourceSpanCursor<'a> {
         self.token_spans
             .iter()
             .rev()
-            .take_while(|span| span.end <= before)
+            .skip_while(|span| span.end > before)
             .find(|span| {
-                self.source.get(span.start..span.end) == Some(operator)
+                self.source
+                    .get(span.start..span.end)
+                    .is_some_and(|text| text.eq_ignore_ascii_case(operator))
                     && self
                         .source
                         .get(span.end..before)
@@ -1521,6 +1523,71 @@ mod policy_tests {
                 Target::DuckDB
             ),
             ValueType::Float
+        );
+    }
+
+    #[test]
+    fn preceding_operator_matches_unary_not_uppercase_and_minus_before_trailing_tokens() {
+        let cases = [
+            (
+                "# café\nfrom events | where not service | limit 10",
+                "not",
+                "not service",
+            ),
+            (
+                "# café\nfrom events | where NOT service | limit 10",
+                "not",
+                "NOT service",
+            ),
+            (
+                "# café\nfrom events | where -service = 1 | limit 10",
+                "-",
+                "-service",
+            ),
+        ];
+
+        for (input, op, expected_slice) in cases {
+            let parsed = crate::parse_spanned(input).expect("query should parse");
+            let cursor = SourceSpanCursor::new(input, &parsed.token_spans);
+            let service_start = input.find("service").unwrap();
+            let op_span = cursor.preceding_operator(service_start, op);
+            assert!(input.is_char_boundary(op_span.start));
+            assert!(input.is_char_boundary(op_span.end));
+            assert_eq!(
+                &input[op_span.start..service_start + "service".len()],
+                expected_slice
+            );
+
+            let err = analyze_with_spans(
+                &parsed.pipeline,
+                &AnalysisOptions::duckdb(),
+                input,
+                &parsed.token_spans,
+                None,
+            )
+            .expect_err("unary operator on string column should fail type check");
+            let span = err.diagnostics[0]
+                .primary_span
+                .expect("diagnostic should have primary span");
+            assert!(input.is_char_boundary(span.start));
+            assert!(input.is_char_boundary(span.end));
+            assert_eq!(&input[span.start..span.end], expected_slice);
+        }
+    }
+
+    #[test]
+    fn preceding_operator_returns_empty_span_when_absent() {
+        let input = "from events | where service = \"x\" | limit 10";
+        let parsed = crate::parse_spanned(input).expect("query should parse");
+        let cursor = SourceSpanCursor::new(input, &parsed.token_spans);
+        let service_start = input.find("service").unwrap();
+        assert_eq!(
+            cursor.preceding_operator(service_start, "not"),
+            Span::empty(service_start)
+        );
+        assert_eq!(
+            cursor.preceding_operator(service_start, "-"),
+            Span::empty(service_start)
         );
     }
 }

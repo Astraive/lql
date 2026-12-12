@@ -86,7 +86,9 @@ pub fn parse_diagnostics_with_max_depth(
     input: &str,
     max_depth: usize,
 ) -> Result<Pipeline, DiagnosticBundle> {
-    parse_with_max_depth(input, max_depth).map_err(|error| structured_error(input, error))
+    parse_spanned_with_max_depth(input, max_depth)
+        .map(|parsed| parsed.pipeline)
+        .map_err(|error| structured_error(input, error))
 }
 
 /// Analyze an AST against explicit schema, target and policy options.
@@ -1037,5 +1039,28 @@ mod tests {
         let error = analyze_source(input, &options).unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "limit 1");
+    }
+
+    #[test]
+    fn parse_diagnostics_reports_utf8_byte_spans_for_unexpected_char_and_token() {
+        for (input, bad_char) in [
+            ("from events | where message = \"a\" and é", "é"),
+            ("from events | where message = \"a\" and 日", "日"),
+            ("from events | where message = \"a\" and 💡", "💡"),
+        ] {
+            let bundle = parse_diagnostics(input).unwrap_err();
+            let span = bundle.diagnostics[0].primary_span.unwrap();
+            assert!(input.is_char_boundary(span.start));
+            assert!(input.is_char_boundary(span.end));
+            assert_eq!(&input[span.start..span.end], bad_char);
+        }
+
+        let input = "from events | where message = \"café💡\" | limit \"bad\"";
+        let expected_start = input.find("\"bad\"").unwrap();
+        let bundle = parse_diagnostics_with_max_depth(input, DEFAULT_MAX_DEPTH).unwrap_err();
+        let span = bundle.diagnostics[0].primary_span.unwrap();
+        assert!(input.is_char_boundary(span.start));
+        assert!(input.is_char_boundary(span.end));
+        assert_eq!(span.start, expected_start);
     }
 }

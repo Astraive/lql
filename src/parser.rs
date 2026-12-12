@@ -984,7 +984,11 @@ impl Parser {
             return LqlError::UnexpectedEof;
         }
         let token = self.current().clone();
-        let pos = self.pos;
+        let pos = self
+            .token_spans
+            .as_ref()
+            .and_then(|spans| spans.get(self.pos))
+            .map_or(self.pos, |span| span.start);
         LqlError::UnexpectedToken {
             token: format!("{}", token),
             expected: expected.to_string(),
@@ -1262,6 +1266,38 @@ mod tests {
             assert_eq!(largest.unwrap(), i64::MAX as usize);
         } else {
             assert!(largest.is_err());
+        }
+    }
+
+    #[test]
+    fn unexpected_token_uses_utf8_byte_offset_when_spanned() {
+        let input = "from events | where message = \"café💡\" | limit \"bad\"";
+        let expected_byte_pos = input.find("\"bad\"").unwrap();
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens).parse().unwrap_err();
+        match &err {
+            LqlError::UnexpectedToken { pos, .. } => {
+                assert_eq!(*pos, expected_byte_pos);
+            }
+            other => panic!("expected UnexpectedToken, got {other:?}"),
+        }
+        let span = err.span().unwrap();
+        assert!(input.is_char_boundary(span.start));
+        assert!(input.is_char_boundary(span.end));
+        assert_eq!(span.start, expected_byte_pos);
+    }
+
+    #[test]
+    fn unexpected_token_falls_back_to_token_index_without_spans() {
+        let input = "from events | limit \"bad\"";
+        let tokens = Lexer::new(input).tokenize().unwrap();
+        let err = Parser::new(tokens).parse().unwrap_err();
+        match err {
+            LqlError::UnexpectedToken { pos, .. } => {
+                // Tokens: [From, Ident("events"), Pipe, Limit, StringLit("bad")] -> index 4.
+                assert_eq!(pos, 4);
+            }
+            other => panic!("expected UnexpectedToken, got {other:?}"),
         }
     }
 }

@@ -22,8 +22,12 @@ serde-wasm-bindgen = "0.6"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lql-client = { version = "0.5.1", path = "clients/rust" }
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
 
 [[bench]]
 name = "lql_bench"

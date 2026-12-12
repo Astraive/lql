@@ -346,6 +346,7 @@ impl Lexer {
 
     fn read_number(&mut self) -> Result<Token, LqlError> {
         let start = self.pos;
+        let start_byte = self.byte_pos();
         while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
@@ -372,7 +373,7 @@ impl Lexer {
                         return text.parse::<i64>().map(Token::IntegerLit).map_err(|_| {
                             LqlError::UnexpectedChar {
                                 char: '0',
-                                pos: start,
+                                pos: start_byte,
                             }
                         });
                     }
@@ -393,7 +394,7 @@ impl Lexer {
             return text.parse::<f64>().map(Token::FloatLit).map_err(|_| {
                 LqlError::UnexpectedChar {
                     char: '.',
-                    pos: start,
+                    pos: start_byte,
                 }
             });
         }
@@ -402,7 +403,7 @@ impl Lexer {
             .map(Token::IntegerLit)
             .map_err(|_| LqlError::UnexpectedChar {
                 char: '0',
-                pos: start,
+                pos: start_byte,
             })
     }
 

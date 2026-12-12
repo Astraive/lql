@@ -56,8 +56,12 @@ env:
 jobs:
   no-tracked-artifacts:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Guard against tracked build artifacts
         run: bash scripts/check-no-target-artifacts.sh
       - name: Guard self-test
@@ -107,3 +111,5 @@ jobs:
         run: wasm-pack build . --target web --release
         env:
           WASM_PACK_PROFILE: release
+      - name: Test WASM
+        run: wasm-pack test --node

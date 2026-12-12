@@ -40,8 +40,8 @@ pub fn parse(input: &str) -> Result<Pipeline, LqlError> {
 /// budget. Exceeding `max_depth` returns [`LqlError::RecursionLimitExceeded`]
 /// instead of overflowing the stack.
 pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Pipeline, LqlError> {
-    let tokens = lexer::Lexer::new(input).tokenize()?;
-    parser::Parser::with_max_depth(tokens, max_depth).parse()
+    let tokens = lexer::Lexer::new(input).tokenize_spanned()?;
+    parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth).parse()
 }
 
 /// Parse LQL input and retain token and statement byte ranges.
@@ -718,12 +718,15 @@ fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
             diagnostic.primary_span = Some(Span::new(start, start + needle.len()));
         }
     }
+    if let Some(span) = diagnostic.primary_span {
+        diagnostic.primary_span = Some(span.clamp_to(input));
+    }
     DiagnosticBundle::one(diagnostic)
 }
 
 // ── WASM bindings ──────────────────────────────────────────────────────────
 #[cfg(target_arch = "wasm32")]
-mod wasm {
+pub mod wasm {
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]

@@ -195,9 +195,10 @@ impl LqlError {
 
     pub fn span(&self) -> Option<Span> {
         match self {
-            Self::UnexpectedChar { pos, .. } | Self::UnexpectedToken { pos, .. } => {
-                Some(Span::new(*pos, pos.saturating_add(1)))
+            Self::UnexpectedChar { char, pos } => {
+                Some(Span::new(*pos, pos.saturating_add(char.len_utf8())))
             }
+            Self::UnexpectedToken { pos, .. } => Some(Span::new(*pos, pos.saturating_add(1))),
             Self::UnexpectedEof | Self::RecursionLimitExceeded { .. } => None,
             Self::UnknownFunction { span, .. }
             | Self::UnknownField { span, .. }

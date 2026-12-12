@@ -540,7 +540,15 @@ impl Parser {
 
     fn parse_or_expr(&mut self) -> Result<Expr, LqlError> {
         let mut left = self.parse_and_expr()?;
+        let mut chain_depth = 0;
+        let chain_limit = self.max_depth.max(DEFAULT_MAX_DEPTH);
         while self.check(&Token::Or) {
+            if self.depth + chain_depth >= chain_limit {
+                return Err(LqlError::RecursionLimitExceeded {
+                    max_depth: self.max_depth,
+                });
+            }
+            chain_depth += 1;
             self.advance();
             let right = self.parse_and_expr()?;
             self.compose_children(None, 2);
@@ -555,7 +563,15 @@ impl Parser {
 
     fn parse_and_expr(&mut self) -> Result<Expr, LqlError> {
         let mut left = self.parse_not_expr()?;
+        let mut chain_depth = 0;
+        let chain_limit = self.max_depth.max(DEFAULT_MAX_DEPTH);
         while self.check(&Token::And) {
+            if self.depth + chain_depth >= chain_limit {
+                return Err(LqlError::RecursionLimitExceeded {
+                    max_depth: self.max_depth,
+                });
+            }
+            chain_depth += 1;
             self.advance();
             let right = self.parse_not_expr()?;
             self.compose_children(None, 2);
@@ -675,12 +691,20 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Result<Expr, LqlError> {
         let mut left = self.parse_multiplicative()?;
+        let mut chain_depth = 0;
+        let chain_limit = self.max_depth.max(DEFAULT_MAX_DEPTH);
         loop {
             let op = match self.current() {
                 Token::Plus => BinOp::Add,
                 Token::Minus => BinOp::Sub,
                 _ => break,
             };
+            if self.depth + chain_depth >= chain_limit {
+                return Err(LqlError::RecursionLimitExceeded {
+                    max_depth: self.max_depth,
+                });
+            }
+            chain_depth += 1;
             self.advance();
             let right = self.parse_multiplicative()?;
             self.compose_children(None, 2);
@@ -695,6 +719,8 @@ impl Parser {
 
     fn parse_multiplicative(&mut self) -> Result<Expr, LqlError> {
         let mut left = self.parse_unary()?;
+        let mut chain_depth = 0;
+        let chain_limit = self.max_depth.max(DEFAULT_MAX_DEPTH);
         loop {
             let op = match self.current() {
                 Token::Star => BinOp::Mul,
@@ -702,6 +728,12 @@ impl Parser {
                 Token::Percent => BinOp::Mod,
                 _ => break,
             };
+            if self.depth + chain_depth >= chain_limit {
+                return Err(LqlError::RecursionLimitExceeded {
+                    max_depth: self.max_depth,
+                });
+            }
+            chain_depth += 1;
             self.advance();
             let right = self.parse_unary()?;
             self.compose_children(None, 2);
@@ -984,7 +1016,12 @@ impl Parser {
             return LqlError::UnexpectedEof;
         }
         let token = self.current().clone();
-        let pos = self.pos;
+        let pos = self
+            .token_spans
+            .as_ref()
+            .and_then(|spans| spans.get(self.pos))
+            .map(|span| span.start)
+            .unwrap_or(self.pos);
         LqlError::UnexpectedToken {
             token: format!("{}", token),
             expected: expected.to_string(),

@@ -1588,3 +1588,66 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     assert!(lql::parse_with_max_depth(shallow, 3).is_err());
     assert!(lql::parse_with_max_depth(shallow, 10).is_ok());
 }
+
+#[test]
+fn clickhouse_and_postgres_compile_against_raw_loza_events_with_nested_paths() {
+    let query = r#"from events | where service = "api" and error.code = "E500" | project service, error.code, timestamp | take 5"#;
+
+    let ch = render_query(query, Target::ClickHouse).unwrap();
+    assert!(ch.sql.contains("FROM `loza_events`"), "{}", ch.sql);
+    assert!(
+        ch.sql.contains("JSONExtractString(`raw`, 'error', 'code')"),
+        "{}",
+        ch.sql
+    );
+    assert!(
+        ch.sql.contains("`loza_events`.`ts` AS `timestamp`"),
+        "{}",
+        ch.sql
+    );
+    for missing_col in [
+        "`loza_events`.`service`",
+        "`loza_events`.`level`",
+        "`loza_events`.`event_id`",
+        "`loza_events`.`http_status`",
+        "`loza_events`.`duration_ms`",
+    ] {
+        assert!(
+            !ch.sql.contains(missing_col),
+            "ClickHouse SQL must not reference missing column {missing_col}: {}",
+            ch.sql
+        );
+    }
+
+    let pg = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(pg.sql.contains("FROM \"loza_events\""), "{}", pg.sql);
+    assert!(
+        pg.sql
+            .contains("(\"raw\"::jsonb #>> ARRAY['error', 'code'])"),
+        "{}",
+        pg.sql
+    );
+    assert!(
+        pg.sql.contains("\"loza_events\".\"ts\" AS \"timestamp\""),
+        "{}",
+        pg.sql
+    );
+    for missing_col in [
+        "\"loza_events\".\"service\"",
+        "\"loza_events\".\"level\"",
+        "\"loza_events\".\"event_id\"",
+        "\"loza_events\".\"http_status\"",
+        "\"loza_events\".\"duration_ms\"",
+    ] {
+        assert!(
+            !pg.sql.contains(missing_col),
+            "PostgreSQL SQL must not reference missing column {missing_col}: {}",
+            pg.sql
+        );
+    }
+
+    // DuckDB keeps its existing `events` table and projection columns.
+    let duck = render_query(query, Target::DuckDB).unwrap();
+    assert!(duck.sql.contains("FROM \"events\""), "{}", duck.sql);
+    assert!(duck.sql.contains("\"events\".\"service\""), "{}", duck.sql);
+}

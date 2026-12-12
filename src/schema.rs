@@ -260,8 +260,25 @@ impl Schema {
             .expect("valid bundled LOZA schema");
         let mut schema =
             Self::from_document(&document, "events").expect("valid bundled LOZA events schema");
-        if matches!(target, crate::compiler::Target::ClickHouse) {
+        if matches!(
+            target,
+            crate::compiler::Target::ClickHouse | crate::compiler::Target::PostgreSQL
+        ) {
             schema.table = "loza_events".to_string();
+            let raw_column = schema.raw_column.clone();
+            let ts_column = schema.ts_column.clone();
+            for (logical, (physical, storage)) in &mut schema.physical_columns {
+                if logical == "timestamp" || logical == &ts_column {
+                    *physical = ts_column.clone();
+                    *storage = "projection".to_string();
+                } else if logical == &raw_column {
+                    *physical = raw_column.clone();
+                    *storage = "projection".to_string();
+                } else {
+                    *physical = raw_column.clone();
+                    *storage = "raw".to_string();
+                }
+            }
         }
         schema
     }
@@ -311,11 +328,35 @@ impl Schema {
             return quote_identifier(column, target);
         }
         let column = quote_identifier(column, target);
-        let field = escape_string_literal(field, target);
+        let escaped_segments: Vec<String> = field
+            .split('.')
+            .map(|segment| escape_string_literal(segment, target))
+            .collect();
         match target {
-            Target::DuckDB => format!("json_extract_string({column}, '$.{field}')"),
-            Target::ClickHouse => format!("JSONExtractString({column}, '{field}')"),
-            Target::PostgreSQL => format!("({column}::jsonb ->> '{field}')"),
+            Target::DuckDB => format!(
+                "json_extract_string({column}, '$.{}')",
+                escaped_segments.join(".")
+            ),
+            Target::ClickHouse => {
+                let args = escaped_segments
+                    .iter()
+                    .map(|segment| format!("'{segment}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("JSONExtractString({column}, {args})")
+            }
+            Target::PostgreSQL => {
+                if escaped_segments.len() == 1 {
+                    format!("({column}::jsonb ->> '{}')", escaped_segments[0])
+                } else {
+                    let path = escaped_segments
+                        .iter()
+                        .map(|segment| format!("'{segment}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("({column}::jsonb #>> ARRAY[{path}])")
+                }
+            }
         }
     }
 
@@ -431,6 +472,117 @@ mod tests {
         assert_eq!(
             schema.column_expr("service", crate::compiler::Target::ClickHouse),
             "`svc_name`"
+        );
+    }
+
+    #[test]
+    fn loza_v1_targets_raw_loza_events_for_clickhouse_and_postgres() {
+        use crate::compiler::Target;
+
+        let duckdb = Schema::loza_v1(Target::DuckDB);
+        assert_eq!(duckdb.table, "events");
+        assert_eq!(duckdb.physical_storage("service"), Some("projection"));
+        assert_eq!(duckdb.physical_column("service"), Some("service"));
+        assert_eq!(
+            duckdb.physical_storage("http.status_code"),
+            Some("projection")
+        );
+
+        for target in [Target::ClickHouse, Target::PostgreSQL] {
+            let schema = Schema::loza_v1(target);
+            assert_eq!(schema.table, "loza_events", "{target:?}");
+            for field in schema.field_names() {
+                if field == "timestamp" {
+                    assert_eq!(
+                        schema.physical_column(field),
+                        Some("ts"),
+                        "{target:?} field {field}"
+                    );
+                    assert_eq!(
+                        schema.physical_storage(field),
+                        Some("projection"),
+                        "{target:?} field {field}"
+                    );
+                } else {
+                    assert_eq!(
+                        schema.physical_column(field),
+                        Some("raw"),
+                        "{target:?} field {field}"
+                    );
+                    assert_eq!(
+                        schema.physical_storage(field),
+                        Some("raw"),
+                        "{target:?} field {field}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_expr_emits_nested_json_paths_for_dotted_fields() {
+        use crate::compiler::Target;
+
+        let ch = Schema::loza_v1(Target::ClickHouse);
+        assert_eq!(
+            ch.column_expr("error.code", Target::ClickHouse),
+            "JSONExtractString(`raw`, 'error', 'code')"
+        );
+        assert_eq!(
+            ch.column_expr("http.status_code", Target::ClickHouse),
+            "JSONExtractString(`raw`, 'http', 'status_code')"
+        );
+        assert_eq!(
+            ch.column_expr("deployment.environment", Target::ClickHouse),
+            "JSONExtractString(`raw`, 'deployment', 'environment')"
+        );
+        assert_eq!(
+            ch.column_expr("service", Target::ClickHouse),
+            "JSONExtractString(`raw`, 'service')"
+        );
+
+        let pg = Schema::loza_v1(Target::PostgreSQL);
+        assert_eq!(
+            pg.column_expr("error.code", Target::PostgreSQL),
+            "(\"raw\"::jsonb #>> ARRAY['error', 'code'])"
+        );
+        assert_eq!(
+            pg.column_expr("http.status_code", Target::PostgreSQL),
+            "(\"raw\"::jsonb #>> ARRAY['http', 'status_code'])"
+        );
+        assert_eq!(
+            pg.column_expr("deployment.environment", Target::PostgreSQL),
+            "(\"raw\"::jsonb #>> ARRAY['deployment', 'environment'])"
+        );
+        assert_eq!(
+            pg.column_expr("service", Target::PostgreSQL),
+            "(\"raw\"::jsonb ->> 'service')"
+        );
+
+        let duck = Schema::loza_v1(Target::DuckDB);
+        assert_eq!(
+            duck.column_expr("error.code", Target::DuckDB),
+            "json_extract_string(\"raw\", '$.error.code')"
+        );
+    }
+
+    #[test]
+    fn column_expr_escapes_dotted_injection_payloads_for_every_dialect() {
+        use crate::compiler::Target;
+
+        let schema = Schema::duckdb_default();
+        let payload = "error.code' OR '1'='1\\";
+        assert_eq!(
+            schema.column_expr(payload, Target::DuckDB),
+            r#"json_extract_string("raw", '$.error.code'' OR ''1''=''1\')"#
+        );
+        assert_eq!(
+            schema.column_expr(payload, Target::ClickHouse),
+            r"JSONExtractString(`raw`, 'error', 'code\' OR \'1\'=\'1\\')"
+        );
+        assert_eq!(
+            schema.column_expr(payload, Target::PostgreSQL),
+            r#"("raw"::jsonb #>> ARRAY['error', 'code'' OR ''1''=''1\'])"#
         );
     }
 }

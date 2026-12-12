@@ -4,6 +4,7 @@
 //! `parse` -> `analyze` -> `compiler::render`.
 
 pub mod ast;
+pub mod catalog;
 pub mod compiler;
 pub mod error;
 pub mod escape;
@@ -19,6 +20,10 @@ use crate::ast::Literal;
 use std::collections::HashSet;
 
 pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline, Statement};
+pub use catalog::{
+    language_catalog, language_catalog_json, AritySpec, FunctionCatalogEntry, LanguageCatalog,
+    ReturnTypeSpec, CONTRACT_VERSION,
+};
 pub use compiler::{BoundValue, CompiledQuery, Target};
 pub use error::{Diagnostic, DiagnosticBundle, LqlError, Severity, Span};
 pub use ir::{
@@ -700,10 +705,12 @@ pub fn compile(input: &str, target: Target) -> Result<String, LqlError> {
     compile_compat(input, target)
 }
 
-/// Get all known field names for autocomplete.
+/// Get all known field names for autocomplete, sorted deterministically.
 pub fn known_fields() -> Vec<String> {
     let schema = Schema::default_for(Target::DuckDB);
-    schema.columns.keys().cloned().collect()
+    let mut fields: Vec<String> = schema.columns.keys().cloned().collect();
+    fields.sort();
+    fields
 }
 
 fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
@@ -747,6 +754,10 @@ mod wasm {
     #[wasm_bindgen]
     pub fn known_fields() -> String {
         serde_json::to_string(&super::known_fields()).unwrap_or_else(|_| "[]".to_string())
+    }
+    #[wasm_bindgen]
+    pub fn language_catalog() -> String {
+        super::language_catalog_json()
     }
 }
 

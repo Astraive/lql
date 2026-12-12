@@ -368,12 +368,17 @@ fn write_select_block(
                     };
                     match mapping {
                         Some(mapping) if mapping.storage == "raw" => {
-                            out.push_str(
-                                mapping
-                                    .expression
-                                    .as_deref()
-                                    .expect("raw mapping has a schema expression"),
-                            );
+                            let expression = mapping.expression.as_deref().ok_or_else(|| {
+                                DiagnosticBundle::one(Diagnostic::error(
+                                    "LQL202",
+                                    format!(
+                                        "raw mapping for column '{}' is missing a schema expression",
+                                        column.name
+                                    ),
+                                    Some(Span::empty(0)),
+                                ))
+                            })?;
+                            out.push_str(expression);
                         }
                         Some(mapping) => {
                             out.push_str(&table);
@@ -1661,5 +1666,95 @@ mod tests {
         assert!(!plan.sql.contains("\"events\".\"ts\""));
         assert!(!plan.sql.contains("json_extract_string"));
         assert!(!plan.sql.contains("event_name"));
+    }
+
+    #[test]
+    fn extend_names_with_control_bytes_render_verbatim_without_panicking() {
+        use crate::ir::PhysicalColumn;
+
+        for alias in ["col\u{1e}bad", "col\u{1e}999\u{1f}", "col\u{1e}0\u{1f}"] {
+            let scan_columns = vec![TypedColumn {
+                name: "service".to_string(),
+                field_type: ValueType::String,
+                nullable: false,
+                origin: "events".to_string(),
+            }];
+            let extend_columns = vec![
+                scan_columns[0].clone(),
+                TypedColumn {
+                    name: alias.to_string(),
+                    field_type: ValueType::String,
+                    nullable: false,
+                    origin: "extend".to_string(),
+                },
+            ];
+            let pipeline = TypedPipeline {
+                root: RelationNode::Extend {
+                    input: Box::new(RelationNode::Scan {
+                        source: "events".to_string(),
+                        columns: scan_columns,
+                        physical_columns: vec![PhysicalColumn {
+                            logical: "service".to_string(),
+                            physical: "service".to_string(),
+                            storage: "column".to_string(),
+                            expression: None,
+                        }],
+                    }),
+                    name: alias.to_string(),
+                    expr: TypedExpr {
+                        expr: Expr::Literal(Literal::String("ok".to_string())),
+                        field_type: ValueType::String,
+                        nullable: false,
+                        symbol: None,
+                        span: Span::empty(0),
+                    },
+                    columns: extend_columns.clone(),
+                },
+                output_schema: extend_columns,
+                language_version: "0.1".to_string(),
+                target: Target::DuckDB,
+            };
+
+            let compiled = render(&pipeline, Target::DuckDB).expect("render should succeed");
+            assert!(
+                compiled.sql.contains(&format!("AS \"{alias}\"")),
+                "expected verbatim quoted alias in SQL: {}",
+                compiled.sql
+            );
+            assert_eq!(compiled.parameters.len(), 1);
+            assert_eq!(compiled.parameters[0].value, json!("ok"));
+        }
+    }
+
+    #[test]
+    fn raw_scan_mapping_without_expression_returns_lql202_diagnostic() {
+        use crate::ir::PhysicalColumn;
+
+        let columns = vec![TypedColumn {
+            name: "message".to_string(),
+            field_type: ValueType::String,
+            nullable: true,
+            origin: "events".to_string(),
+        }];
+        let pipeline = TypedPipeline {
+            root: RelationNode::Scan {
+                source: "events".to_string(),
+                columns: columns.clone(),
+                physical_columns: vec![PhysicalColumn {
+                    logical: "message".to_string(),
+                    physical: "raw".to_string(),
+                    storage: "raw".to_string(),
+                    expression: None,
+                }],
+            },
+            output_schema: columns,
+            language_version: "0.1".to_string(),
+            target: Target::DuckDB,
+        };
+
+        let bundle = render(&pipeline, Target::DuckDB)
+            .expect_err("missing raw schema expression should return a diagnostic bundle");
+        assert_eq!(bundle.diagnostics.len(), 1);
+        assert_eq!(bundle.diagnostics[0].code, "LQL202");
     }
 }

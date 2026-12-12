@@ -38,9 +38,14 @@ pub struct Schema {
     nullability: HashMap<String, bool>,
     sensitivity: HashSet<String>,
     physical_columns: HashMap<String, (String, String)>,
+    inject_synthetic_columns: bool,
 }
 
 impl Schema {
+    /// Whether `schema_columns` should inject legacy synthetic `ts`/`raw` columns.
+    pub fn inject_synthetic_columns(&self) -> bool {
+        self.inject_synthetic_columns
+    }
     /// Physical storage column for a logical field, if explicitly mapped.
     pub fn physical_column(&self, logical: &str) -> Option<&str> {
         self.physical_columns
@@ -123,6 +128,7 @@ impl Schema {
             columns,
             raw_column: "raw".to_string(),
             ts_column: "ts".to_string(),
+            inject_synthetic_columns: true,
         }
     }
 
@@ -163,7 +169,7 @@ impl Schema {
         let mut nullability = HashMap::new();
         let mut sensitivity = HashSet::new();
         let mut physical_columns = HashMap::new();
-        let mut raw_column = "raw".to_string();
+        let mut raw_column = String::new();
         for field in fields {
             let name = field
                 .get("name")
@@ -246,15 +252,21 @@ impl Schema {
                 },
             );
         }
+        let ts_column = if columns.contains_key("ts") {
+            "ts".to_string()
+        } else {
+            String::new()
+        };
         Ok(Self {
             source: source.to_string(),
             table: table.to_string(),
             columns,
             raw_column,
-            ts_column: "ts".to_string(),
+            ts_column,
             nullability,
             sensitivity,
             physical_columns,
+            inject_synthetic_columns: false,
         })
     }
 
@@ -325,6 +337,30 @@ impl Schema {
             Target::DuckDB => format!("json_extract_string({column}, '$.{field}')"),
             Target::ClickHouse => format!("JSONExtractString({column}, '{field}')"),
             Target::PostgreSQL => format!("({column}::jsonb ->> '{field}')"),
+        }
+    }
+
+    /// Get the table-qualified SQL expression for a field. Qualifying the
+    /// physical column with its table identifier prevents DuckDB from binding
+    /// an unqualified `raw` reference inside a SELECT list to a later `AS "raw"`
+    /// alias.
+    pub fn qualified_column_expr(&self, field: &str, target: crate::compiler::Target) -> String {
+        use crate::compiler::Target;
+        let table = quote_identifier(&self.table, target);
+        let (column, storage) = self
+            .physical_columns
+            .get(field)
+            .map(|(column, storage)| (column.as_str(), storage.as_str()))
+            .unwrap_or((self.raw_column.as_str(), "raw"));
+        let qualified = format!("{table}.{}", quote_identifier(column, target));
+        if storage == "projection" {
+            return qualified;
+        }
+        let field = escape_string_literal(field, target);
+        match target {
+            Target::DuckDB => format!("json_extract_string({qualified}, '$.{field}')"),
+            Target::ClickHouse => format!("JSONExtractString({qualified}, '{field}')"),
+            Target::PostgreSQL => format!("({qualified}::jsonb ->> '{field}')"),
         }
     }
 
@@ -620,6 +656,54 @@ mod sql_injection_regression_tests {
         assert_eq!(
             schema.column_expr("error.code", crate::compiler::Target::DuckDB),
             "json_extract_string(\"payload\", '$.error.code')"
+        );
+    }
+
+    #[test]
+    fn from_document_does_not_inject_undeclared_ts_or_raw() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "timestamp",
+                            "field_type": "timestamp",
+                            "physical": { "column": "timestamp", "storage": "projection" }
+                        },
+                        {
+                            "name": "level",
+                            "field_type": "string",
+                            "physical": { "column": "level", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&document, "events").expect("projection-only schema");
+        assert!(!schema.inject_synthetic_columns());
+        assert!(schema.ts_column.is_empty());
+        assert!(schema.raw_column.is_empty());
+        assert!(!schema.has_field("ts"));
+        assert!(!schema.has_field("raw"));
+    }
+
+    #[test]
+    fn qualified_column_expr_qualifies_raw_column_for_every_dialect() {
+        let document = document_with("raw", "message");
+        let schema = Schema::from_document(&document, "events").expect("raw schema");
+        assert_eq!(
+            schema.qualified_column_expr("message", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"events\".\"raw\", '$.message')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("message", crate::compiler::Target::ClickHouse),
+            "JSONExtractString(`events`.`raw`, 'message')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),
+            "(\"events\".\"raw\"::jsonb ->> 'message')"
         );
     }
 }

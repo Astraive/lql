@@ -103,6 +103,352 @@ impl std::fmt::Display for Token {
     }
 }
 
+/// Line comment prefix supported by the LQL lexer (`#` only; block comments are not supported).
+pub const LINE_COMMENT_PREFIX: &str = "#";
+
+/// Named parameter prefix supported by the LQL lexer (`$name`).
+pub const PARAMETER_PREFIX: &str = "$";
+
+/// Symbolic comparison operators recognized by the LQL lexer.
+pub const COMPARISON_OPERATORS: &[&str] = &["=", "!=", "=~", "!~", "<", "<=", ">", ">="];
+
+/// Symbolic logical operators recognized by the LQL lexer.
+pub const LOGICAL_OPERATORS: &[&str] = &["&&", "||"];
+
+/// Symbolic arithmetic operators recognized by the LQL lexer.
+pub const ARITHMETIC_OPERATORS: &[&str] = &["+", "-", "*", "/", "%"];
+
+/// Pipeline stage separator operator recognized by the LQL lexer.
+pub const PIPE_OPERATOR: &str = "|";
+
+/// Category for a reserved word in the LQL lexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordCategory {
+    Keyword,
+    Operator,
+    Aggregate,
+}
+
+/// Single source of truth for a reserved word, its aliases, category, and token constructor.
+#[derive(Debug, Clone, Copy)]
+pub struct WordSpec {
+    pub canonical: &'static str,
+    pub aliases: &'static [&'static str],
+    pub category: WordCategory,
+    pub token: fn() -> Token,
+}
+
+/// All reserved keywords, infix word operators, canonical aggregates, and their aliases.
+pub const WORD_SPECS: &[WordSpec] = &[
+    WordSpec {
+        canonical: "from",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::From,
+    },
+    WordSpec {
+        canonical: "where",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Where,
+    },
+    WordSpec {
+        canonical: "summarize",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Summarize,
+    },
+    WordSpec {
+        canonical: "by",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::By,
+    },
+    WordSpec {
+        canonical: "sort",
+        aliases: &["order"],
+        category: WordCategory::Keyword,
+        token: || Token::Sort,
+    },
+    WordSpec {
+        canonical: "limit",
+        aliases: &["take"],
+        category: WordCategory::Keyword,
+        token: || Token::Limit,
+    },
+    WordSpec {
+        canonical: "offset",
+        aliases: &["skip"],
+        category: WordCategory::Keyword,
+        token: || Token::Offset,
+    },
+    WordSpec {
+        canonical: "distinct",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Distinct,
+    },
+    WordSpec {
+        canonical: "project",
+        aliases: &["select"],
+        category: WordCategory::Keyword,
+        token: || Token::Project,
+    },
+    WordSpec {
+        canonical: "extend",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Extend,
+    },
+    WordSpec {
+        canonical: "top",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Top,
+    },
+    WordSpec {
+        canonical: "timeseries",
+        aliases: &["time_series"],
+        category: WordCategory::Keyword,
+        token: || Token::Timeseries,
+    },
+    WordSpec {
+        canonical: "as",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::As,
+    },
+    WordSpec {
+        canonical: "asc",
+        aliases: &["ascending"],
+        category: WordCategory::Keyword,
+        token: || Token::Asc,
+    },
+    WordSpec {
+        canonical: "desc",
+        aliases: &["descending"],
+        category: WordCategory::Keyword,
+        token: || Token::Desc,
+    },
+    WordSpec {
+        canonical: "and",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::And,
+    },
+    WordSpec {
+        canonical: "or",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Or,
+    },
+    WordSpec {
+        canonical: "not",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Not,
+    },
+    WordSpec {
+        canonical: "in",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::In,
+    },
+    WordSpec {
+        canonical: "between",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Between,
+    },
+    WordSpec {
+        canonical: "matches",
+        aliases: &["match"],
+        category: WordCategory::Operator,
+        token: || Token::Matches,
+    },
+    WordSpec {
+        canonical: "contains",
+        aliases: &["contain"],
+        category: WordCategory::Operator,
+        token: || Token::Contains,
+    },
+    WordSpec {
+        canonical: "has",
+        aliases: &[],
+        category: WordCategory::Operator,
+        token: || Token::Has,
+    },
+    WordSpec {
+        canonical: "startswith",
+        aliases: &["starts_with"],
+        category: WordCategory::Operator,
+        token: || Token::StartsWith,
+    },
+    WordSpec {
+        canonical: "endswith",
+        aliases: &["ends_with"],
+        category: WordCategory::Operator,
+        token: || Token::EndsWith,
+    },
+    WordSpec {
+        canonical: "count",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Count,
+    },
+    WordSpec {
+        canonical: "sum",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Sum,
+    },
+    WordSpec {
+        canonical: "avg",
+        aliases: &["average"],
+        category: WordCategory::Aggregate,
+        token: || Token::Avg,
+    },
+    WordSpec {
+        canonical: "min",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Min,
+    },
+    WordSpec {
+        canonical: "max",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Max,
+    },
+    WordSpec {
+        canonical: "p50",
+        aliases: &["median"],
+        category: WordCategory::Aggregate,
+        token: || Token::P50,
+    },
+    WordSpec {
+        canonical: "p95",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::P95,
+    },
+    WordSpec {
+        canonical: "p99",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::P99,
+    },
+    WordSpec {
+        canonical: "percentile",
+        aliases: &["quantile"],
+        category: WordCategory::Aggregate,
+        token: || Token::Percentile,
+    },
+    WordSpec {
+        canonical: "dcount",
+        aliases: &["dcountif"],
+        category: WordCategory::Aggregate,
+        token: || Token::DCount,
+    },
+    WordSpec {
+        canonical: "first",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::First,
+    },
+    WordSpec {
+        canonical: "last",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Last,
+    },
+    WordSpec {
+        canonical: "true",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::BoolLit(true),
+    },
+    WordSpec {
+        canonical: "false",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::BoolLit(false),
+    },
+    WordSpec {
+        canonical: "null",
+        aliases: &["none"],
+        category: WordCategory::Keyword,
+        token: || Token::NullLit,
+    },
+];
+
+/// Single source of truth for supported duration literal suffixes.
+#[derive(Debug, Clone)]
+pub struct DurationUnitSpec {
+    pub canonical: &'static str,
+    pub aliases: &'static [&'static str],
+    pub unit: DurationUnit,
+}
+
+/// All supported duration literal units and suffix aliases.
+pub const DURATION_UNIT_SPECS: &[DurationUnitSpec] = &[
+    DurationUnitSpec {
+        canonical: "ms",
+        aliases: &[],
+        unit: DurationUnit::Milliseconds,
+    },
+    DurationUnitSpec {
+        canonical: "s",
+        aliases: &["sec", "secs", "second", "seconds"],
+        unit: DurationUnit::Seconds,
+    },
+    DurationUnitSpec {
+        canonical: "m",
+        aliases: &["min", "mins", "minute", "minutes"],
+        unit: DurationUnit::Minutes,
+    },
+    DurationUnitSpec {
+        canonical: "h",
+        aliases: &["hr", "hrs", "hour", "hours"],
+        unit: DurationUnit::Hours,
+    },
+    DurationUnitSpec {
+        canonical: "d",
+        aliases: &["day", "days"],
+        unit: DurationUnit::Days,
+    },
+    DurationUnitSpec {
+        canonical: "w",
+        aliases: &["week", "weeks"],
+        unit: DurationUnit::Weeks,
+    },
+];
+
+/// Resolve a case-insensitive duration unit suffix to its [`DurationUnit`].
+pub fn parse_duration_unit(unit: &str) -> Option<DurationUnit> {
+    let lower = unit.to_ascii_lowercase();
+    DURATION_UNIT_SPECS.iter().find_map(|spec| {
+        if spec.canonical == lower || spec.aliases.contains(&lower.as_str()) {
+            Some(spec.unit.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn lookup_word_token(lower: &str) -> Option<Token> {
+    if lower == "ago" {
+        return Some(Token::Ago);
+    }
+    WORD_SPECS.iter().find_map(|spec| {
+        if spec.canonical == lower || spec.aliases.contains(&lower) {
+            Some((spec.token)())
+        } else {
+            None
+        }
+    })
+}
+
 pub struct Lexer {
     input: Vec<char>,
     byte_offsets: Vec<usize>,
@@ -358,29 +704,21 @@ impl Lexer {
             let num_text: String = self.input[start..unit_start].iter().collect();
             let unit: String = self.input[unit_start..self.pos].iter().collect();
             if let Ok(value) = num_text.parse::<u64>() {
-                let duration_unit = match unit.to_lowercase().as_str() {
-                    "ms" => DurationUnit::Milliseconds,
-                    "s" | "sec" | "secs" | "second" | "seconds" => DurationUnit::Seconds,
-                    "m" | "min" | "mins" | "minute" | "minutes" => DurationUnit::Minutes,
-                    "h" | "hr" | "hrs" | "hour" | "hours" => DurationUnit::Hours,
-                    "d" | "day" | "days" => DurationUnit::Days,
-                    "w" | "week" | "weeks" => DurationUnit::Weeks,
-                    _ => {
-                        // Not a valid duration — treat as number + identifier
-                        self.pos = unit_start;
-                        let text: String = self.input[start..self.pos].iter().collect();
-                        return text.parse::<i64>().map(Token::IntegerLit).map_err(|_| {
-                            LqlError::UnexpectedChar {
-                                char: '0',
-                                pos: start,
-                            }
-                        });
+                if let Some(duration_unit) = parse_duration_unit(&unit) {
+                    return Ok(Token::DurationLit(Duration {
+                        value,
+                        unit: duration_unit,
+                    }));
+                }
+                // Not a valid duration — treat as number + identifier
+                self.pos = unit_start;
+                let text: String = self.input[start..self.pos].iter().collect();
+                return text.parse::<i64>().map(Token::IntegerLit).map_err(|_| {
+                    LqlError::UnexpectedChar {
+                        char: '0',
+                        pos: start,
                     }
-                };
-                return Ok(Token::DurationLit(Duration {
-                    value,
-                    unit: duration_unit,
-                }));
+                });
             }
         }
         // Check for float
@@ -424,72 +762,21 @@ impl Lexer {
             }
             let unit: String = self.input[unit_start..self.pos].iter().collect();
             if let Ok(value) = word.parse::<u64>() {
-                let duration_unit = match unit.to_lowercase().as_str() {
-                    "ms" => DurationUnit::Milliseconds,
-                    "s" | "sec" | "secs" | "second" | "seconds" => DurationUnit::Seconds,
-                    "m" | "min" | "mins" | "minute" | "minutes" => DurationUnit::Minutes,
-                    "h" | "hr" | "hrs" | "hour" | "hours" => DurationUnit::Hours,
-                    "d" | "day" | "days" => DurationUnit::Days,
-                    "w" | "week" | "weeks" => DurationUnit::Weeks,
-                    _ => {
-                        // Not a duration, put unit back as ident
-                        self.pos = unit_start;
-                        return Ok(self.keyword_or_ident(word));
-                    }
-                };
-                return Ok(Token::DurationLit(Duration {
-                    value,
-                    unit: duration_unit,
-                }));
+                if let Some(duration_unit) = parse_duration_unit(&unit) {
+                    return Ok(Token::DurationLit(Duration {
+                        value,
+                        unit: duration_unit,
+                    }));
+                }
+                // Not a duration, put unit back as ident
+                self.pos = unit_start;
+                return Ok(self.keyword_or_ident(word));
             }
             // Not a number followed by unit, reset
             self.pos = unit_start;
         }
 
-        match lower.as_str() {
-            "from" => Ok(Token::From),
-            "where" => Ok(Token::Where),
-            "summarize" => Ok(Token::Summarize),
-            "by" => Ok(Token::By),
-            "sort" | "order" => Ok(Token::Sort),
-            "limit" | "take" => Ok(Token::Limit),
-            "offset" | "skip" => Ok(Token::Offset),
-            "distinct" => Ok(Token::Distinct),
-            "project" | "select" => Ok(Token::Project),
-            "extend" => Ok(Token::Extend),
-            "top" => Ok(Token::Top),
-            "timeseries" | "time_series" => Ok(Token::Timeseries),
-            "as" => Ok(Token::As),
-            "asc" | "ascending" => Ok(Token::Asc),
-            "desc" | "descending" => Ok(Token::Desc),
-            "and" => Ok(Token::And),
-            "or" => Ok(Token::Or),
-            "not" => Ok(Token::Not),
-            "in" => Ok(Token::In),
-            "between" => Ok(Token::Between),
-            "matches" | "match" => Ok(Token::Matches),
-            "contains" | "contain" => Ok(Token::Contains),
-            "has" => Ok(Token::Has),
-            "startswith" | "starts_with" => Ok(Token::StartsWith),
-            "endswith" | "ends_with" => Ok(Token::EndsWith),
-            "ago" => Ok(Token::Ago),
-            "count" => Ok(Token::Count),
-            "sum" => Ok(Token::Sum),
-            "avg" | "average" => Ok(Token::Avg),
-            "min" => Ok(Token::Min),
-            "max" => Ok(Token::Max),
-            "p50" | "median" => Ok(Token::P50),
-            "p95" => Ok(Token::P95),
-            "p99" => Ok(Token::P99),
-            "percentile" | "quantile" => Ok(Token::Percentile),
-            "dcount" | "dcountif" => Ok(Token::DCount),
-            "first" => Ok(Token::First),
-            "last" => Ok(Token::Last),
-            "true" => Ok(Token::BoolLit(true)),
-            "false" => Ok(Token::BoolLit(false)),
-            "null" | "none" => Ok(Token::NullLit),
-            _ => Ok(Token::Ident(word)),
-        }
+        Ok(lookup_word_token(&lower).unwrap_or(Token::Ident(word)))
     }
 
     fn keyword_or_ident(&self, word: String) -> Token {

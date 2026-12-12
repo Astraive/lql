@@ -49,6 +49,7 @@ fn main() {
             run_offline(command, &args[command_index + 1..], json_output)
         }
         "fields" => run_fields(json_output),
+        "manifest" => run_manifest(),
         "query" => run_query(&args[command_index + 1..], json_output),
         "connect" | "shell" => run_shell(&args[command_index + 1..]),
         _ => emit_message_error(json_output, &format!("unknown command: {}", command)),
@@ -117,6 +118,14 @@ fn run_fields(json_output: bool) {
         for field in fields {
             println!("{}", field);
         }
+    }
+}
+
+fn run_manifest() {
+    let manifest = lql::manifest::language_manifest();
+    match serde_json::to_string_pretty(&manifest) {
+        Ok(json) => println!("{}", json),
+        Err(err) => emit_message_error(true, &format!("failed to serialize manifest: {}", err)),
     }
 }
 
@@ -514,7 +523,7 @@ fn emit_diagnostics(json_output: bool, bundle: &lql::DiagnosticBundle, source: &
 }
 
 fn print_usage() {
-    println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] <query>\n  lql compile-ch [--json] <query>\n  lql check [--json] <query>\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio\n  lql fields [--json]");
+    println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] <query>\n  lql compile-ch [--json] <query>\n  lql check [--json] <query>\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio\n  lql fields [--json]\n  lql manifest [--json]");
 }
 
 #[cfg(test)]

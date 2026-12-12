@@ -196,6 +196,26 @@ fn cli_uses_canonical_schema_consistent_with_rpc_and_wasm() {
 }
 
 #[test]
+fn manifest_json_outputs_complete_compiler_metadata() {
+    let output = run(&["manifest", "--json"]);
+    assert!(output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["schema_version"], "1");
+    assert_eq!(body["comments"]["line"], "#");
+    assert!(body["comments"]["block"].is_null());
+    assert_eq!(body["parameters"]["prefix"], "$");
+    assert_eq!(body["functions"].as_array().unwrap().len(), 25);
+    assert_eq!(body["aggregates"].as_array().unwrap().len(), 12);
+    assert_eq!(body["aliases"].as_array().unwrap().len(), 16);
+    assert_eq!(body["canonical_fields"].as_array().unwrap().len(), 80);
+    assert!(body["duration_units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u == "minutes"));
+}
+
+#[test]
 fn shell_quit_exits_without_running_following_commands() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
         .args(["shell", "loza://127.0.0.1:1/events"])

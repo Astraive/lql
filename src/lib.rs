@@ -10,6 +10,7 @@ pub mod escape;
 pub mod functions;
 pub mod ir;
 pub mod lexer;
+pub mod manifest;
 pub mod parser;
 pub mod protocol;
 pub mod schema;

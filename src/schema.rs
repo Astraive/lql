@@ -4,6 +4,9 @@ use crate::escape::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+/// Bundled canonical LOZA v1 event schema JSON document.
+pub const LOZA_V1_SCHEMA_JSON: &str = include_str!("../schemas/loza-v1.json");
+
 /// Metadata for a single field in the Loza event schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldInfo {
@@ -256,8 +259,8 @@ impl Schema {
 
     /// Load the bundled revisioned LOZA schema for a target.
     pub fn loza_v1(target: crate::compiler::Target) -> Self {
-        let document: Value = serde_json::from_str(include_str!("../schemas/loza-v1.json"))
-            .expect("valid bundled LOZA schema");
+        let document: Value =
+            serde_json::from_str(LOZA_V1_SCHEMA_JSON).expect("valid bundled LOZA schema");
         let mut schema =
             Self::from_document(&document, "events").expect("valid bundled LOZA events schema");
         if matches!(target, crate::compiler::Target::ClickHouse) {

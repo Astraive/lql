@@ -132,7 +132,8 @@ impl Parser {
         self.expression_spans.push(ExprNodeSpans {
             span,
             name,
-            ..Default::default()
+            alias: None,
+            children: Vec::new(),
         });
     }
 

@@ -178,6 +178,7 @@ pub fn render_query_with_options(
         policy,
         language_version: "0.1".to_string(),
     };
+    let limits = compiler::RenderLimits::from_policy(&options.policy);
     let typed = ir::analyze_with_node_spans(
         &pipeline,
         &options,
@@ -186,7 +187,7 @@ pub fn render_query_with_options(
         &node_spans,
         synthetic_statement_index,
     )?;
-    compiler::render(&typed, target)
+    compiler::render_with_limits(&typed, target, limits)
 }
 fn prepare_pipeline(
     pipeline: &mut Pipeline,
@@ -399,35 +400,37 @@ fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String
 }
 
 fn collect_expr_parameters(expr: &Expr, used: &mut HashSet<String>) {
-    match expr {
-        Expr::Alias { expr, .. } => collect_expr_parameters(expr, used),
-        Expr::Parameter(name) => {
-            used.insert(name.clone());
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            collect_expr_parameters(left, used);
-            collect_expr_parameters(right, used);
-        }
-        Expr::UnaryOp { expr, .. } => collect_expr_parameters(expr, used),
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_expr_parameters(arg, used);
+    let mut stack = vec![expr];
+    while let Some(current) = stack.pop() {
+        match current {
+            Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => stack.push(expr),
+            Expr::Parameter(name) => {
+                used.insert(name.clone());
             }
-        }
-        Expr::InList { expr, values, .. } => {
-            collect_expr_parameters(expr, used);
-            for value in values {
-                collect_expr_parameters(value, used);
+            Expr::BinaryOp { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
             }
+            Expr::Function { args, .. } => {
+                for arg in args.iter().rev() {
+                    stack.push(arg);
+                }
+            }
+            Expr::InList { expr, values, .. } => {
+                for value in values.iter().rev() {
+                    stack.push(value);
+                }
+                stack.push(expr);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(high);
+                stack.push(low);
+                stack.push(expr);
+            }
+            Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
         }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_parameters(expr, used);
-            collect_expr_parameters(low, used);
-            collect_expr_parameters(high, used);
-        }
-        Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
     }
 }
 
@@ -436,50 +439,52 @@ fn bind_expr(
     parameters: &serde_json::Value,
     spans: &mut ParameterSpanCursor<'_>,
 ) -> Result<(), DiagnosticBundle> {
-    match expr {
-        Expr::Alias { expr, .. } => bind_expr(expr, parameters, spans)?,
-        Expr::Parameter(name) => {
-            let span = spans.next_parameter(name);
-            let Some(value) = parameters.get(name.as_str()) else {
-                return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL103",
-                    format!("missing parameter '${name}'"),
-                    Some(span),
-                )));
-            };
-            *expr = parameter_literal(name, value, span)?;
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            bind_expr(left, parameters, spans)?;
-            bind_expr(right, parameters, spans)?;
-        }
-        Expr::UnaryOp { expr, .. } => bind_expr(expr, parameters, spans)?,
-        Expr::Function { args, .. } => {
-            for arg in args {
-                bind_expr(arg, parameters, spans)?;
+    let mut stack = vec![expr];
+    while let Some(current) = stack.pop() {
+        match current {
+            Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => stack.push(expr),
+            Expr::Parameter(name) => {
+                let span = spans.next_parameter(name);
+                let Some(value) = parameters.get(name.as_str()) else {
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL103",
+                        format!("missing parameter '${name}'"),
+                        Some(span),
+                    )));
+                };
+                *current = parameter_literal(name, value, span)?;
             }
-        }
-        Expr::InList {
-            expr: value,
-            values,
-            ..
-        } => {
-            bind_expr(value, parameters, spans)?;
-            for arg in values {
-                bind_expr(arg, parameters, spans)?;
+            Expr::BinaryOp { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
             }
+            Expr::Function { args, .. } => {
+                for arg in args.iter_mut().rev() {
+                    stack.push(arg);
+                }
+            }
+            Expr::InList {
+                expr: value,
+                values,
+                ..
+            } => {
+                for arg in values.iter_mut().rev() {
+                    stack.push(arg);
+                }
+                stack.push(value);
+            }
+            Expr::Between {
+                expr: value,
+                low,
+                high,
+                ..
+            } => {
+                stack.push(high);
+                stack.push(low);
+                stack.push(value);
+            }
+            Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
         }
-        Expr::Between {
-            expr: value,
-            low,
-            high,
-            ..
-        } => {
-            bind_expr(value, parameters, spans)?;
-            bind_expr(low, parameters, spans)?;
-            bind_expr(high, parameters, spans)?;
-        }
-        Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
     }
     Ok(())
 }
@@ -564,6 +569,7 @@ pub fn compile_with_policy(
         policy,
         language_version: "0.1".to_string(),
     };
+    let limits = compiler::RenderLimits::from_policy(&options.policy);
     let typed = ir::analyze_with_node_spans(
         &pipeline,
         &options,
@@ -579,12 +585,14 @@ pub fn compile_with_policy(
             .first()
             .and_then(|diagnostic| diagnostic.primary_span),
     })?;
-    let plan = compiler::render(&typed, target).map_err(|bundle| LqlError::Compile {
-        message: bundle.to_string(),
-        span: bundle
-            .diagnostics
-            .first()
-            .and_then(|diagnostic| diagnostic.primary_span),
+    let plan = compiler::render_with_limits(&typed, target, limits).map_err(|bundle| {
+        LqlError::Compile {
+            message: bundle.to_string(),
+            span: bundle
+                .diagnostics
+                .first()
+                .and_then(|diagnostic| diagnostic.primary_span),
+        }
     })?;
     Ok(compiler::inline_parameters(&plan))
 }

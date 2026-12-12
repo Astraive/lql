@@ -23,6 +23,8 @@ fn every_catalog_builtin_renders_for_all_targets() {
         let query = match signature.name {
             "ago" => "from events | project ago(1h)".to_string(),
             "bin" => "from events | project bin(timestamp, 1h)".to_string(),
+            "isempty" => "from events | project isempty(message)".to_string(),
+            "isnotempty" => "from events | project isnotempty(message)".to_string(),
             _ => format!(
                 "from events | project {}({})",
                 signature.name,
@@ -714,14 +716,12 @@ fn distinct_projects_unique_values() {
 #[test]
 fn between_is_inclusive_and_clickhouse_parity_exists() {
     let duckdb = compile_to_duckdb("from events | where duration_ms between 100 and 200").unwrap();
-    assert!(duckdb.contains("\"duration_ms\" >= 100"));
-    assert!(duckdb.contains("\"duration_ms\" <= 200"));
+    assert!(duckdb.contains("\"duration_ms\" BETWEEN 100 AND 200"));
 
     let clickhouse =
         compile_to_clickhouse("from events | where duration_ms not between 100 and 200").unwrap();
     assert!(clickhouse.contains("NOT ("));
-    assert!(clickhouse.contains(">= 100"));
-    assert!(clickhouse.contains("<= 200"));
+    assert!(clickhouse.contains("BETWEEN 100 AND 200"));
 }
 
 #[test]
@@ -836,12 +836,13 @@ fn parameter_order_follows_generated_sql_text() {
 #[test]
 fn repeated_positional_expressions_repeat_their_bindings() {
     let empty = render_query(r#"from events | project isempty("x")"#, Target::DuckDB).unwrap();
-    assert_eq!(empty.sql.matches('?').count(), 2);
-    assert_eq!(empty.parameters.len(), 2);
-    assert_eq!(empty.parameters[0], empty.parameters[1]);
+    assert_eq!(empty.sql.matches('?').count(), 1);
+    assert_eq!(empty.parameters.len(), 1);
+    assert_eq!(empty.parameters[0].value, serde_json::json!("x"));
+    assert!(empty.sql.contains("COALESCE(?, '') = ''"));
 
     let between = render_query("from events | where 5 between 1 and 10", Target::DuckDB).unwrap();
-    assert_eq!(between.sql.matches('?').count(), 4);
+    assert_eq!(between.sql.matches('?').count(), 3);
     assert_eq!(
         between
             .parameters
@@ -851,10 +852,10 @@ fn repeated_positional_expressions_repeat_their_bindings() {
         vec![
             serde_json::json!(5),
             serde_json::json!(1),
-            serde_json::json!(5),
             serde_json::json!(10)
         ]
     );
+    assert!(between.sql.contains("(? BETWEEN ? AND ?)"));
 }
 
 #[test]

@@ -74,6 +74,18 @@ impl Default for ExprNodeSpans {
     }
 }
 
+impl Drop for ExprNodeSpans {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregateNodeSpans {
     pub span: crate::error::Span,
@@ -168,6 +180,40 @@ pub enum Expr {
         expr: Box<Expr>,
     },
     Wildcard,
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack: Vec<Expr> = Vec::new();
+        let push_children = |expr: &mut Expr, stack: &mut Vec<Expr>| match expr {
+            Expr::BinaryOp { left, right, .. } => {
+                stack.push(std::mem::replace(left.as_mut(), Expr::Wildcard));
+                stack.push(std::mem::replace(right.as_mut(), Expr::Wildcard));
+            }
+            Expr::UnaryOp { expr, .. } | Expr::Alias { expr, .. } => {
+                stack.push(std::mem::replace(expr.as_mut(), Expr::Wildcard));
+            }
+            Expr::Function { args, .. } => {
+                stack.append(args);
+            }
+            Expr::InList { expr, values, .. } => {
+                stack.push(std::mem::replace(expr.as_mut(), Expr::Wildcard));
+                stack.append(values);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(std::mem::replace(expr.as_mut(), Expr::Wildcard));
+                stack.push(std::mem::replace(low.as_mut(), Expr::Wildcard));
+                stack.push(std::mem::replace(high.as_mut(), Expr::Wildcard));
+            }
+            Expr::Column(_) | Expr::Parameter(_) | Expr::Literal(_) | Expr::Wildcard => {}
+        };
+        push_children(self, &mut stack);
+        while let Some(mut current) = stack.pop() {
+            push_children(&mut current, &mut stack);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -94,7 +94,9 @@ fn render_relation(
                                 .expect("raw mapping has a schema expression");
                             if ctx.target == Target::DuckDB {
                                 let raw_col = quote_identifier(&mapping.physical, ctx.target);
-                                format!("CASE WHEN json_valid({raw_col}) THEN {raw_expr} END")
+                                format!(
+                                    "CASE WHEN json_valid({table}.{raw_col}) THEN {raw_expr} END"
+                                )
                             } else {
                                 raw_expr.to_string()
                             }
@@ -1004,8 +1006,10 @@ mod tests {
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
         assert!(sql.contains(
-            "CASE WHEN json_valid(\"raw\") THEN json_extract_string(\"raw\", '$.message') END AS \"message\""
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\""
         ));
+        assert!(!sql.contains("\"events\".\"ts\""));
+        assert!(!sql.contains("'$.attrs'"));
     }
 
     #[test]
@@ -1033,7 +1037,40 @@ mod tests {
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
         assert!(sql.contains(
-            "CASE WHEN json_valid(\"raw\") THEN json_extract_string(\"raw\", '$.raw') END AS \"raw\""
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.raw') END AS \"raw\""
         ));
+    }
+
+    #[test]
+    fn projection_only_collector_schema_emits_no_ts_or_raw_extractions() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {"name": "timestamp", "field_type": "timestamp", "physical": {"column": "timestamp", "storage": "projection"}},
+                        {"name": "level", "field_type": "string", "physical": {"column": "level", "storage": "projection"}},
+                        {"name": "event", "field_type": "string", "physical": {"column": "event_name", "storage": "projection"}},
+                        {"name": "collector", "field_type": "string", "physical": {"column": "collector", "storage": "projection"}},
+                        {"name": "environment", "field_type": "string", "physical": {"column": "environment", "storage": "projection"}}
+                    ]
+                }
+            }
+        });
+        let schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+        let plan = crate::render_query_with_options(
+            "from events | where level = \"error\" | project timestamp, level",
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::json!({"collector": "acme", "environment": "prod"}),
+            schema,
+            crate::ir::QueryPolicy::default(),
+        )
+        .unwrap();
+
+        assert!(!plan.sql.contains("\"events\".\"ts\""));
+        assert!(!plan.sql.contains("json_extract_string"));
+        assert!(!plan.sql.contains("event_name"));
     }
 }

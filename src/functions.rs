@@ -1,4 +1,5 @@
-use crate::ast::{Duration, DurationUnit, Expr};
+use crate::ast::{AggFunction, Duration, DurationUnit, Expr};
+use crate::compiler::Target;
 use crate::error::LqlError;
 use crate::ir::ValueType;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,7 +37,31 @@ pub fn duration_to_clickhouse_interval(d: &Duration) -> String {
     }
 }
 
-/// Argument-count requirement for a shared LQL scalar function.
+/// Target dialect capability matrix for a catalog entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetSupport {
+    pub duckdb: bool,
+    pub clickhouse: bool,
+    pub postgresql: bool,
+}
+
+impl TargetSupport {
+    pub const ALL: Self = Self {
+        duckdb: true,
+        clickhouse: true,
+        postgresql: true,
+    };
+
+    pub const fn supports(self, target: Target) -> bool {
+        match target {
+            Target::DuckDB => self.duckdb,
+            Target::ClickHouse => self.clickhouse,
+            Target::PostgreSQL => self.postgresql,
+        }
+    }
+}
+
+/// Argument-count requirement for a shared LQL function or aggregate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arity {
     /// Exactly `n` arguments.
@@ -58,6 +83,88 @@ impl Arity {
     }
 }
 
+/// Declarative argument type requirement for catalog validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgType {
+    /// Any value type is accepted.
+    Any,
+    /// Requires `ValueType::Bool`.
+    Bool,
+    /// Requires a numeric type (`Int`, `Float`, or `Decimal`).
+    Numeric,
+    /// Requires `ValueType::String`.
+    String,
+    /// Requires `ValueType::Timestamp`.
+    Timestamp,
+    /// Requires `ValueType::Duration`.
+    Duration,
+    /// Requires an object, JSON, or dynamic container (`Object`, `Dynamic`, or `Json`).
+    ObjectOrDynamic,
+    /// Requires an orderable scalar (`Numeric`, `String`, `Timestamp`, `Duration`, or `Bool`).
+    Orderable,
+    /// Requires an approved date part string literal (e.g. `"hour"`, `"day"`).
+    DatePartLiteral,
+    /// Requires a numeric literal in `0..=100` (for `percentile`).
+    PercentileLiteral,
+    /// Requires a positive integer literal (`> 0`) (for `histogram` bucket count).
+    PositiveIntLiteral,
+}
+
+impl ArgType {
+    /// Check whether a resolved `ValueType` satisfies this constraint.
+    pub fn accepts_value_type(self, ty: &ValueType) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Bool => *ty == ValueType::Bool,
+            Self::Numeric | Self::PercentileLiteral => ty.is_numeric(),
+            Self::String | Self::DatePartLiteral => *ty == ValueType::String,
+            Self::Timestamp => matches!(ty, ValueType::Timestamp | ValueType::String),
+            Self::Duration => *ty == ValueType::Duration,
+            Self::ObjectOrDynamic => {
+                matches!(ty, ValueType::Object | ValueType::Dynamic | ValueType::Json)
+            }
+            Self::Orderable => {
+                ty.is_numeric()
+                    || matches!(
+                        ty,
+                        ValueType::String
+                            | ValueType::Timestamp
+                            | ValueType::Duration
+                            | ValueType::Bool
+                    )
+            }
+            Self::PositiveIntLiteral => *ty == ValueType::Int,
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Any => "any value",
+            Self::Bool => "a bool argument",
+            Self::Numeric => "a numeric argument",
+            Self::String => "a string argument",
+            Self::Timestamp => "a timestamp argument",
+            Self::Duration => "a duration argument",
+            Self::ObjectOrDynamic => "an object or dynamic argument",
+            Self::Orderable => "an orderable (non-dynamic) argument",
+            Self::DatePartLiteral => "an approved date_part string literal",
+            Self::PercentileLiteral => "a numeric percentile between 0 and 100",
+            Self::PositiveIntLiteral => "a positive integer bucket count",
+        }
+    }
+}
+
+/// Nullability contract for a catalog entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nullability {
+    /// Result is never null (e.g. `count`, `countif`, `dcount`, `is_null`, `is_not_null`).
+    Never,
+    /// Result is always nullable (e.g. `sum`, `avg`, `get`).
+    Always,
+    /// Result is nullable if any argument is nullable.
+    IfAnyArgNullable,
+}
+
 /// How the result type of a shared LQL scalar function is resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReturnType {
@@ -72,140 +179,487 @@ pub enum ReturnType {
 pub struct FunctionSignature {
     pub name: &'static str,
     pub arity: Arity,
+    pub args: &'static [ArgType],
     pub returns: ReturnType,
+    pub nullability: Nullability,
+    pub targets: TargetSupport,
+}
+
+/// Approved date_part unit names (lowercase).
+pub const APPROVED_DATE_PARTS: &[&str] = &[
+    "year", "quarter", "month", "week", "day", "hour", "minute", "second", "dow", "doy", "epoch",
+];
+
+/// Return whether `part` is an approved `date_part` unit name (case-insensitive).
+pub fn is_valid_date_part(part: &str) -> bool {
+    let lower = part.to_ascii_lowercase();
+    APPROVED_DATE_PARTS.contains(&lower.as_str())
 }
 
 /// The single source of truth for LQL scalar functions. All built-in checks,
-/// arity validation and result-type inference derive from this catalog.
+/// arity validation, argument type checks, nullability, target capabilities,
+/// and result-type inference derive from this catalog.
 pub static FUNCTION_CATALOG: &[FunctionSignature] = &[
     FunctionSignature {
         name: "ago",
         arity: Arity::Exact(1),
+        args: &[ArgType::Duration],
         returns: ReturnType::Fixed(ValueType::Timestamp),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "bin",
         arity: Arity::Exact(2),
+        args: &[ArgType::Timestamp, ArgType::Duration],
         returns: ReturnType::Fixed(ValueType::Timestamp),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "now",
         arity: Arity::Exact(0),
+        args: &[],
         returns: ReturnType::Fixed(ValueType::Timestamp),
+        nullability: Nullability::Never,
+        targets: TargetSupport::ALL,
+    },
+    FunctionSignature {
+        name: "date_part",
+        arity: Arity::Exact(2),
+        args: &[ArgType::DatePartLiteral, ArgType::Timestamp],
+        returns: ReturnType::Fixed(ValueType::Int),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
+    },
+    FunctionSignature {
+        name: "is_null",
+        arity: Arity::Exact(1),
+        args: &[ArgType::Any],
+        returns: ReturnType::Fixed(ValueType::Bool),
+        nullability: Nullability::Never,
+        targets: TargetSupport::ALL,
+    },
+    FunctionSignature {
+        name: "is_not_null",
+        arity: Arity::Exact(1),
+        args: &[ArgType::Any],
+        returns: ReturnType::Fixed(ValueType::Bool),
+        nullability: Nullability::Never,
+        targets: TargetSupport::ALL,
+    },
+    FunctionSignature {
+        name: "get",
+        arity: Arity::Exact(2),
+        args: &[ArgType::ObjectOrDynamic, ArgType::String],
+        returns: ReturnType::Fixed(ValueType::Dynamic),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "coalesce",
         arity: Arity::AtLeast(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Arg(0),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "if",
         arity: Arity::Exact(3),
+        args: &[ArgType::Any, ArgType::Any, ArgType::Any],
         returns: ReturnType::Arg(1),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "isempty",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::Bool),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "isnotempty",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::Bool),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "strlen",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::Int),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "tolower",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "toupper",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "trim",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "substring",
         arity: Arity::Exact(3),
+        args: &[ArgType::Any, ArgType::Any, ArgType::Any],
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "replace",
         arity: Arity::Exact(3),
+        args: &[ArgType::Any, ArgType::Any, ArgType::Any],
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "split",
         arity: Arity::Exact(2),
+        args: &[ArgType::Any, ArgType::Any],
         returns: ReturnType::Arg(0),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "array_length",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Arg(0),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "typeof",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "to_string",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "to_int",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::Int),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "to_float",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Fixed(ValueType::Float),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "abs",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Arg(0),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "round",
         arity: Arity::Range(1, 2),
+        args: &[ArgType::Any, ArgType::Any],
         returns: ReturnType::Arg(0),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "floor",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Arg(0),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "ceil",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Arg(0),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "log",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Arg(0),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "sqrt",
         arity: Arity::Exact(1),
+        args: &[ArgType::Any],
         returns: ReturnType::Arg(0),
+        nullability: Nullability::IfAnyArgNullable,
+        targets: TargetSupport::ALL,
     },
 ];
 
-/// Look up a built-in's signature by (case-insensitive) name.
+/// Canonical aggregate kind mapped from `AGGREGATE_CATALOG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateKind {
+    Count,
+    CountIf,
+    Sum,
+    SumIf,
+    Avg,
+    Min,
+    Max,
+    DCount,
+    P50,
+    P95,
+    P99,
+    Percentile,
+    ArgMin,
+    ArgMax,
+    First,
+    Last,
+    Histogram,
+}
+
+/// How the result type of an aggregate function is resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggregateReturnType {
+    /// Fixed output type regardless of target.
+    Fixed(ValueType),
+    /// Matches the type of argument `index` (zero based).
+    Arg(usize),
+    /// `Decimal` on PostgreSQL for `Int`/`Decimal` inputs, `Float` otherwise.
+    AvgNumeric,
+}
+
+/// One entry in the shared LQL aggregate catalog.
+#[derive(Debug, Clone)]
+pub struct AggregateSignature {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub kind: AggregateKind,
+    pub arity: Arity,
+    pub args: &'static [ArgType],
+    pub returns: AggregateReturnType,
+    pub nullability: Nullability,
+    pub targets: TargetSupport,
+}
+
+/// The single source of truth for all 14 approved LQL 0.1 aggregates
+/// (plus convenience percentile shorthands `p50`/`p95`/`p99`).
+pub static AGGREGATE_CATALOG: &[AggregateSignature] = &[
+    AggregateSignature {
+        name: "count",
+        aliases: &[],
+        kind: AggregateKind::Count,
+        arity: Arity::Range(0, 1),
+        args: &[ArgType::Any],
+        returns: AggregateReturnType::Fixed(ValueType::Int),
+        nullability: Nullability::Never,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "countif",
+        aliases: &[],
+        kind: AggregateKind::CountIf,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Bool],
+        returns: AggregateReturnType::Fixed(ValueType::Int),
+        nullability: Nullability::Never,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "sum",
+        aliases: &[],
+        kind: AggregateKind::Sum,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Numeric],
+        returns: AggregateReturnType::Arg(0),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "sumif",
+        aliases: &[],
+        kind: AggregateKind::SumIf,
+        arity: Arity::Exact(2),
+        args: &[ArgType::Numeric, ArgType::Bool],
+        returns: AggregateReturnType::Arg(0),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "avg",
+        aliases: &["average"],
+        kind: AggregateKind::Avg,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Numeric],
+        returns: AggregateReturnType::AvgNumeric,
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "min",
+        aliases: &[],
+        kind: AggregateKind::Min,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Orderable],
+        returns: AggregateReturnType::Arg(0),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "max",
+        aliases: &[],
+        kind: AggregateKind::Max,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Orderable],
+        returns: AggregateReturnType::Arg(0),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "dcount",
+        aliases: &[],
+        kind: AggregateKind::DCount,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Any],
+        returns: AggregateReturnType::Fixed(ValueType::Int),
+        nullability: Nullability::Never,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "p50",
+        aliases: &["median"],
+        kind: AggregateKind::P50,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Numeric],
+        returns: AggregateReturnType::Fixed(ValueType::Float),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "p95",
+        aliases: &[],
+        kind: AggregateKind::P95,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Numeric],
+        returns: AggregateReturnType::Fixed(ValueType::Float),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "p99",
+        aliases: &[],
+        kind: AggregateKind::P99,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Numeric],
+        returns: AggregateReturnType::Fixed(ValueType::Float),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "percentile",
+        aliases: &["quantile"],
+        kind: AggregateKind::Percentile,
+        arity: Arity::Exact(2),
+        args: &[ArgType::Numeric, ArgType::PercentileLiteral],
+        returns: AggregateReturnType::Fixed(ValueType::Float),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "arg_min",
+        aliases: &[],
+        kind: AggregateKind::ArgMin,
+        arity: Arity::Exact(2),
+        args: &[ArgType::Any, ArgType::Orderable],
+        returns: AggregateReturnType::Arg(0),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "arg_max",
+        aliases: &[],
+        kind: AggregateKind::ArgMax,
+        arity: Arity::Exact(2),
+        args: &[ArgType::Any, ArgType::Orderable],
+        returns: AggregateReturnType::Arg(0),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "first",
+        aliases: &[],
+        kind: AggregateKind::First,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Any],
+        returns: AggregateReturnType::Arg(0),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "last",
+        aliases: &[],
+        kind: AggregateKind::Last,
+        arity: Arity::Exact(1),
+        args: &[ArgType::Any],
+        returns: AggregateReturnType::Arg(0),
+        nullability: Nullability::Always,
+        targets: TargetSupport::ALL,
+    },
+    AggregateSignature {
+        name: "histogram",
+        aliases: &[],
+        kind: AggregateKind::Histogram,
+        arity: Arity::Range(1, 2),
+        args: &[ArgType::Numeric, ArgType::PositiveIntLiteral],
+        returns: AggregateReturnType::Fixed(ValueType::Array),
+        nullability: Nullability::Always,
+        targets: TargetSupport {
+            duckdb: true,
+            clickhouse: true,
+            postgresql: false,
+        },
+    },
+];
+
+/// Look up a built-in scalar function's signature by (case-insensitive) name.
 pub fn function_signature(name: &str) -> Option<&'static FunctionSignature> {
     let lower = name.to_ascii_lowercase();
     FUNCTION_CATALOG
@@ -218,12 +672,47 @@ pub fn is_builtin_function(name: &str) -> bool {
     function_signature(name).is_some()
 }
 
+/// Look up a built-in aggregate's signature by (case-insensitive) name or alias.
+pub fn aggregate_signature(name: &str) -> Option<&'static AggregateSignature> {
+    let lower = name.to_ascii_lowercase();
+    AGGREGATE_CATALOG
+        .iter()
+        .find(|signature| signature.name == lower || signature.aliases.contains(&lower.as_str()))
+}
+
+/// Look up an aggregate's catalog signature from its AST `AggFunction` variant.
+pub fn aggregate_signature_by_function(func: &AggFunction) -> Option<&'static AggregateSignature> {
+    let kind = match func {
+        AggFunction::Count => AggregateKind::Count,
+        AggFunction::CountIf => AggregateKind::CountIf,
+        AggFunction::Sum => AggregateKind::Sum,
+        AggFunction::SumIf => AggregateKind::SumIf,
+        AggFunction::Avg => AggregateKind::Avg,
+        AggFunction::Min => AggregateKind::Min,
+        AggFunction::Max => AggregateKind::Max,
+        AggFunction::DCount => AggregateKind::DCount,
+        AggFunction::P50 => AggregateKind::P50,
+        AggFunction::P95 => AggregateKind::P95,
+        AggFunction::P99 => AggregateKind::P99,
+        AggFunction::Percentile(_) => AggregateKind::Percentile,
+        AggFunction::ArgMin => AggregateKind::ArgMin,
+        AggFunction::ArgMax => AggregateKind::ArgMax,
+        AggFunction::First => AggregateKind::First,
+        AggFunction::Last => AggregateKind::Last,
+        AggFunction::Histogram => AggregateKind::Histogram,
+        AggFunction::Unknown(_) => return None,
+    };
+    AGGREGATE_CATALOG
+        .iter()
+        .find(|signature| signature.kind == kind)
+}
+
+/// Return whether a name is an approved LQL aggregate function.
+pub fn is_builtin_aggregate(name: &str) -> bool {
+    aggregate_signature(name).is_some()
+}
+
 /// Validate the argument count for a shared LQL scalar function.
-///
-/// Adding a built-in now requires a single catalog entry, so validation sites
-/// can no longer disagree about which functions exist or how many arguments
-/// they accept. An unknown name is reported as an error so callers cannot
-/// silently skip validation.
 pub fn validate_function_arity(name: &str, args: &[Expr]) -> Result<(), LqlError> {
     match function_signature(name) {
         Some(signature) if signature.arity.accepts(args.len()) => Ok(()),
@@ -237,6 +726,25 @@ pub fn validate_function_arity(name: &str, args: &[Expr]) -> Result<(), LqlError
         }),
         None => Err(LqlError::Compile {
             message: format!("unknown function '{}'", name),
+            span: None,
+        }),
+    }
+}
+
+/// Validate the argument count for a shared LQL aggregate function.
+pub fn validate_aggregate_arity(name: &str, args: &[Expr]) -> Result<(), LqlError> {
+    match aggregate_signature(name) {
+        Some(signature) if signature.arity.accepts(args.len()) => Ok(()),
+        Some(signature) => Err(LqlError::Compile {
+            message: format!(
+                "{}() requires a valid argument count; received {}",
+                signature.name,
+                args.len()
+            ),
+            span: None,
+        }),
+        None => Err(LqlError::Compile {
+            message: format!("unknown aggregate function '{}'", name),
             span: None,
         }),
     }
@@ -327,5 +835,55 @@ mod tests {
         }
         assert!(!is_builtin_function("definitely_not_a_builtin"));
         assert!(validate_function_arity("definitely_not_a_builtin", &[]).is_err());
+    }
+
+    #[test]
+    fn aggregate_catalog_contains_all_approved_aggregates_and_excludes_dcountif() {
+        let approved = [
+            "count",
+            "countif",
+            "sum",
+            "sumif",
+            "avg",
+            "min",
+            "max",
+            "dcount",
+            "percentile",
+            "arg_min",
+            "arg_max",
+            "first",
+            "last",
+            "histogram",
+        ];
+        for name in approved {
+            let sig = aggregate_signature(name)
+                .unwrap_or_else(|| panic!("missing approved aggregate '{name}'"));
+            assert_eq!(sig.name, name);
+            assert!(is_builtin_aggregate(&name.to_ascii_uppercase()));
+        }
+        assert!(aggregate_signature("dcountif").is_none());
+        assert!(!is_builtin_aggregate("dcountif"));
+        assert!(!is_builtin_function("dcountif"));
+
+        let hist = aggregate_signature("histogram").unwrap();
+        assert!(hist.targets.supports(Target::DuckDB));
+        assert!(hist.targets.supports(Target::ClickHouse));
+        assert!(!hist.targets.supports(Target::PostgreSQL));
+    }
+
+    #[test]
+    fn scalar_catalog_includes_new_helpers_and_date_part_validation() {
+        for name in ["is_null", "is_not_null", "date_part", "get"] {
+            assert!(
+                function_signature(name).is_some(),
+                "missing approved scalar helper '{name}'"
+            );
+        }
+        for part in APPROVED_DATE_PARTS {
+            assert!(is_valid_date_part(part));
+            assert!(is_valid_date_part(&part.to_ascii_uppercase()));
+        }
+        assert!(!is_valid_date_part("century"));
+        assert!(!is_valid_date_part(""));
     }
 }

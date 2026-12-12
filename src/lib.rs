@@ -18,12 +18,15 @@ pub mod validate;
 use crate::ast::Literal;
 use std::collections::HashSet;
 
-pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline, Statement};
+pub use ast::{
+    AggExpr, Expr, ExtendAssignment, NullsOrder, ParsedPipeline, Pipeline, RenameAssignment,
+    SortKey, Source, SpannedParsedPipeline, Statement,
+};
 pub use compiler::{BoundValue, CompiledQuery, Target};
 pub use error::{Diagnostic, DiagnosticBundle, LqlError, Severity, Span};
 pub use ir::{
-    analyze, AnalysisOptions, QueryPolicy, RelationNode, TypedColumn, TypedExpr, TypedPipeline,
-    ValueType,
+    analyze, AnalysisOptions, QueryPolicy, RelationNode, TypedAssignment, TypedColumn, TypedExpr,
+    TypedPipeline, TypedSortKey, ValueType,
 };
 pub use schema::Schema;
 
@@ -326,7 +329,7 @@ fn bind_pipeline(
             Statement::Where(expr) => bind_expr(expr, parameters, &mut span_cursor)?,
             Statement::Summarize { aggregations, by } => {
                 for aggregation in aggregations {
-                    if let Some(expr) = &mut aggregation.arg {
+                    for expr in &mut aggregation.args {
                         bind_expr(expr, parameters, &mut span_cursor)?;
                     }
                 }
@@ -336,8 +339,8 @@ fn bind_pipeline(
             }
             Statement::Sort { field, .. } => bind_expr(field, parameters, &mut span_cursor)?,
             Statement::SortBy { keys } => {
-                for (field, _) in keys {
-                    bind_expr(field, parameters, &mut span_cursor)?;
+                for key in keys {
+                    bind_expr(&mut key.field, parameters, &mut span_cursor)?;
                 }
             }
             Statement::Distinct(exprs) | Statement::Project(exprs) => {
@@ -345,13 +348,20 @@ fn bind_pipeline(
                     bind_expr(expr, parameters, &mut span_cursor)?;
                 }
             }
-            Statement::Extend { expr, .. } => bind_expr(expr, parameters, &mut span_cursor)?,
+            Statement::Extend { assignments } => {
+                for assignment in assignments {
+                    bind_expr(&mut assignment.expr, parameters, &mut span_cursor)?;
+                }
+            }
+            Statement::Let { expr, .. } => bind_expr(expr, parameters, &mut span_cursor)?,
             Statement::Top { by, .. } => {
                 for expr in by {
                     bind_expr(expr, parameters, &mut span_cursor)?;
                 }
             }
             Statement::From(_)
+            | Statement::ProjectAway(_)
+            | Statement::ProjectRename(_)
             | Statement::Limit(_)
             | Statement::Offset(_)
             | Statement::Timeseries { .. } => {}
@@ -366,13 +376,13 @@ fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String
             collect_expr_parameters(expr, used)
         }
         Statement::SortBy { keys } => {
-            for (expr, _) in keys {
-                collect_expr_parameters(expr, used);
+            for key in keys {
+                collect_expr_parameters(&key.field, used);
             }
         }
         Statement::Summarize { aggregations, by } => {
             for aggregation in aggregations {
-                if let Some(expr) = &aggregation.arg {
+                for expr in &aggregation.args {
                     collect_expr_parameters(expr, used);
                 }
             }
@@ -385,13 +395,20 @@ fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String
                 collect_expr_parameters(expr, used);
             }
         }
-        Statement::Extend { expr, .. } => collect_expr_parameters(expr, used),
+        Statement::Extend { assignments } => {
+            for assignment in assignments {
+                collect_expr_parameters(&assignment.expr, used);
+            }
+        }
+        Statement::Let { expr, .. } => collect_expr_parameters(expr, used),
         Statement::Top { by, .. } => {
             for expr in by {
                 collect_expr_parameters(expr, used);
             }
         }
         Statement::From(_)
+        | Statement::ProjectAway(_)
+        | Statement::ProjectRename(_)
         | Statement::Limit(_)
         | Statement::Offset(_)
         | Statement::Timeseries { .. } => {}

@@ -78,7 +78,7 @@ impl Default for ExprNodeSpans {
 pub struct AggregateNodeSpans {
     pub span: crate::error::Span,
     pub function: crate::error::Span,
-    pub argument: Option<ExprNodeSpans>,
+    pub arguments: Vec<ExprNodeSpans>,
     pub alias: Option<crate::error::Span>,
 }
 
@@ -87,10 +87,30 @@ impl Default for AggregateNodeSpans {
         Self {
             span: crate::error::Span::empty(0),
             function: crate::error::Span::empty(0),
-            argument: None,
+            arguments: Vec::new(),
             alias: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortKey {
+    pub field: Expr,
+    pub order: Order,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nulls: Option<NullsOrder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtendAssignment {
+    pub name: String,
+    pub expr: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenameAssignment {
+    pub new_name: String,
+    pub old_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,15 +124,22 @@ pub enum Statement {
     Sort {
         field: Expr,
         order: Order,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nulls: Option<NullsOrder>,
     },
     SortBy {
-        keys: Vec<(Expr, Order)>,
+        keys: Vec<SortKey>,
     },
     Limit(usize),
     Offset(usize),
     Distinct(Vec<Expr>),
     Project(Vec<Expr>),
+    ProjectAway(Vec<String>),
+    ProjectRename(Vec<RenameAssignment>),
     Extend {
+        assignments: Vec<ExtendAssignment>,
+    },
+    Let {
         name: String,
         expr: Expr,
     },
@@ -239,18 +266,26 @@ pub enum Order {
     Desc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NullsOrder {
+    First,
+    Last,
+}
+
 /// An aggregation expression used in `summarize`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AggExpr {
     pub function: AggFunction,
-    pub arg: Option<Expr>,
+    pub args: Vec<Expr>,
     pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AggFunction {
     Count,
+    CountIf,
     Sum,
+    SumIf,
     Avg,
     Min,
     Max,
@@ -259,8 +294,12 @@ pub enum AggFunction {
     P99,
     Percentile(f64),
     DCount,
+    ArgMin,
+    ArgMax,
     First,
     Last,
+    Histogram,
+    Unknown(String),
 }
 
 impl Duration {
@@ -293,6 +332,15 @@ impl std::fmt::Display for Order {
         match self {
             Order::Asc => write!(f, "ASC"),
             Order::Desc => write!(f, "DESC"),
+        }
+    }
+}
+
+impl std::fmt::Display for NullsOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NullsOrder::First => write!(f, "NULLS FIRST"),
+            NullsOrder::Last => write!(f, "NULLS LAST"),
         }
     }
 }

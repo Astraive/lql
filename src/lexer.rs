@@ -27,6 +27,7 @@ pub enum Token {
     Distinct,
     Project,
     Extend,
+    Let,
     Top,
     Timeseries,
     As,
@@ -45,36 +46,24 @@ pub enum Token {
     EndsWith,
     Matches,
     Ago,
-    // Aggregation functions
-    Count,
-    Sum,
-    Avg,
-    Min,
-    Max,
-    P50,
-    P95,
-    P99,
-    Percentile,
-    DCount,
-    First,
-    Last,
 
     // Operators
-    Eq,      // =
-    Neq,     // !=
-    Gt,      // >
-    Lt,      // <
-    Gte,     // >=
-    Lte,     // <=
-    Plus,    // +
-    Minus,   // -
-    Star,    // *
-    Slash,   // /
-    Percent, // %
-    LParen,  // (
-    RParen,  // )
-    Comma,   // ,
-    Dot,     // .
+    Eq,        // =
+    Neq,       // !=
+    Gt,        // >
+    Lt,        // <
+    Gte,       // >=
+    Lte,       // <=
+    Plus,      // +
+    Minus,     // -
+    Star,      // *
+    Slash,     // /
+    Percent,   // %
+    LParen,    // (
+    RParen,    // )
+    Comma,     // ,
+    Dot,       // .
+    Semicolon, // ;
 
     // Pipe
     Pipe, // |
@@ -203,6 +192,10 @@ impl Lexer {
                 }
                 '.' => {
                     tokens.push(Token::Dot);
+                    self.pos += 1;
+                }
+                ';' => {
+                    tokens.push(Token::Semicolon);
                     self.pos += 1;
                 }
                 '+' => {
@@ -457,6 +450,7 @@ impl Lexer {
             "distinct" => Ok(Token::Distinct),
             "project" | "select" => Ok(Token::Project),
             "extend" => Ok(Token::Extend),
+            "let" => Ok(Token::Let),
             "top" => Ok(Token::Top),
             "timeseries" | "time_series" => Ok(Token::Timeseries),
             "as" => Ok(Token::As),
@@ -473,18 +467,6 @@ impl Lexer {
             "startswith" | "starts_with" => Ok(Token::StartsWith),
             "endswith" | "ends_with" => Ok(Token::EndsWith),
             "ago" => Ok(Token::Ago),
-            "count" => Ok(Token::Count),
-            "sum" => Ok(Token::Sum),
-            "avg" | "average" => Ok(Token::Avg),
-            "min" => Ok(Token::Min),
-            "max" => Ok(Token::Max),
-            "p50" | "median" => Ok(Token::P50),
-            "p95" => Ok(Token::P95),
-            "p99" => Ok(Token::P99),
-            "percentile" | "quantile" => Ok(Token::Percentile),
-            "dcount" | "dcountif" => Ok(Token::DCount),
-            "first" => Ok(Token::First),
-            "last" => Ok(Token::Last),
             "true" => Ok(Token::BoolLit(true)),
             "false" => Ok(Token::BoolLit(false)),
             "null" | "none" => Ok(Token::NullLit),

@@ -259,7 +259,11 @@ fn schema_for_query(query: &str, document: &Value, target: Target) -> Result<Sch
         return Ok(default());
     }
     let pipeline = crate::parse_diagnostics(query).map_err(|error| error.to_string())?;
-    let Some(crate::Statement::From(source)) = pipeline.statements.first() else {
+    let Some(crate::Statement::From(source)) = pipeline
+        .statements
+        .iter()
+        .find(|statement| !matches!(statement, crate::Statement::Let { .. }))
+    else {
         return Err("query must start with a source".to_string());
     };
     let source_name = match source {

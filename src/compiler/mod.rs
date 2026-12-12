@@ -126,26 +126,42 @@ fn render_relation(
         }
         RelationNode::Extend {
             input,
-            name,
-            expr,
+            assignments,
             columns,
         } => {
             let inner = render_relation(input, ctx)?;
             let is_wildcard_projection = input.preserves_wildcard_output();
-            if is_wildcard_projection && !input.columns().iter().any(|column| column.name == *name)
-            {
+            let replaces_existing = assignments.iter().any(|assignment| {
+                input
+                    .columns()
+                    .iter()
+                    .any(|column| column.name == assignment.name)
+            });
+            if is_wildcard_projection && !replaces_existing {
+                let extra = assignments
+                    .iter()
+                    .map(|assignment| {
+                        Ok(format!(
+                            "{} AS {}",
+                            render_expr(&assignment.expr, ctx, "q")?,
+                            quote_identifier(&assignment.name, ctx.target)
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
                 return Ok(format!(
-                    "SELECT q.*, {} AS {} FROM ({}) AS q",
-                    render_expr(expr, ctx, "q")?,
-                    quote_identifier(name, ctx.target),
+                    "SELECT q.*, {} FROM ({}) AS q",
+                    extra.join(", "),
                     inner
                 ));
             }
             let values = columns
                 .iter()
                 .map(|column| {
-                    let value = if column.name == *name {
-                        render_expr(expr, ctx, "q")?
+                    let value = if let Some(assignment) = assignments
+                        .iter()
+                        .find(|assignment| assignment.name == column.name)
+                    {
+                        render_expr(&assignment.expr, ctx, "q")?
                     } else {
                         format!("q.{}", quote_identifier(&column.name, ctx.target))
                     };
@@ -170,6 +186,48 @@ fn render_relation(
             let input_column_count = input.columns().len();
             let inner = render_relation(input, ctx)?;
             let values = render_projection_values(expressions, input_column_count, columns, ctx)?;
+            Ok(format!(
+                "SELECT {} FROM ({}) AS q",
+                values.join(", "),
+                inner
+            ))
+        }
+        RelationNode::ProjectAway { input, columns, .. } => {
+            let inner = render_relation(input, ctx)?;
+            let values = columns
+                .iter()
+                .map(|column| {
+                    let quoted = quote_identifier(&column.name, ctx.target);
+                    format!("q.{} AS {}", quoted, quoted)
+                })
+                .collect::<Vec<_>>();
+            Ok(format!(
+                "SELECT {} FROM ({}) AS q",
+                values.join(", "),
+                inner
+            ))
+        }
+        RelationNode::ProjectRename {
+            input,
+            renames,
+            columns,
+        } => {
+            let inner = render_relation(input, ctx)?;
+            let values = columns
+                .iter()
+                .map(|column| {
+                    let source_name = renames
+                        .iter()
+                        .find(|(new_name, _)| *new_name == column.name)
+                        .map(|(_, old_name)| old_name.as_str())
+                        .unwrap_or(column.name.as_str());
+                    format!(
+                        "q.{} AS {}",
+                        quote_identifier(source_name, ctx.target),
+                        quote_identifier(&column.name, ctx.target)
+                    )
+                })
+                .collect::<Vec<_>>();
             Ok(format!(
                 "SELECT {} FROM ({}) AS q",
                 values.join(", "),
@@ -223,7 +281,13 @@ fn render_relation(
             let inner = render_relation(input, ctx)?;
             let values = keys
                 .iter()
-                .map(|(expr, order)| Ok(format!("{} {}", render_expr(expr, ctx, "q")?, order)))
+                .map(|key| {
+                    let rendered = render_expr(&key.expr, ctx, "q")?;
+                    Ok(match key.nulls {
+                        Some(nulls) => format!("{} {} {}", rendered, key.order, nulls),
+                        None => format!("{} {}", rendered, key.order),
+                    })
+                })
                 .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
             Ok(format!(
                 "SELECT * FROM ({}) AS q ORDER BY {}",
@@ -231,6 +295,7 @@ fn render_relation(
                 values.join(", ")
             ))
         }
+        RelationNode::Let { input, .. } => render_relation(input, ctx),
         RelationNode::Limit { input, count, .. } => {
             let inner = render_relation(input, ctx)?;
             let placeholder = bind(ctx, ValueType::Int, json!(*count));
@@ -280,28 +345,57 @@ fn render_aggregate(
     ctx: &mut RenderContext,
     alias: &str,
 ) -> Result<String, DiagnosticBundle> {
-    let arg = agg
-        .arg
-        .as_ref()
+    if let AggFunction::Unknown(name) = &agg.function {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL101",
+            format!("unknown aggregate '{}'", name),
+            Some(agg.span),
+        )));
+    }
+    if matches!(agg.function, AggFunction::Histogram) && ctx.target == Target::PostgreSQL {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL202",
+            format!(
+                "aggregate 'histogram' is not supported for target '{}'",
+                ctx.target.canonical_name()
+            ),
+            Some(agg.span),
+        )));
+    }
+    let rendered_args = agg
+        .args
+        .iter()
         .map(|e| render_expr(e, ctx, alias))
-        .transpose()?;
-    let function = match (&agg.function, arg) {
-        (AggFunction::Count, None) => "COUNT(*)".to_string(),
-        (AggFunction::Count, Some(value)) => format!("COUNT({})", value),
-        (AggFunction::DCount, Some(value)) => format!("COUNT(DISTINCT {})", value),
-        (AggFunction::Sum, Some(value)) => format!("SUM({})", value),
-        (AggFunction::Avg, Some(value)) => format!("AVG({})", value),
-        (AggFunction::Min, Some(value)) => format!("MIN({})", value),
-        (AggFunction::Max, Some(value)) => format!("MAX({})", value),
+        .collect::<Result<Vec<_>, _>>()?;
+    let function = match (&agg.function, rendered_args.as_slice()) {
+        (AggFunction::Count, []) => "COUNT(*)".to_string(),
+        (AggFunction::Count, [value]) => format!("COUNT({})", value),
+        (AggFunction::CountIf, [predicate]) => match ctx.target {
+            Target::DuckDB | Target::PostgreSQL => {
+                format!("COUNT(*) FILTER (WHERE {})", predicate)
+            }
+            Target::ClickHouse => format!("countIf({})", predicate),
+        },
+        (AggFunction::DCount, [value]) => format!("COUNT(DISTINCT {})", value),
+        (AggFunction::Sum, [value]) => format!("SUM({})", value),
+        (AggFunction::SumIf, [value, predicate]) => match ctx.target {
+            Target::DuckDB | Target::PostgreSQL => {
+                format!("SUM({}) FILTER (WHERE {})", value, predicate)
+            }
+            Target::ClickHouse => format!("sumIf({}, {})", value, predicate),
+        },
+        (AggFunction::Avg, [value]) => format!("AVG({})", value),
+        (AggFunction::Min, [value]) => format!("MIN({})", value),
+        (AggFunction::Max, [value]) => format!("MAX({})", value),
         // FIRST_VALUE/LAST_VALUE are window functions that require an OVER()
         // clause and are invalid in an aggregate (GROUP BY) context. Emit
         // dialect-appropriate aggregate functions instead.
-        (AggFunction::First, Some(value)) => match ctx.target {
+        (AggFunction::First, [value]) => match ctx.target {
             Target::DuckDB => format!("FIRST({})", value),
             Target::ClickHouse => format!("any({})", value),
             Target::PostgreSQL => format!("(array_agg({}))[1]", value),
         },
-        (AggFunction::Last, Some(value)) => match ctx.target {
+        (AggFunction::Last, [value]) => match ctx.target {
             Target::DuckDB => format!("LAST({})", value),
             Target::ClickHouse => format!("anyLast({})", value),
             Target::PostgreSQL => {
@@ -311,13 +405,46 @@ fn render_aggregate(
                 )
             }
         },
-        (func, Some(value)) => {
+        (AggFunction::ArgMin, [value, ordering]) => match ctx.target {
+            Target::DuckDB => format!("arg_min({}, {})", value, ordering),
+            Target::ClickHouse => format!("argMin({}, {})", value, ordering),
+            Target::PostgreSQL => format!(
+                "(array_agg({} ORDER BY {} ASC NULLS LAST) FILTER (WHERE {} IS NOT NULL))[1]",
+                value, ordering, ordering
+            ),
+        },
+        (AggFunction::ArgMax, [value, ordering]) => match ctx.target {
+            Target::DuckDB => format!("arg_max({}, {})", value, ordering),
+            Target::ClickHouse => format!("argMax({}, {})", value, ordering),
+            Target::PostgreSQL => format!(
+                "(array_agg({} ORDER BY {} DESC NULLS LAST) FILTER (WHERE {} IS NOT NULL))[1]",
+                value, ordering, ordering
+            ),
+        },
+        (AggFunction::Histogram, [value]) => match ctx.target {
+            Target::DuckDB => format!("histogram({})", value),
+            Target::ClickHouse => {
+                let default_buckets = bind(ctx, ValueType::Int, json!(10));
+                format!("histogram({})({})", default_buckets, value)
+            }
+            Target::PostgreSQL => unreachable!("histogram rejected for postgresql above"),
+        },
+        (AggFunction::Histogram, [value, buckets]) => match ctx.target {
+            Target::DuckDB => format!(
+                "histogram({}, equi_width_bins(MIN({}), MAX({}), {}))",
+                value, value, value, buckets
+            ),
+            Target::ClickHouse => format!("histogram({})({})", buckets, value),
+            Target::PostgreSQL => unreachable!("histogram rejected for postgresql above"),
+        },
+        (func @ (AggFunction::P50 | AggFunction::P95 | AggFunction::P99), [value])
+        | (func @ AggFunction::Percentile(_), [value] | [value, _]) => {
             let pct = match func {
                 AggFunction::P50 => 0.5,
                 AggFunction::P95 => 0.95,
                 AggFunction::P99 => 0.99,
                 AggFunction::Percentile(p) => *p / 100.0,
-                _ => 0.5,
+                _ => unreachable!(),
             };
             let placeholder = bind(ctx, ValueType::Float, json!(pct));
             match ctx.target {
@@ -329,11 +456,11 @@ fn render_aggregate(
                 ),
             }
         }
-        (_, None) => {
+        _ => {
             return Err(DiagnosticBundle::one(Diagnostic::error(
                 "LQL201",
-                "aggregate requires an argument",
-                Some(Span::empty(0)),
+                "aggregate has invalid arguments",
+                Some(agg.span),
             )))
         }
     };
@@ -483,6 +610,40 @@ fn render_expr(
                     Some(expr.span),
                 )));
             }
+            if lower == "date_part" && ctx.target == Target::ClickHouse {
+                let part = match &args[0] {
+                    Expr::Literal(Literal::String(part)) => part.to_ascii_lowercase(),
+                    _ => {
+                        return Err(DiagnosticBundle::one(Diagnostic::error(
+                            "LQL102",
+                            "date_part requires a string literal part name",
+                            Some(expr.span),
+                        )));
+                    }
+                };
+                let ts = render_expr(&typed_child(&args[1]), ctx, alias)?;
+                let ch_fn = match part.as_str() {
+                    "year" => "toYear",
+                    "quarter" => "toQuarter",
+                    "month" => "toMonth",
+                    "week" => "toISOWeek",
+                    "day" => "toDayOfMonth",
+                    "hour" => "toHour",
+                    "minute" => "toMinute",
+                    "second" => "toSecond",
+                    "dow" => "toDayOfWeek",
+                    "doy" => "toDayOfYear",
+                    "epoch" => "toUnixTimestamp",
+                    _ => {
+                        return Err(DiagnosticBundle::one(Diagnostic::error(
+                            "LQL102",
+                            format!("unsupported date_part '{}'", part),
+                            Some(expr.span),
+                        )));
+                    }
+                };
+                return Ok(format!("{}({})", ch_fn, ts));
+            }
             let values = args
                 .iter()
                 .map(|a| render_expr(&typed_child(a), ctx, alias))
@@ -553,6 +714,20 @@ fn render_expr(
                 "now" => "NOW()".to_string(),
                 "isempty" => format!("({} IS NULL OR {} = '')", values[0], values[0]),
                 "isnotempty" => format!("({} IS NOT NULL AND {} != '')", values[0], values[0]),
+                "is_null" => format!("({} IS NULL)", values[0]),
+                "is_not_null" => format!("({} IS NOT NULL)", values[0]),
+                "date_part" => match ctx.target {
+                    Target::DuckDB => format!("date_part({}, {})", values[0], values[1]),
+                    Target::PostgreSQL => {
+                        format!("CAST(date_part({}, {}) AS BIGINT)", values[0], values[1])
+                    }
+                    Target::ClickHouse => unreachable!("clickhouse date_part handled above"),
+                },
+                "get" => match ctx.target {
+                    Target::DuckDB => format!("json_extract({}, {})", values[0], values[1]),
+                    Target::ClickHouse => format!("JSONExtractRaw({}, {})", values[0], values[1]),
+                    Target::PostgreSQL => format!("({}::jsonb -> {})", values[0], values[1]),
+                },
                 "array_length" => match ctx.target {
                     Target::DuckDB => format!("ARRAY_LENGTH({})", values[0]),
                     Target::ClickHouse => format!("length({})", values[0]),

@@ -782,7 +782,7 @@ impl Parser {
 
     fn parse_primary_inner(&mut self) -> Result<Expr, LqlError> {
         if self.pos >= self.tokens.len() {
-            return Err(LqlError::UnexpectedEof);
+            return Err(self.unexpected("expression"));
         }
         let start = self.pos;
         let expr_start = self.expression_spans.len();
@@ -884,7 +884,7 @@ impl Parser {
                 return Ok(expr);
             }
             Token::Count | Token::Sum | Token::Avg | Token::Min | Token::Max => {
-                let name = format!("{:?}", self.current()).to_lowercase();
+                let name = self.current().to_string();
                 self.advance();
                 if self.check(&Token::LParen) {
                     self.advance();
@@ -1011,21 +1011,27 @@ impl Parser {
         }
     }
 
+    fn eof_span(&self) -> Option<Span> {
+        self.token_spans.as_ref().map(|spans| {
+            spans
+                .last()
+                .map(|span| Span::empty(span.end))
+                .unwrap_or_else(|| Span::empty(0))
+        })
+    }
+
     fn unexpected(&self, expected: &str) -> LqlError {
         if self.pos >= self.tokens.len() {
-            return LqlError::UnexpectedEof;
+            return LqlError::UnexpectedEof {
+                span: self.eof_span(),
+            };
         }
         let token = self.current().clone();
-        let pos = self
-            .token_spans
-            .as_ref()
-            .and_then(|spans| spans.get(self.pos))
-            .map(|span| span.start)
-            .unwrap_or(self.pos);
+        let span = self.token_span(self.pos);
         LqlError::UnexpectedToken {
             token: format!("{}", token),
             expected: expected.to_string(),
-            pos,
+            span,
         }
     }
 }

@@ -1588,3 +1588,182 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     assert!(lql::parse_with_max_depth(shallow, 3).is_err());
     assert!(lql::parse_with_max_depth(shallow, 10).is_ok());
 }
+
+fn find_scan_node(node: &lql::RelationNode) -> &lql::RelationNode {
+    match node {
+        lql::RelationNode::Scan { .. } => node,
+        lql::RelationNode::Filter { input, .. }
+        | lql::RelationNode::Extend { input, .. }
+        | lql::RelationNode::Project { input, .. }
+        | lql::RelationNode::Aggregate { input, .. }
+        | lql::RelationNode::Distinct { input, .. }
+        | lql::RelationNode::Sort { input, .. }
+        | lql::RelationNode::Limit { input, .. }
+        | lql::RelationNode::Offset { input, .. }
+        | lql::RelationNode::TimeSeries { input, .. } => find_scan_node(input),
+    }
+}
+
+#[test]
+fn scan_prunes_unreferenced_raw_fields_for_narrowing_queries() {
+    let query = r#"from events | where deployment.environment = "prod" | project event_id"#;
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let options = match target {
+            Target::DuckDB => lql::AnalysisOptions::duckdb(),
+            Target::ClickHouse => lql::AnalysisOptions::clickhouse(),
+            Target::PostgreSQL => lql::AnalysisOptions::postgres(),
+        };
+        let typed = lql::analyze_source(query, &options).expect("analyze");
+        let lql::RelationNode::Scan {
+            columns,
+            physical_columns,
+            ..
+        } = find_scan_node(&typed.root)
+        else {
+            unreachable!()
+        };
+        let mut names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["deployment.environment", "event_id"]);
+        let mut phys_names: Vec<&str> = physical_columns
+            .iter()
+            .map(|p| p.logical.as_str())
+            .collect();
+        phys_names.sort();
+        assert_eq!(phys_names, vec!["deployment.environment", "event_id"]);
+
+        let plan = render_query(query, target).expect("render");
+        assert!(plan.sql.contains("deployment.environment"), "{}", plan.sql);
+        assert!(plan.sql.contains("event_id"), "{}", plan.sql);
+        assert!(!plan.sql.contains("delivery_attempts"), "{}", plan.sql);
+        assert!(!plan.sql.contains("error.retriable"), "{}", plan.sql);
+        assert!(!plan.sql.contains("checkpoints"), "{}", plan.sql);
+    }
+}
+
+#[test]
+fn scan_retains_all_columns_for_wildcard_and_non_narrowing_queries() {
+    let full_count = Schema::default_for(Target::DuckDB).columns.len();
+    for query in [
+        r#"from events | where deployment.environment = "prod""#,
+        r#"from events | where deployment.environment = "prod" | limit 10"#,
+        r#"from events | project *"#,
+        r#"from events | distinct *"#,
+        r#"from events | extend extra = delivery_attempts + 1"#,
+    ] {
+        let typed = lql::analyze_source(query, &lql::AnalysisOptions::duckdb()).expect("analyze");
+        let lql::RelationNode::Scan { columns, .. } = find_scan_node(&typed.root) else {
+            unreachable!()
+        };
+        assert!(
+            columns.len() >= full_count,
+            "query {query} should retain all schema columns, got {}",
+            columns.len()
+        );
+    }
+}
+
+#[test]
+fn scan_pruning_tracks_extend_summarize_distinct_and_timeseries() {
+    // Extend + Project
+    let typed = lql::analyze_source(
+        "from events | extend attempts_plus = delivery_attempts + 1 | project event_id, attempts_plus",
+        &lql::AnalysisOptions::duckdb(),
+    )
+    .expect("analyze extend+project");
+    let lql::RelationNode::Scan { columns, .. } = find_scan_node(&typed.root) else {
+        unreachable!()
+    };
+    let mut names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["delivery_attempts", "event_id"]);
+
+    // Unused extend is not scanned
+    let typed = lql::analyze_source(
+        "from events | extend unused = message | project event_id",
+        &lql::AnalysisOptions::duckdb(),
+    )
+    .expect("analyze unused extend");
+    let lql::RelationNode::Scan { columns, .. } = find_scan_node(&typed.root) else {
+        unreachable!()
+    };
+    assert_eq!(
+        columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["event_id"]
+    );
+
+    // Summarize
+    let typed = lql::analyze_source(
+        "from events | summarize avg(delivery_attempts) by deployment.environment",
+        &lql::AnalysisOptions::clickhouse(),
+    )
+    .expect("analyze summarize");
+    let lql::RelationNode::Scan { columns, .. } = find_scan_node(&typed.root) else {
+        unreachable!()
+    };
+    let mut names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["delivery_attempts", "deployment.environment"]);
+
+    // TimeSeries only needs timestamp
+    let typed = lql::analyze_source(
+        "from events | timeseries 5m",
+        &lql::AnalysisOptions::postgres(),
+    )
+    .expect("analyze timeseries");
+    let lql::RelationNode::Scan { columns, .. } = find_scan_node(&typed.root) else {
+        unreachable!()
+    };
+    assert_eq!(
+        columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["timestamp"]
+    );
+}
+
+#[test]
+fn raw_nested_typed_and_null_queries_compile_across_all_targets() {
+    // 1. Nested string raw field
+    let q_nested = r#"from events | where deployment.environment = "prod" | project event_id"#;
+    assert!(compile_to_duckdb(q_nested).unwrap().contains(
+        "json_extract_string(\"raw\", '$.deployment.environment') AS \"deployment.environment\""
+    ));
+    assert!(compile_to_clickhouse(q_nested)
+        .unwrap()
+        .contains("JSONExtract(`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`"));
+    assert!(compile_to_postgres(q_nested).unwrap().contains(
+        "(\"raw\"::jsonb -> 'deployment' ->> 'environment') AS \"deployment.environment\""
+    ));
+
+    // 2. Numeric raw field
+    let q_int = "from events | where delivery_attempts > 1 | project event_id";
+    assert!(compile_to_duckdb(q_int)
+        .unwrap()
+        .contains("TRY_CAST(json_extract_string(\"raw\", '$.delivery_attempts') AS BIGINT) AS \"delivery_attempts\""));
+    assert!(compile_to_clickhouse(q_int).unwrap().contains(
+        "JSONExtract(`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
+    ));
+    assert!(compile_to_postgres(q_int)
+        .unwrap()
+        .contains("CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"raw\"::jsonb ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\""));
+
+    // 3. Boolean nested raw field
+    let q_bool = "from events | where error.retriable = true | project event_id";
+    assert!(compile_to_duckdb(q_bool)
+        .unwrap()
+        .contains("TRY_CAST(json_extract_string(\"raw\", '$.error.retriable') AS BOOLEAN) AS \"error.retriable\""));
+    assert!(compile_to_clickhouse(q_bool).unwrap().contains(
+        "JSONExtract(`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
+    ));
+    assert!(compile_to_postgres(q_bool)
+        .unwrap()
+        .contains("CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\""));
+
+    // 4. Null check on ClickHouse uses Nullable(String) extraction + IS NULL
+    let q_null = "from events | where environment = null | project event_id";
+    let ch_null = compile_to_clickhouse(q_null).unwrap();
+    assert!(
+        ch_null.contains("JSONExtract(`raw`, 'environment', 'Nullable(String)') AS `environment`"),
+        "{ch_null}"
+    );
+    assert!(ch_null.contains("IS NULL"), "{ch_null}");
+}

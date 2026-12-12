@@ -194,13 +194,22 @@ fn render_relation(
             input,
             aggregations,
             groups,
-            ..
+            columns,
         } => {
             let inner = render_relation(input, ctx)?;
-            let mut values = groups
-                .iter()
-                .map(|expr| render_expr(expr, ctx, "q"))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut values = Vec::with_capacity(groups.len() + aggregations.len());
+            let mut group_aliases = Vec::with_capacity(groups.len());
+            for (index, expr) in groups.iter().enumerate() {
+                let rendered = render_expr(expr, ctx, "q")?;
+                let alias_name = columns
+                    .get(index)
+                    .map(|column| column.name.as_str())
+                    .or(expr.symbol.as_deref())
+                    .unwrap_or("group");
+                let quoted_alias = quote_identifier(alias_name, ctx.target);
+                values.push(format!("{} AS {}", rendered, quoted_alias));
+                group_aliases.push(quoted_alias);
+            }
             values.extend(
                 aggregations
                     .iter()
@@ -210,7 +219,7 @@ fn render_relation(
             let mut sql = format!("SELECT {} FROM ({}) AS q", values.join(", "), inner);
             if !groups.is_empty() {
                 let group_values = match ctx.target {
-                    Target::ClickHouse => values[..groups.len()].to_vec(),
+                    Target::ClickHouse => group_aliases,
                     Target::DuckDB | Target::PostgreSQL => (1..=groups.len())
                         .map(|ordinal| ordinal.to_string())
                         .collect(),
@@ -242,10 +251,16 @@ fn render_relation(
         RelationNode::Offset { input, count, .. } => {
             let inner = render_relation(input, ctx)?;
             let placeholder = bind(ctx, ValueType::Int, json!(*count));
-            Ok(format!(
-                "SELECT * FROM ({}) AS q OFFSET {}",
-                inner, placeholder
-            ))
+            match ctx.target {
+                Target::ClickHouse => Ok(format!(
+                    "SELECT * FROM ({}) AS q OFFSET {} ROWS",
+                    inner, placeholder
+                )),
+                Target::DuckDB | Target::PostgreSQL => Ok(format!(
+                    "SELECT * FROM ({}) AS q OFFSET {}",
+                    inner, placeholder
+                )),
+            }
         }
         RelationNode::TimeSeries {
             input, interval, ..
@@ -264,11 +279,11 @@ fn render_relation(
                 }
             };
             let group_by = match ctx.target {
-                Target::ClickHouse => bucket.as_str(),
+                Target::ClickHouse => "\"timestamp\"",
                 Target::DuckDB | Target::PostgreSQL => "1",
             };
             Ok(format!(
-                "SELECT {} AS \"timestamp\", COUNT(*) AS \"count\" FROM ({}) AS q GROUP BY {}",
+                "SELECT {} AS \"timestamp\", COUNT(*) AS \"count\" FROM ({}) AS q GROUP BY {} ORDER BY \"timestamp\" ASC",
                 bucket, inner, group_by
             ))
         }
@@ -389,12 +404,15 @@ fn render_expr(
                 BinOp::StartsWith => match ctx.target {
                     Target::DuckDB => format!("starts_with({}, {})", left_value, right_value),
                     Target::ClickHouse => format!("startsWith({}, {})", left_value, right_value),
-                    Target::PostgreSQL => format!("{} LIKE ({} || '%')", left_value, right_value),
+                    Target::PostgreSQL => format!("starts_with({}, {})", left_value, right_value),
                 },
                 BinOp::EndsWith => match ctx.target {
                     Target::DuckDB => format!("ends_with({}, {})", left_value, right_value),
                     Target::ClickHouse => format!("endsWith({}, {})", left_value, right_value),
-                    Target::PostgreSQL => format!("{} LIKE ('%' || {})", left_value, right_value),
+                    Target::PostgreSQL => format!(
+                        r"{} LIKE ('%' || replace(replace(replace({}, '\', '\\'), '%', '\%'), '_', '\_')) ESCAPE '\'",
+                        left_value, right_value
+                    ),
                 },
                 BinOp::Matches | BinOp::NotMatches => match ctx.target {
                     Target::DuckDB => format!(
@@ -428,6 +446,14 @@ fn render_expr(
                         right_value
                     ),
                 },
+                BinOp::Div if ctx.target == Target::PostgreSQL => format!(
+                    "CAST({} AS double precision) / CAST({} AS double precision)",
+                    left_value, right_value
+                ),
+                BinOp::Mod if ctx.target == Target::PostgreSQL => format!(
+                    "MOD(CAST({} AS numeric), CAST({} AS numeric))",
+                    left_value, right_value
+                ),
                 _ => format!("{} {} {}", left_value, op, right_value),
             };
             Ok(format!("({})", rendered))
@@ -495,14 +521,17 @@ fn render_expr(
                 "ago" => format!("NOW() - {}", values[0]),
                 "tolower" => format!("LOWER({})", values[0]),
                 "toupper" => format!("UPPER({})", values[0]),
-                "strlen" => format!("LENGTH({})", values[0]),
+                "strlen" => match ctx.target {
+                    Target::ClickHouse => format!("lengthUTF8({})", values[0]),
+                    Target::DuckDB | Target::PostgreSQL => format!("LENGTH({})", values[0]),
+                },
                 "trim" => format!("TRIM({})", values[0]),
                 "substring" => match ctx.target {
                     Target::DuckDB => {
                         format!("SUBSTRING({}, {}, {})", values[0], values[1], values[2])
                     }
                     Target::ClickHouse => {
-                        format!("substring({}, {}, {})", values[0], values[1], values[2])
+                        format!("substringUTF8({}, {}, {})", values[0], values[1], values[2])
                     }
                     Target::PostgreSQL => {
                         format!("SUBSTRING({}, {}, {})", values[0], values[1], values[2])
@@ -540,7 +569,12 @@ fn render_expr(
                     Target::PostgreSQL => format!("CAST({} AS DOUBLE PRECISION)", values[0]),
                 },
                 "abs" => format!("ABS({})", values[0]),
-                "round" => format!("ROUND({})", values.join(", ")),
+                "round" => match (ctx.target, values.as_slice()) {
+                    (Target::PostgreSQL, [value, digits]) => {
+                        format!("ROUND(CAST({value} AS numeric), CAST({digits} AS integer))")
+                    }
+                    _ => format!("ROUND({})", values.join(", ")),
+                },
                 "floor" => format!("FLOOR({})", values[0]),
                 "ceil" => format!("CEIL({})", values[0]),
                 "sqrt" => format!("SQRT({})", values[0]),

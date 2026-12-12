@@ -957,18 +957,12 @@ fn numeric_binary_type(
     op: &BinOp,
     left: &ValueType,
     right: &ValueType,
-    target: Target,
+    _target: Target,
 ) -> ValueType {
-    if left == &ValueType::Float || right == &ValueType::Float {
+    if matches!(op, BinOp::Div) || left == &ValueType::Float || right == &ValueType::Float {
         ValueType::Float
     } else if left == &ValueType::Decimal || right == &ValueType::Decimal {
-        if matches!(op, BinOp::Div) && target != Target::PostgreSQL {
-            ValueType::Float
-        } else {
-            ValueType::Decimal
-        }
-    } else if matches!(op, BinOp::Div) && target != Target::PostgreSQL {
-        ValueType::Float
+        ValueType::Decimal
     } else {
         ValueType::Int
     }
@@ -1511,7 +1505,16 @@ mod policy_tests {
                 &ValueType::Int,
                 Target::PostgreSQL
             ),
-            ValueType::Decimal
+            ValueType::Float
+        );
+        assert_eq!(
+            numeric_binary_type(
+                &BinOp::Div,
+                &ValueType::Int,
+                &ValueType::Int,
+                Target::PostgreSQL
+            ),
+            ValueType::Float
         );
         assert_eq!(
             numeric_binary_type(

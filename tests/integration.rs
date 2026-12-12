@@ -144,11 +144,7 @@ fn averages_report_target_and_input_aware_types() {
             );
         }
     }
-    for (target, expected_type) in [
-        (Target::DuckDB, ValueType::Float),
-        (Target::ClickHouse, ValueType::Float),
-        (Target::PostgreSQL, ValueType::Decimal),
-    ] {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
         let plan = lql::render_query_with_options(
             "from events | summarize avg(status_code / status_code)",
             target,
@@ -158,7 +154,7 @@ fn averages_report_target_and_input_aware_types() {
             QueryPolicy::default(),
         )
         .unwrap();
-        assert_eq!(plan.output_schema[0].field_type, expected_type);
+        assert_eq!(plan.output_schema[0].field_type, ValueType::Float);
     }
 }
 
@@ -507,7 +503,7 @@ fn clickhouse_grouping_uses_expressions_not_ordinals() {
     )
     .unwrap();
     assert!(
-        ordinary.sql.contains("GROUP BY q.`service`, q.`level`"),
+        ordinary.sql.contains("GROUP BY `service`, `level`"),
         "{}",
         ordinary.sql
     );
@@ -517,10 +513,11 @@ fn clickhouse_grouping_uses_expressions_not_ordinals() {
     assert!(
         timeseries
             .sql
-            .contains("GROUP BY toStartOfInterval(q.\"timestamp\", toIntervalMinute("),
+            .contains("GROUP BY \"timestamp\" ORDER BY \"timestamp\" ASC"),
         "{}",
         timeseries.sql
     );
+    assert_eq!(timeseries.parameters.len(), 1, "{}", timeseries.sql);
     assert!(!timeseries.sql.contains("GROUP BY 1"), "{}", timeseries.sql);
 }
 
@@ -807,7 +804,12 @@ fn strlen_returns_integer_and_supports_arithmetic_and_comparisons() {
     for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
         let alone = render_query("from events | project strlen(service)", target).unwrap();
         assert_eq!(alone.output_schema[0].field_type, ValueType::Int);
-        assert!(alone.sql.contains("LENGTH(") || alone.sql.contains("length("));
+        match target {
+            Target::ClickHouse => assert!(alone.sql.contains("lengthUTF8("), "{}", alone.sql),
+            Target::DuckDB | Target::PostgreSQL => {
+                assert!(alone.sql.contains("LENGTH("), "{}", alone.sql)
+            }
+        }
 
         let arithmetic = render_query(
             "from events | extend size = strlen(service) + 1 | project size",
@@ -1143,20 +1145,24 @@ fn division_types_and_sql_match_backend_semantics() {
     let postgres_int_division =
         render_query("from events | project 5 / 2", Target::PostgreSQL).unwrap();
     assert!(
-        postgres_int_division.sql.contains("($1 / $2)"),
-        "PostgreSQL integer division must retain native truncating `/`: {}",
+        postgres_int_division
+            .sql
+            .contains("(CAST($1 AS double precision) / CAST($2 AS double precision))"),
+        "PostgreSQL integer division must emit floating-point division for cross-target parity: {}",
         postgres_int_division.sql
     );
     assert_eq!(
         postgres_int_division.output_schema[0].field_type,
-        ValueType::Int
+        ValueType::Float
     );
 
     let postgres_mixed_division =
         render_query("from events | project 5 / 2.0", Target::PostgreSQL).unwrap();
     assert!(
-        postgres_mixed_division.sql.contains("($1 / $2)"),
-        "mixed numeric division should use PostgreSQL's native floating `/`: {}",
+        postgres_mixed_division
+            .sql
+            .contains("(CAST($1 AS double precision) / CAST($2 AS double precision))"),
+        "mixed numeric division should emit floating-point division on PostgreSQL: {}",
         postgres_mixed_division.sql
     );
     assert_eq!(
@@ -1164,11 +1170,25 @@ fn division_types_and_sql_match_backend_semantics() {
         ValueType::Float
     );
 
-    for target in [Target::DuckDB, Target::ClickHouse] {
-        let plan = render_query("from events | project 5 / 2", target).unwrap();
-        assert_eq!(plan.output_schema[0].field_type, ValueType::Float);
-        assert!(!plan.sql.contains("CAST("), "{target:?}: {}", plan.sql);
-    }
+    let duckdb_div = render_query("from events | project 5 / 2", Target::DuckDB).unwrap();
+    assert_eq!(duckdb_div.output_schema[0].field_type, ValueType::Float);
+    assert!(
+        duckdb_div
+            .sql
+            .starts_with(r#"SELECT (? / ?) AS "expression" FROM"#),
+        "DuckDB: {}",
+        duckdb_div.sql
+    );
+
+    let clickhouse_div = render_query("from events | project 5 / 2", Target::ClickHouse).unwrap();
+    assert_eq!(clickhouse_div.output_schema[0].field_type, ValueType::Float);
+    assert!(
+        clickhouse_div
+            .sql
+            .starts_with("SELECT ({p0:Int64} / {p1:Int64}) AS `expression` FROM"),
+        "ClickHouse: {}",
+        clickhouse_div.sql
+    );
 }
 
 // ── Policy-aware compatibility compile path (MASS-1001) ────────────────────

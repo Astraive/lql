@@ -311,11 +311,80 @@ impl Schema {
             return quote_identifier(column, target);
         }
         let column = quote_identifier(column, target);
-        let field = escape_string_literal(field, target);
+        let field_type = self
+            .columns
+            .get(field)
+            .map(|info| &info.field_type)
+            .unwrap_or(&FieldType::String);
+        let segments: Vec<String> = field
+            .split('.')
+            .map(|segment| escape_string_literal(segment, target))
+            .collect();
+
         match target {
-            Target::DuckDB => format!("json_extract_string({column}, '$.{field}')"),
-            Target::ClickHouse => format!("JSONExtractString({column}, '{field}')"),
-            Target::PostgreSQL => format!("({column}::jsonb ->> '{field}')"),
+            Target::DuckDB => {
+                let path = segments.join(".");
+                match field_type {
+                    FieldType::String => format!("json_extract_string({column}, '$.{path}')"),
+                    FieldType::Integer | FieldType::Duration => {
+                        format!("CAST(json_extract({column}, '$.{path}') AS BIGINT)")
+                    }
+                    FieldType::Float => {
+                        format!("CAST(json_extract({column}, '$.{path}') AS DOUBLE)")
+                    }
+                    FieldType::Decimal => {
+                        format!("CAST(json_extract({column}, '$.{path}') AS DECIMAL(38, 10))")
+                    }
+                    FieldType::Boolean => {
+                        format!("CAST(json_extract({column}, '$.{path}') AS BOOLEAN)")
+                    }
+                    FieldType::Timestamp => {
+                        format!("CAST(json_extract_string({column}, '$.{path}') AS TIMESTAMP)")
+                    }
+                    FieldType::Object | FieldType::Array | FieldType::Any => {
+                        format!("json_extract({column}, '$.{path}')")
+                    }
+                }
+            }
+            Target::ClickHouse => {
+                let path_args = segments
+                    .iter()
+                    .map(|segment| format!("'{segment}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                match field_type {
+                    FieldType::String => format!("JSONExtractString({column}, {path_args})"),
+                    FieldType::Integer | FieldType::Duration => {
+                        format!("JSONExtract({column}, {path_args}, 'Nullable(Int64)')")
+                    }
+                    FieldType::Float | FieldType::Decimal => {
+                        format!("JSONExtract({column}, {path_args}, 'Nullable(Float64)')")
+                    }
+                    FieldType::Boolean => {
+                        format!("JSONExtract({column}, {path_args}, 'Nullable(Bool)')")
+                    }
+                    FieldType::Timestamp => format!(
+                        "parseDateTime64BestEffortOrNull(JSONExtractString({column}, {path_args}), 3)"
+                    ),
+                    FieldType::Object | FieldType::Array | FieldType::Any => {
+                        format!("JSONExtractRaw({column}, {path_args})")
+                    }
+                }
+            }
+            Target::PostgreSQL => {
+                let text_expr = postgres_jsonb_path(&column, &segments, true);
+                match field_type {
+                    FieldType::String => text_expr,
+                    FieldType::Integer | FieldType::Duration => format!("({text_expr}::bigint)"),
+                    FieldType::Float => format!("({text_expr}::double precision)"),
+                    FieldType::Decimal => format!("({text_expr}::numeric)"),
+                    FieldType::Boolean => format!("({text_expr}::boolean)"),
+                    FieldType::Timestamp => format!("({text_expr}::timestamptz)"),
+                    FieldType::Object | FieldType::Array | FieldType::Any => {
+                        postgres_jsonb_path(&column, &segments, false)
+                    }
+                }
+            }
         }
     }
 
@@ -323,6 +392,20 @@ impl Schema {
     pub fn field_names(&self) -> Vec<&str> {
         self.columns.keys().map(|s| s.as_str()).collect()
     }
+}
+
+fn postgres_jsonb_path(column: &str, segments: &[String], as_text: bool) -> String {
+    let mut expr = format!("{column}::jsonb");
+    let last_index = segments.len().saturating_sub(1);
+    for (index, segment) in segments.iter().enumerate() {
+        let operator = if as_text && index == last_index {
+            "->>"
+        } else {
+            "->"
+        };
+        expr.push_str(&format!(" {operator} '{segment}'"));
+    }
+    format!("({expr})")
 }
 
 fn parse_field_type(name: &str) -> Result<FieldType, String> {
@@ -609,6 +692,76 @@ mod sql_injection_regression_tests {
         assert_eq!(
             schema.column_expr("error.code", crate::compiler::Target::DuckDB),
             "json_extract_string(\"payload\", '$.error.code')"
+        );
+        assert_eq!(
+            schema.column_expr("error.code", crate::compiler::Target::ClickHouse),
+            "JSONExtractString(`payload`, 'error', 'code')"
+        );
+        assert_eq!(
+            schema.column_expr("error.code", crate::compiler::Target::PostgreSQL),
+            "(\"payload\"::jsonb -> 'error' ->> 'code')"
+        );
+    }
+
+    #[test]
+    fn column_expr_escapes_dotted_injection_payloads_per_segment() {
+        let schema = Schema::duckdb_default();
+        let payload = "a.b' OR '1'='1";
+        assert_eq!(
+            schema.column_expr(payload, crate::compiler::Target::DuckDB),
+            r#"json_extract_string("raw", '$.a.b'' OR ''1''=''1')"#
+        );
+        assert_eq!(
+            schema.column_expr(payload, crate::compiler::Target::ClickHouse),
+            r"JSONExtractString(`raw`, 'a', 'b\' OR \'1\'=\'1')"
+        );
+        assert_eq!(
+            schema.column_expr(payload, crate::compiler::Target::PostgreSQL),
+            r#"("raw"::jsonb -> 'a' ->> 'b'' OR ''1''=''1')"#
+        );
+    }
+
+    #[test]
+    fn column_expr_emits_typed_extraction_for_non_string_fields() {
+        let schema = Schema::loza_v1(crate::compiler::Target::DuckDB);
+        assert_eq!(
+            schema.column_expr("delivery_attempts", crate::compiler::Target::DuckDB),
+            "CAST(json_extract(\"raw\", '$.delivery_attempts') AS BIGINT)"
+        );
+        assert_eq!(
+            schema.column_expr("delivery_attempts", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`raw`, 'delivery_attempts', 'Nullable(Int64)')"
+        );
+        assert_eq!(
+            schema.column_expr("delivery_attempts", crate::compiler::Target::PostgreSQL),
+            "((\"raw\"::jsonb ->> 'delivery_attempts')::bigint)"
+        );
+
+        assert_eq!(
+            schema.column_expr("error.retriable", crate::compiler::Target::DuckDB),
+            "CAST(json_extract(\"raw\", '$.error.retriable') AS BOOLEAN)"
+        );
+        assert_eq!(
+            schema.column_expr("error.retriable", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`raw`, 'error', 'retriable', 'Nullable(Bool)')"
+        );
+        assert_eq!(
+            schema.column_expr("error.retriable", crate::compiler::Target::PostgreSQL),
+            "((\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean)"
+        );
+
+        // Structured and dynamic fields must not be silently stringified.
+        assert_eq!(
+            schema.column_expr("attrs", crate::compiler::Target::DuckDB),
+            "json_extract(\"raw\", '$.attrs')"
+        );
+        assert_eq!(
+            schema.column_expr("attrs", crate::compiler::Target::ClickHouse),
+            "JSONExtractRaw(`raw`, 'attrs')"
+        );
+        assert_eq!(
+            schema.column_expr("attrs", crate::compiler::Target::PostgreSQL),
+            "(\"raw\"::jsonb -> 'attrs')"
         );
     }
 }

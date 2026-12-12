@@ -207,10 +207,9 @@ pub static FUNCTION_CATALOG: &[FunctionSignature] = &[
 
 /// Look up a built-in's signature by (case-insensitive) name.
 pub fn function_signature(name: &str) -> Option<&'static FunctionSignature> {
-    let lower = name.to_ascii_lowercase();
     FUNCTION_CATALOG
         .iter()
-        .find(|signature| signature.name == lower)
+        .find(|signature| signature.name.eq_ignore_ascii_case(name))
 }
 
 /// Return whether a function is part of the shared LQL scalar catalog.

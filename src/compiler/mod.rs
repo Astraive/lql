@@ -4,10 +4,14 @@ pub mod duckdb;
 use crate::ast::{AggFunction, BinOp, Expr, Literal, UnaryOp};
 use crate::error::{Diagnostic, DiagnosticBundle, Span};
 use crate::escape::quote_identifier;
-use crate::functions::{is_builtin_function, validate_function_arity};
-use crate::ir::{RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline, ValueType};
+use crate::functions::function_signature;
+use crate::ir::{
+    PhysicalColumn, RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline,
+    ValueType,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 /// Target database dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,12 +85,17 @@ fn render_relation(
                 .iter()
                 .any(|mapping| mapping.logical != mapping.physical || mapping.storage == "raw")
             {
+                let mut physical_by_logical: HashMap<&str, &PhysicalColumn> =
+                    HashMap::with_capacity(physical_columns.len());
+                for mapping in physical_columns {
+                    physical_by_logical
+                        .entry(mapping.logical.as_str())
+                        .or_insert(mapping);
+                }
                 let values = columns
                     .iter()
                     .map(|column| {
-                        let mapping = physical_columns
-                            .iter()
-                            .find(|mapping| mapping.logical == column.name);
+                        let mapping = physical_by_logical.get(column.name.as_str()).copied();
                         let expression = match mapping {
                             Some(mapping) if mapping.storage == "raw" => mapping
                                 .expression
@@ -349,18 +358,36 @@ fn render_expr(
     ctx: &mut RenderContext,
     alias: &str,
 ) -> Result<String, DiagnosticBundle> {
-    match &expr.expr {
-        Expr::Alias { expr, .. } => render_expr(&typed_child(expr), ctx, alias),
+    render_expr_ref(&expr.expr, &expr.field_type, expr.span, ctx, alias)
+}
+
+fn render_expr_ref(
+    expr: &Expr,
+    field_type: &ValueType,
+    span: Span,
+    ctx: &mut RenderContext,
+    alias: &str,
+) -> Result<String, DiagnosticBundle> {
+    match expr {
+        Expr::Alias { expr, .. } => {
+            render_expr_ref(expr, &inferred_child_type(expr), Span::empty(0), ctx, alias)
+        }
         Expr::Column(name) => Ok(if name == "*" {
             "*".to_string()
         } else {
             format!("{}.{}", alias, quote_identifier(name, ctx.target))
         }),
         Expr::Parameter(_) => Ok(bind(ctx, ValueType::Dynamic, Value::Null)),
-        Expr::Literal(lit) => Ok(render_literal(lit, &expr.field_type, ctx)),
+        Expr::Literal(lit) => Ok(render_literal(lit, field_type, ctx)),
         Expr::Wildcard => Ok("*".to_string()),
         Expr::UnaryOp { op, expr: inner } => {
-            let value = render_expr(&typed_child(inner), ctx, alias)?;
+            let value = render_expr_ref(
+                inner,
+                &inferred_child_type(inner),
+                Span::empty(0),
+                ctx,
+                alias,
+            )?;
             Ok(match op {
                 UnaryOp::Not => format!("NOT ({})", value),
                 UnaryOp::Neg => format!("-({})", value),
@@ -369,15 +396,28 @@ fn render_expr(
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
                 let value = if is_null_expr(left) { right } else { left };
-                let rendered = render_expr(&typed_child(value), ctx, alias)?;
+                let rendered = render_expr_ref(
+                    value,
+                    &inferred_child_type(value),
+                    Span::empty(0),
+                    ctx,
+                    alias,
+                )?;
                 return Ok(format!(
                     "({} IS {}NULL)",
                     rendered,
                     if matches!(op, BinOp::Neq) { "NOT " } else { "" }
                 ));
             }
-            let left_value = render_expr(&typed_child(left), ctx, alias)?;
-            let right_value = render_expr(&typed_child(right), ctx, alias)?;
+            let left_value =
+                render_expr_ref(left, &inferred_child_type(left), Span::empty(0), ctx, alias)?;
+            let right_value = render_expr_ref(
+                right,
+                &inferred_child_type(right),
+                Span::empty(0),
+                ctx,
+                alias,
+            )?;
             let rendered = match op {
                 BinOp::Contains | BinOp::Has => match ctx.target {
                     Target::DuckDB => format!("contains({}, {})", left_value, right_value),
@@ -437,10 +477,16 @@ fn render_expr(
             values,
             negated,
         } => {
-            let left = render_expr(&typed_child(value), ctx, alias)?;
+            let left = render_expr_ref(
+                value,
+                &inferred_child_type(value),
+                Span::empty(0),
+                ctx,
+                alias,
+            )?;
             let values = values
                 .iter()
-                .map(|v| render_expr(&typed_child(v), ctx, alias))
+                .map(|v| render_expr_ref(v, &inferred_child_type(v), Span::empty(0), ctx, alias))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(format!(
                 "{} {}IN ({})",
@@ -455,9 +501,16 @@ fn render_expr(
             high,
             negated,
         } => {
-            let value = render_expr(&typed_child(value), ctx, alias)?;
-            let low = render_expr(&typed_child(low), ctx, alias)?;
-            let high = render_expr(&typed_child(high), ctx, alias)?;
+            let value = render_expr_ref(
+                value,
+                &inferred_child_type(value),
+                Span::empty(0),
+                ctx,
+                alias,
+            )?;
+            let low = render_expr_ref(low, &inferred_child_type(low), Span::empty(0), ctx, alias)?;
+            let high =
+                render_expr_ref(high, &inferred_child_type(high), Span::empty(0), ctx, alias)?;
             Ok(format!(
                 "{}({} >= {} AND {} <= {})",
                 if *negated { "NOT " } else { "" },
@@ -468,26 +521,33 @@ fn render_expr(
             ))
         }
         Expr::Function { name, args } => {
-            let lower = name.to_ascii_lowercase();
-            if !is_builtin_function(&lower) {
+            let Some(signature) = function_signature(name) else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL101",
                     format!("unknown function '{}'", name),
-                    Some(expr.span),
+                    Some(span),
                 )));
-            }
-            if let Err(error) = validate_function_arity(&lower, args) {
+            };
+            if !signature.arity.accepts(args.len()) {
+                let error = crate::error::LqlError::Compile {
+                    message: format!(
+                        "{}() requires a valid argument count; received {}",
+                        signature.name,
+                        args.len()
+                    ),
+                    span: None,
+                };
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL104",
                     error.to_string(),
-                    Some(expr.span),
+                    Some(span),
                 )));
             }
             let values = args
                 .iter()
-                .map(|a| render_expr(&typed_child(a), ctx, alias))
+                .map(|a| render_expr_ref(a, &inferred_child_type(a), Span::empty(0), ctx, alias))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(match lower.as_str() {
+            Ok(match signature.name {
                 "if" => format!(
                     "CASE WHEN {} THEN {} ELSE {} END",
                     values[0], values[1], values[2]
@@ -576,7 +636,7 @@ fn render_expr(
                     return Err(DiagnosticBundle::one(Diagnostic::error(
                         "LQL101",
                         format!("function '{}' cannot be rendered for this target", name),
-                        Some(expr.span),
+                        Some(span),
                     )));
                 }
             })
@@ -617,23 +677,17 @@ fn render_projection_values(
     Ok(values)
 }
 
-fn typed_child(expr: &Expr) -> TypedExpr {
-    TypedExpr {
-        expr: expr.clone(),
-        field_type: match expr {
-            Expr::Literal(Literal::String(_)) => ValueType::String,
-            Expr::Literal(Literal::Timestamp(_)) => ValueType::Timestamp,
-            Expr::Literal(Literal::Dynamic(_)) => ValueType::Dynamic,
-            Expr::Literal(Literal::Integer(_)) => ValueType::Int,
-            Expr::Literal(Literal::Float(_)) => ValueType::Float,
-            Expr::Literal(Literal::Bool(_)) => ValueType::Bool,
-            Expr::Literal(Literal::Duration(_)) => ValueType::Duration,
-            Expr::Literal(Literal::Null) => ValueType::Unknown,
-            _ => ValueType::Unknown,
-        },
-        nullable: true,
-        symbol: None,
-        span: Span::empty(0),
+fn inferred_child_type(expr: &Expr) -> ValueType {
+    match expr {
+        Expr::Literal(Literal::String(_)) => ValueType::String,
+        Expr::Literal(Literal::Timestamp(_)) => ValueType::Timestamp,
+        Expr::Literal(Literal::Dynamic(_)) => ValueType::Dynamic,
+        Expr::Literal(Literal::Integer(_)) => ValueType::Int,
+        Expr::Literal(Literal::Float(_)) => ValueType::Float,
+        Expr::Literal(Literal::Bool(_)) => ValueType::Bool,
+        Expr::Literal(Literal::Duration(_)) => ValueType::Duration,
+        Expr::Literal(Literal::Null) => ValueType::Unknown,
+        _ => ValueType::Unknown,
     }
 }
 fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> String {
@@ -803,17 +857,21 @@ pub fn compile_with_policy(
     schema: &crate::schema::Schema,
     policy: crate::ir::QueryPolicy,
 ) -> Result<String, crate::error::LqlError> {
-    let options = crate::ir::AnalysisOptions {
-        schema: schema.clone(),
+    let typed = crate::ir::analyze_borrowed(
+        pipeline,
+        schema,
         target,
-        policy,
-        language_version: "0.1".to_string(),
-    };
-    let typed =
-        crate::ir::analyze(pipeline, &options).map_err(|d| crate::error::LqlError::Compile {
-            message: d.to_string(),
-            span: d.diagnostics.first().and_then(|d| d.primary_span),
-        })?;
+        &policy,
+        "0.1",
+        "",
+        &[],
+        None,
+        None,
+    )
+    .map_err(|d| crate::error::LqlError::Compile {
+        message: d.to_string(),
+        span: d.diagnostics.first().and_then(|d| d.primary_span),
+    })?;
     let plan = render(&typed, target).map_err(|d| crate::error::LqlError::Compile {
         message: d.to_string(),
         span: d.diagnostics.first().and_then(|d| d.primary_span),

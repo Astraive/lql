@@ -4,6 +4,7 @@ use crate::error::{Diagnostic, DiagnosticBundle, Span};
 use crate::schema::{FieldType, Schema};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -71,55 +72,55 @@ pub struct TypedExpr {
 pub enum RelationNode {
     Scan {
         source: String,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
         physical_columns: Vec<PhysicalColumn>,
     },
     Filter {
         input: Box<RelationNode>,
         predicate: TypedExpr,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
     },
     Extend {
         input: Box<RelationNode>,
         name: String,
         expr: TypedExpr,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
     },
     Project {
         input: Box<RelationNode>,
         expressions: Vec<TypedExpr>,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
     },
     Aggregate {
         input: Box<RelationNode>,
         aggregations: Vec<TypedAggregation>,
         groups: Vec<TypedExpr>,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
     },
     Distinct {
         input: Box<RelationNode>,
         expressions: Vec<TypedExpr>,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
     },
     Sort {
         input: Box<RelationNode>,
         keys: Vec<(TypedExpr, Order)>,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
     },
     Limit {
         input: Box<RelationNode>,
         count: usize,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
     },
     Offset {
         input: Box<RelationNode>,
         count: usize,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
     },
     TimeSeries {
         input: Box<RelationNode>,
         interval: Duration,
-        columns: Vec<TypedColumn>,
+        columns: Arc<[TypedColumn]>,
     },
 }
 
@@ -272,15 +273,37 @@ impl AnalysisOptions {
     }
 }
 
-struct SourceSpanCursor<'a> {
+struct SourceSpanCursor<'a, 'b> {
     source: &'a str,
     token_spans: &'a [Span],
     next_token: usize,
-    expression_nodes: Option<Vec<&'a ExprNodeSpans>>,
+    expression_nodes: Option<&'b [&'a ExprNodeSpans]>,
     next_expression: usize,
 }
 
-impl<'a> SourceSpanCursor<'a> {
+fn flatten_node_spans(statements: &[StatementNodeSpans]) -> Vec<&ExprNodeSpans> {
+    fn flatten<'a>(node: &'a ExprNodeSpans, output: &mut Vec<&'a ExprNodeSpans>) {
+        output.push(node);
+        for child in &node.children {
+            flatten(child, output);
+        }
+    }
+
+    let mut expression_nodes = Vec::new();
+    for statement in statements {
+        for aggregation in &statement.aggregations {
+            if let Some(argument) = &aggregation.argument {
+                flatten(argument, &mut expression_nodes);
+            }
+        }
+        for root in &statement.expressions {
+            flatten(root, &mut expression_nodes);
+        }
+    }
+    expression_nodes
+}
+
+impl<'a, 'b> SourceSpanCursor<'a, 'b> {
     fn new(source: &'a str, token_spans: &'a [Span]) -> Self {
         Self {
             source,
@@ -291,29 +314,11 @@ impl<'a> SourceSpanCursor<'a> {
         }
     }
 
-    fn from_node_spans(
+    fn from_flattened(
         source: &'a str,
         token_spans: &'a [Span],
-        statements: &'a [StatementNodeSpans],
+        expression_nodes: &'b [&'a ExprNodeSpans],
     ) -> Self {
-        fn flatten<'a>(node: &'a ExprNodeSpans, output: &mut Vec<&'a ExprNodeSpans>) {
-            output.push(node);
-            for child in &node.children {
-                flatten(child, output);
-            }
-        }
-
-        let mut expression_nodes = Vec::new();
-        for statement in statements {
-            for aggregation in &statement.aggregations {
-                if let Some(argument) = &aggregation.argument {
-                    flatten(argument, &mut expression_nodes);
-                }
-            }
-            for root in &statement.expressions {
-                flatten(root, &mut expression_nodes);
-            }
-        }
         Self {
             source,
             token_spans,
@@ -324,7 +329,7 @@ impl<'a> SourceSpanCursor<'a> {
     }
 
     fn expression(&mut self) -> Option<&'a ExprNodeSpans> {
-        let nodes = self.expression_nodes.as_ref()?;
+        let nodes = self.expression_nodes?;
         let node = nodes.get(self.next_expression).copied();
         self.next_expression += usize::from(node.is_some());
         node
@@ -334,14 +339,12 @@ impl<'a> SourceSpanCursor<'a> {
         self.expression_nodes.is_some()
     }
     fn peek_expression_alias(&self) -> Option<Span> {
-        self.expression_nodes
-            .as_ref()?
+        self.expression_nodes?
             .get(self.next_expression)
             .and_then(|node| node.alias)
     }
     fn peek_expression_span(&self) -> Option<Span> {
-        self.expression_nodes
-            .as_ref()?
+        self.expression_nodes?
             .get(self.next_expression)
             .map(|node| node.span)
     }
@@ -459,13 +462,39 @@ fn analyze_internal(
     node_spans: Option<&NodeSpans>,
     synthetic_statement_index: Option<usize>,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
-    let mut source_spans = node_spans.map_or_else(
+    analyze_borrowed(
+        pipeline,
+        &options.schema,
+        options.target,
+        &options.policy,
+        &options.language_version,
+        source,
+        token_spans,
+        node_spans,
+        synthetic_statement_index,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_borrowed(
+    pipeline: &Pipeline,
+    schema: &Schema,
+    target: Target,
+    policy: &QueryPolicy,
+    language_version: &str,
+    source: &str,
+    token_spans: &[Span],
+    node_spans: Option<&NodeSpans>,
+    synthetic_statement_index: Option<usize>,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    let flattened_nodes = node_spans.map(|nodes| flatten_node_spans(&nodes.statements));
+    let mut source_spans = flattened_nodes.as_deref().map_or_else(
         || SourceSpanCursor::new(source, token_spans),
-        |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
+        |nodes| SourceSpanCursor::from_flattened(source, token_spans, nodes),
     );
-    let mut source_policy_spans = node_spans.map_or_else(
+    let mut source_policy_spans = flattened_nodes.as_deref().map_or_else(
         || SourceSpanCursor::new(source, token_spans),
-        |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
+        |nodes| SourceSpanCursor::from_flattened(source, token_spans, nodes),
     );
     let first_statement_span = node_spans
         .and_then(|nodes| nodes.statements.first())
@@ -487,12 +516,11 @@ fn analyze_internal(
         .and_then(|nodes| nodes.statements.first())
         .and_then(|statement| statement.source)
         .unwrap_or(first_statement_span);
-    if !options
-        .policy
+    if !policy
         .allowed_sources
         .iter()
         .any(|allowed| allowed == source_name)
-        || options.schema.source != source_name
+        || schema.source != source_name
     {
         return Err(DiagnosticBundle::one(Diagnostic::error(
             "LQL110",
@@ -500,35 +528,35 @@ fn analyze_internal(
             Some(source_span),
         )));
     }
-    let mut columns = schema_columns(&options.schema);
+    let mut columns: Arc<[TypedColumn]> = Arc::from(schema_columns(schema));
+    let mut column_index = ColumnIndex::from_columns(&columns);
     let physical_columns = columns
         .iter()
         .filter_map(|column| {
-            let physical = options.schema.physical_column(&column.name)?;
-            let storage = options.schema.physical_storage(&column.name)?;
+            let physical = schema.physical_column(&column.name)?;
+            let storage = schema.physical_storage(&column.name)?;
             Some(PhysicalColumn {
                 logical: column.name.clone(),
                 physical: physical.to_string(),
                 storage: storage.to_string(),
-                expression: (storage == "raw")
-                    .then(|| options.schema.column_expr(&column.name, options.target)),
+                expression: (storage == "raw").then(|| schema.column_expr(&column.name, target)),
             })
         })
         .collect();
     let mut root = RelationNode::Scan {
-        source: options.schema.table.clone(),
-        columns: columns.clone(),
+        source: schema.table.clone(),
+        columns: Arc::clone(&columns),
         physical_columns,
     };
     let mut derived_fields = HashSet::new();
     for (statement_index, statement) in pipeline.statements.iter().enumerate().skip(1) {
         let mut synthetic_spans = if node_spans.is_some() {
-            SourceSpanCursor::from_node_spans("", &[], &[])
+            SourceSpanCursor::from_flattened("", &[], &[])
         } else {
             SourceSpanCursor::new("", &[])
         };
         let mut synthetic_policy_spans = if node_spans.is_some() {
-            SourceSpanCursor::from_node_spans("", &[], &[])
+            SourceSpanCursor::from_flattened("", &[], &[])
         } else {
             SourceSpanCursor::new("", &[])
         };
@@ -537,17 +565,17 @@ fn analyze_internal(
         } else {
             (&mut source_spans, &mut source_policy_spans)
         };
-        validate_policy_fields(statement, &derived_fields, &options.policy, policy_spans)?;
+        validate_policy_fields(statement, &derived_fields, policy, policy_spans)?;
         root = match statement {
             Statement::Where(expr) => {
-                let typed = type_expr(expr, &columns, options.target, spans)?;
+                let typed = type_expr(expr, &column_index, target, spans)?;
                 if typed.field_type != ValueType::Bool {
                     return Err(type_error_at("where predicate must be bool", typed.span));
                 }
                 RelationNode::Filter {
                     input: Box::new(root),
                     predicate: typed,
-                    columns: columns.clone(),
+                    columns: Arc::clone(&columns),
                 }
             }
             Statement::Extend { name, expr } => {
@@ -559,8 +587,8 @@ fn analyze_internal(
                 } else {
                     spans.identifier(name)
                 };
-                let can_pass_wildcard = !columns.iter().any(|column| column.name == *name)
-                    && root.preserves_wildcard_output();
+                let can_pass_wildcard =
+                    !column_index.contains_key(name.as_str()) && root.preserves_wildcard_output();
                 if let Some(duplicate) = duplicate_column_name(&columns) {
                     if !can_pass_wildcard {
                         return Err(type_error_at(
@@ -571,28 +599,33 @@ fn analyze_internal(
                         ));
                     }
                 }
-                let typed = type_expr(expr, &columns, options.target, spans)?;
-                columns.retain(|c| c.name != *name);
-                columns.push(TypedColumn {
+                let typed = type_expr(expr, &column_index, target, spans)?;
+                let mut next_columns = Vec::with_capacity(columns.len() + 1);
+                next_columns.extend(columns.iter().filter(|c| c.name != *name).cloned());
+                next_columns.push(TypedColumn {
                     name: name.clone(),
                     field_type: typed.field_type.clone(),
                     nullable: typed.nullable,
                     origin: "extend".to_string(),
                 });
+                columns = Arc::from(next_columns);
+                column_index.set_unique(name.clone(), typed.field_type.clone(), typed.nullable);
                 RelationNode::Extend {
                     input: Box::new(root),
                     name: name.clone(),
                     expr: typed,
-                    columns: columns.clone(),
+                    columns: Arc::clone(&columns),
                 }
             }
             Statement::Project(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|expr| type_expr(expr, &columns, options.target, spans))
+                    .map(|expr| type_expr(expr, &column_index, target, spans))
                     .collect::<Result<Vec<_>, _>>()?;
-                let projected = projection_columns(&typed, &columns, "project");
-                columns = projected.clone();
+                let projected: Arc<[TypedColumn]> =
+                    Arc::from(projection_columns(&typed, &columns, "project"));
+                columns = Arc::clone(&projected);
+                column_index = ColumnIndex::from_columns(&columns);
                 RelationNode::Project {
                     input: Box::new(root),
                     expressions: typed,
@@ -602,10 +635,12 @@ fn analyze_internal(
             Statement::Distinct(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans))
+                    .map(|e| type_expr(e, &column_index, target, spans))
                     .collect::<Result<Vec<_>, _>>()?;
-                let output = projection_columns(&typed, &columns, "distinct");
-                columns = output.clone();
+                let output: Arc<[TypedColumn]> =
+                    Arc::from(projection_columns(&typed, &columns, "distinct"));
+                columns = Arc::clone(&output);
+                column_index = ColumnIndex::from_columns(&columns);
                 RelationNode::Distinct {
                     input: Box::new(root),
                     expressions: typed,
@@ -619,13 +654,13 @@ fn analyze_internal(
                         aggregation
                             .arg
                             .as_ref()
-                            .map(|expr| type_expr(expr, &columns, options.target, spans))
+                            .map(|expr| type_expr(expr, &column_index, target, spans))
                             .transpose()
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let groups = by
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans))
+                    .map(|e| type_expr(e, &column_index, target, spans))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut output = groups
                     .iter()
@@ -650,15 +685,13 @@ fn analyze_internal(
                         || Span::empty(0),
                         |spans| arg.as_ref().map_or(spans.function, |arg| arg.span),
                     );
-                    let (ty, nullable) =
-                        aggregate_type(&agg.function, arg.as_ref(), options.target).map_err(
-                            |mut error| {
-                                for diagnostic in &mut error.diagnostics {
-                                    diagnostic.primary_span = Some(diagnostic_span);
-                                }
-                                error
-                            },
-                        )?;
+                    let (ty, nullable) = aggregate_type(&agg.function, arg.as_ref(), target)
+                        .map_err(|mut error| {
+                            for diagnostic in &mut error.diagnostics {
+                                diagnostic.primary_span = Some(diagnostic_span);
+                            }
+                            error
+                        })?;
                     let alias = agg
                         .alias
                         .clone()
@@ -686,7 +719,9 @@ fn analyze_internal(
                         span: aggregate_spans.map_or_else(|| Span::empty(0), |spans| spans.span),
                     });
                 }
-                columns = output.clone();
+                let output: Arc<[TypedColumn]> = Arc::from(output);
+                columns = Arc::clone(&output);
+                column_index = ColumnIndex::from_columns(&columns);
                 RelationNode::Aggregate {
                     input: Box::new(root),
                     aggregations: typed_aggs,
@@ -695,55 +730,54 @@ fn analyze_internal(
                 }
             }
             Statement::Sort { field, order } => {
-                let typed = type_expr(field, &columns, options.target, spans)?;
+                let typed = type_expr(field, &column_index, target, spans)?;
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: vec![(typed, *order)],
-                    columns: columns.clone(),
+                    columns: Arc::clone(&columns),
                 }
             }
             Statement::SortBy { keys } => {
                 let typed = keys
                     .iter()
                     .map(|(field, order)| {
-                        type_expr(field, &columns, options.target, spans)
-                            .map(|typed| (typed, *order))
+                        type_expr(field, &column_index, target, spans).map(|typed| (typed, *order))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: typed,
-                    columns: columns.clone(),
+                    columns: Arc::clone(&columns),
                 }
             }
             Statement::Top { count, by, order } => {
                 let keys = by
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans).map(|t| (t, *order)))
+                    .map(|e| type_expr(e, &column_index, target, spans).map(|t| (t, *order)))
                     .collect::<Result<Vec<_>, _>>()?;
                 let sorted = RelationNode::Sort {
                     input: Box::new(root),
                     keys,
-                    columns: columns.clone(),
+                    columns: Arc::clone(&columns),
                 };
                 RelationNode::Limit {
                     input: Box::new(sorted),
                     count: *count,
-                    columns: columns.clone(),
+                    columns: Arc::clone(&columns),
                 }
             }
             Statement::Limit(count) => RelationNode::Limit {
                 input: Box::new(root),
                 count: *count,
-                columns: columns.clone(),
+                columns: Arc::clone(&columns),
             },
             Statement::Offset(count) => RelationNode::Offset {
                 input: Box::new(root),
                 count: *count,
-                columns: columns.clone(),
+                columns: Arc::clone(&columns),
             },
             Statement::Timeseries { interval } => {
-                let output = vec![
+                let output: Arc<[TypedColumn]> = Arc::from([
                     TypedColumn {
                         name: "timestamp".to_string(),
                         field_type: ValueType::Timestamp,
@@ -756,8 +790,9 @@ fn analyze_internal(
                         nullable: false,
                         origin: "timeseries".to_string(),
                     },
-                ];
-                columns = output.clone();
+                ]);
+                columns = Arc::clone(&output);
+                column_index = ColumnIndex::from_columns(&columns);
                 RelationNode::TimeSeries {
                     input: Box::new(root),
                     interval: interval.clone(),
@@ -790,7 +825,7 @@ fn analyze_internal(
             | Statement::From(_) => {}
         }
     }
-    if let Some(max_complexity) = options.policy.max_complexity {
+    if let Some(max_complexity) = policy.max_complexity {
         if pipeline.statements.len() > max_complexity {
             return Err(type_error_at(
                 "query complexity exceeds policy limit",
@@ -800,25 +835,25 @@ fn analyze_internal(
             ));
         }
     }
-    if let Some(max_rows) = options.policy.max_result_rows {
+    if let Some(max_rows) = policy.max_result_rows {
         root = RelationNode::Limit {
             input: Box::new(root),
             count: max_rows,
-            columns: columns.clone(),
+            columns: Arc::clone(&columns),
         };
     }
     Ok(TypedPipeline {
-        output_schema: columns,
+        output_schema: columns.to_vec(),
         root,
-        language_version: options.language_version.clone(),
-        target: options.target,
+        language_version: language_version.to_string(),
+        target,
     })
 }
 fn validate_policy_fields(
     statement: &Statement,
     derived_fields: &HashSet<String>,
     policy: &QueryPolicy,
-    spans: &mut SourceSpanCursor<'_>,
+    spans: &mut SourceSpanCursor<'_, '_>,
 ) -> Result<(), DiagnosticBundle> {
     let expressions: Vec<&Expr> = match statement {
         Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
@@ -846,7 +881,7 @@ fn validate_policy_expr(
     expression: &Expr,
     policy: &QueryPolicy,
     derived_fields: &HashSet<String>,
-    spans: &mut SourceSpanCursor<'_>,
+    spans: &mut SourceSpanCursor<'_, '_>,
 ) -> Result<(), DiagnosticBundle> {
     let node = spans.expression();
     if let Expr::Column(name) = expression {
@@ -974,12 +1009,82 @@ fn numeric_binary_type(
     }
 }
 
+enum ColumnEntry {
+    Unique {
+        field_type: ValueType,
+        nullable: bool,
+    },
+    Ambiguous,
+}
+
+struct ColumnIndex {
+    entries: HashMap<String, ColumnEntry>,
+}
+
+impl ColumnIndex {
+    fn from_columns(columns: &[TypedColumn]) -> Self {
+        let mut entries = HashMap::with_capacity(columns.len());
+        for column in columns {
+            entries
+                .entry(column.name.clone())
+                .and_modify(|entry| *entry = ColumnEntry::Ambiguous)
+                .or_insert_with(|| ColumnEntry::Unique {
+                    field_type: column.field_type.clone(),
+                    nullable: column.nullable,
+                });
+        }
+        Self { entries }
+    }
+
+    fn get(&self, name: &str) -> Option<&ColumnEntry> {
+        self.entries.get(name)
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    fn set_unique(&mut self, name: String, field_type: ValueType, nullable: bool) {
+        self.entries.insert(
+            name,
+            ColumnEntry::Unique {
+                field_type,
+                nullable,
+            },
+        );
+    }
+}
+
+struct ExprMeta<'a> {
+    expr: &'a Expr,
+    field_type: ValueType,
+    nullable: bool,
+    symbol: Option<&'a str>,
+    span: Span,
+}
+
 fn type_expr(
     expr: &Expr,
-    columns: &[TypedColumn],
+    columns: &ColumnIndex,
     target: Target,
-    spans: &mut SourceSpanCursor<'_>,
+    spans: &mut SourceSpanCursor<'_, '_>,
 ) -> Result<TypedExpr, DiagnosticBundle> {
+    let meta = infer_expr_meta(expr, columns, target, spans)?;
+    Ok(TypedExpr {
+        expr: meta.expr.clone(),
+        field_type: meta.field_type,
+        nullable: meta.nullable,
+        symbol: meta.symbol.map(str::to_string),
+        span: meta.span,
+    })
+}
+
+fn infer_expr_meta<'a>(
+    expr: &'a Expr,
+    columns: &ColumnIndex,
+    target: Target,
+    spans: &mut SourceSpanCursor<'_, '_>,
+) -> Result<ExprMeta<'a>, DiagnosticBundle> {
     let structural = spans.structural();
     let node = spans.expression();
     let mut span = if structural {
@@ -1003,34 +1108,36 @@ fn type_expr(
     };
     match expr {
         Expr::Alias { name, expr } => {
-            let mut typed = type_expr(expr, columns, target, spans)?;
-            typed.span = span;
-            typed.symbol = Some(name.clone());
-            Ok(typed)
+            let mut meta = infer_expr_meta(expr, columns, target, spans)?;
+            meta.span = span;
+            meta.symbol = Some(name.as_str());
+            Ok(meta)
         }
         Expr::Column(name) => {
-            let mut matching_columns = columns.iter().filter(|column| column.name == *name);
-            if let Some(column) = matching_columns.next() {
-                if matching_columns.next().is_some() {
-                    return fail(format!(
+            if let Some(entry) = columns.get(name.as_str()) {
+                return match entry {
+                    ColumnEntry::Ambiguous => fail(format!(
                         "ambiguous field '{name}' appears more than once in the current projection"
-                    ));
-                }
-                return Ok(TypedExpr {
-                    expr: expr.clone(),
-                    field_type: column.field_type.clone(),
-                    nullable: column.nullable,
-                    symbol: Some(column.name.clone()),
-                    span,
-                });
+                    )),
+                    ColumnEntry::Unique {
+                        field_type,
+                        nullable,
+                    } => Ok(ExprMeta {
+                        expr,
+                        field_type: field_type.clone(),
+                        nullable: *nullable,
+                        symbol: Some(name.as_str()),
+                        span,
+                    }),
+                };
             }
             if let Some(root) = name.split('.').next() {
                 if root == "attrs" {
-                    return Ok(TypedExpr {
-                        expr: expr.clone(),
+                    return Ok(ExprMeta {
+                        expr,
                         field_type: ValueType::Dynamic,
                         nullable: true,
-                        symbol: Some(name.clone()),
+                        symbol: Some(name.as_str()),
                         span,
                     });
                 }
@@ -1040,8 +1147,8 @@ fn type_expr(
                 name
             ))
         }
-        Expr::Parameter(_) => Ok(TypedExpr {
-            expr: expr.clone(),
+        Expr::Parameter(_) => Ok(ExprMeta {
+            expr,
             field_type: ValueType::Dynamic,
             nullable: true,
             symbol: None,
@@ -1058,26 +1165,26 @@ fn type_expr(
                 Literal::Null => ValueType::Unknown,
                 Literal::Duration(_) => ValueType::Duration,
             };
-            Ok(TypedExpr {
-                expr: expr.clone(),
+            Ok(ExprMeta {
+                expr,
                 field_type: ty,
                 nullable: matches!(lit, Literal::Null),
                 symbol: None,
                 span,
             })
         }
-        Expr::Wildcard => Ok(TypedExpr {
-            expr: expr.clone(),
+        Expr::Wildcard => Ok(ExprMeta {
+            expr,
             field_type: ValueType::Unknown,
             nullable: true,
-            symbol: Some("*".to_string()),
+            symbol: Some("*"),
             span,
         }),
-        whole @ Expr::UnaryOp {
+        Expr::UnaryOp {
             op,
             expr: inner_expr,
         } => {
-            let inner = type_expr(inner_expr, columns, target, spans)?;
+            let inner = infer_expr_meta(inner_expr, columns, target, spans)?;
             if !spans.structural() {
                 let operator = spans.preceding_operator(
                     inner.span.start,
@@ -1098,8 +1205,8 @@ fn type_expr(
             if matches!(op, UnaryOp::Not) && inner.field_type != ValueType::Bool {
                 return Err(type_error_at("not requires a bool operand", span));
             }
-            Ok(TypedExpr {
-                expr: whole.clone(),
+            Ok(ExprMeta {
+                expr,
                 field_type: if matches!(op, UnaryOp::Not) {
                     ValueType::Bool
                 } else {
@@ -1111,8 +1218,8 @@ fn type_expr(
             })
         }
         Expr::BinaryOp { left, op, right } => {
-            let l = type_expr(left, columns, target, spans)?;
-            let r = type_expr(right, columns, target, spans)?;
+            let l = infer_expr_meta(left, columns, target, spans)?;
+            let r = infer_expr_meta(right, columns, target, spans)?;
             if !spans.structural() {
                 span = Span::new(l.span.start, r.span.end);
             }
@@ -1173,49 +1280,49 @@ fn type_expr(
                 | BinOp::Matches
                 | BinOp::NotMatches => ValueType::Bool,
             };
-            Ok(TypedExpr {
-                expr: expr.clone(),
+            Ok(ExprMeta {
+                expr,
                 field_type: result_type,
                 nullable: l.nullable || r.nullable,
                 symbol: None,
                 span,
             })
         }
-        whole @ Expr::InList {
+        Expr::InList {
             expr: value,
             values,
             ..
         } => {
-            let left = type_expr(value, columns, target, spans)?;
+            let left = infer_expr_meta(value, columns, target, spans)?;
             let mut end = left.span.end;
             for item in values {
-                end = type_expr(item, columns, target, spans)?.span.end;
+                end = infer_expr_meta(item, columns, target, spans)?.span.end;
             }
             if !spans.structural() {
                 span = Span::new(left.span.start, end);
             }
-            Ok(TypedExpr {
-                expr: whole.clone(),
+            Ok(ExprMeta {
+                expr,
                 field_type: ValueType::Bool,
                 nullable: left.nullable,
                 symbol: None,
                 span,
             })
         }
-        whole @ Expr::Between {
+        Expr::Between {
             expr: value,
             low,
             high,
             ..
         } => {
-            let left = type_expr(value, columns, target, spans)?;
-            let _low = type_expr(low, columns, target, spans)?;
-            let high = type_expr(high, columns, target, spans)?;
+            let left = infer_expr_meta(value, columns, target, spans)?;
+            let _low = infer_expr_meta(low, columns, target, spans)?;
+            let high = infer_expr_meta(high, columns, target, spans)?;
             if !spans.structural() {
                 span = Span::new(left.span.start, high.span.end);
             }
-            Ok(TypedExpr {
-                expr: whole.clone(),
+            Ok(ExprMeta {
+                expr,
                 field_type: ValueType::Bool,
                 nullable: left.nullable,
                 symbol: None,
@@ -1223,46 +1330,53 @@ fn type_expr(
             })
         }
         Expr::Function { name, args } => {
-            let lower = name.to_ascii_lowercase();
-            if !crate::functions::is_builtin_function(&lower) {
+            let Some(signature) = crate::functions::function_signature(name) else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL101",
                     format!("unknown function '{}'", name),
                     Some(node.and_then(|node| node.name).unwrap_or(span)),
                 )));
-            }
-            if crate::functions::validate_function_arity(&lower, args).is_err() {
+            };
+            if !signature.arity.accepts(args.len()) {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL104",
                     format!("invalid argument count for {}()", name),
                     Some(node.and_then(|node| node.name).unwrap_or(span)),
                 )));
             }
-            let typed_args = args
-                .iter()
-                .map(|a| type_expr(a, columns, target, spans))
-                .collect::<Result<Vec<_>, _>>()?;
+            let return_arg_index = match signature.returns {
+                crate::functions::ReturnType::Arg(index) => Some(index),
+                crate::functions::ReturnType::Fixed(_) => None,
+            };
+            let mut return_arg_type = None;
+            let mut nullable = false;
+            let mut last_arg_end = None;
+            for (index, arg) in args.iter().enumerate() {
+                let arg_meta = infer_expr_meta(arg, columns, target, spans)?;
+                nullable |= arg_meta.nullable;
+                last_arg_end = Some(arg_meta.span.end);
+                if return_arg_index == Some(index) {
+                    return_arg_type = Some(arg_meta.field_type);
+                }
+            }
             if !spans.structural() {
-                if let Some(last_argument) = typed_args.last() {
-                    span.end = last_argument.span.end;
+                if let Some(end) = last_arg_end {
+                    span.end = end;
                 }
                 if let Some(close_paren) = spans.closing_paren() {
                     span.end = close_paren.end;
                 }
             }
-            let signature = crate::functions::function_signature(&lower)
-                .expect("is_builtin_function and the catalog must agree");
             let ty = match &signature.returns {
                 crate::functions::ReturnType::Fixed(value_type) => value_type.clone(),
-                crate::functions::ReturnType::Arg(index) => typed_args
-                    .get(*index)
-                    .map(|a| a.field_type.clone())
-                    .unwrap_or(ValueType::Unknown),
+                crate::functions::ReturnType::Arg(_) => {
+                    return_arg_type.unwrap_or(ValueType::Unknown)
+                }
             };
-            Ok(TypedExpr {
-                expr: expr.clone(),
+            Ok(ExprMeta {
+                expr,
                 field_type: ty,
-                nullable: typed_args.iter().any(|a| a.nullable),
+                nullable,
                 symbol: None,
                 span,
             })

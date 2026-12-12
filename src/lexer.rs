@@ -103,28 +103,19 @@ impl std::fmt::Display for Token {
     }
 }
 
-pub struct Lexer {
-    input: Vec<char>,
-    byte_offsets: Vec<usize>,
-    input_byte_len: usize,
+pub struct Lexer<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
     pos: usize,
 }
 
-impl Lexer {
-    pub fn new(input: &str) -> Self {
+impl<'a> Lexer<'a> {
+    pub fn new(input: &'a str) -> Self {
         Self {
-            input: input.chars().collect(),
-            byte_offsets: input.char_indices().map(|(offset, _)| offset).collect(),
-            input_byte_len: input.len(),
+            input,
+            bytes: input.as_bytes(),
             pos: 0,
         }
-    }
-
-    fn byte_pos(&self) -> usize {
-        self.byte_offsets
-            .get(self.pos)
-            .copied()
-            .unwrap_or(self.input_byte_len)
     }
 
     pub fn tokenize(&mut self) -> Result<Vec<Token>, LqlError> {
@@ -153,35 +144,34 @@ impl Lexer {
     ) -> Result<(Vec<Token>, Option<Vec<Span>>), LqlError> {
         let mut tokens = Vec::new();
         let mut token_spans = with_spans.then(Vec::new);
-        while self.pos < self.input.len() {
+        while self.pos < self.bytes.len() {
             self.skip_whitespace();
-            if self.pos >= self.input.len() {
+            if self.pos >= self.bytes.len() {
                 break;
             }
-            let token_start = self.byte_pos();
+            let token_start = self.pos;
             let token_count = tokens.len();
-            let ch = self.input[self.pos];
-            match ch {
-                '$' => {
+            let b = self.bytes[self.pos];
+            match b {
+                b'$' => {
                     self.pos += 1;
                     let start = self.pos;
-                    while self.pos < self.input.len()
-                        && (self.input[self.pos].is_ascii_alphanumeric()
-                            || self.input[self.pos] == '_')
+                    while self.pos < self.bytes.len()
+                        && (self.bytes[self.pos].is_ascii_alphanumeric()
+                            || self.bytes[self.pos] == b'_')
                     {
                         self.pos += 1;
                     }
                     if start == self.pos {
                         return Err(LqlError::UnexpectedChar {
                             char: '$',
-                            pos: self.byte_pos().saturating_sub(1),
+                            pos: token_start,
                         });
                     }
-                    let name: String = self.input[start..self.pos].iter().collect();
-                    tokens.push(Token::Parameter(name));
+                    tokens.push(Token::Parameter(self.input[start..self.pos].to_string()));
                 }
-                '|' => {
-                    if self.peek_ahead(1) == Some('|') {
+                b'|' => {
+                    if self.peek_byte(1) == Some(b'|') {
                         tokens.push(Token::Or);
                         self.pos += 2;
                     } else {
@@ -189,45 +179,45 @@ impl Lexer {
                         self.pos += 1;
                     }
                 }
-                '(' => {
+                b'(' => {
                     tokens.push(Token::LParen);
                     self.pos += 1;
                 }
-                ')' => {
+                b')' => {
                     tokens.push(Token::RParen);
                     self.pos += 1;
                 }
-                ',' => {
+                b',' => {
                     tokens.push(Token::Comma);
                     self.pos += 1;
                 }
-                '.' => {
+                b'.' => {
                     tokens.push(Token::Dot);
                     self.pos += 1;
                 }
-                '+' => {
+                b'+' => {
                     tokens.push(Token::Plus);
                     self.pos += 1;
                 }
-                '-' => {
+                b'-' => {
                     // Could be minus or start of negative number
                     tokens.push(Token::Minus);
                     self.pos += 1;
                 }
-                '*' => {
+                b'*' => {
                     tokens.push(Token::Star);
                     self.pos += 1;
                 }
-                '/' => {
+                b'/' => {
                     tokens.push(Token::Slash);
                     self.pos += 1;
                 }
-                '%' => {
+                b'%' => {
                     tokens.push(Token::Percent);
                     self.pos += 1;
                 }
-                '=' => {
-                    if self.peek_ahead(1) == Some('~') {
+                b'=' => {
+                    if self.peek_byte(1) == Some(b'~') {
                         tokens.push(Token::Like);
                         self.pos += 2;
                     } else {
@@ -235,23 +225,23 @@ impl Lexer {
                         self.pos += 1;
                     }
                 }
-                '!' => {
-                    if self.peek_ahead(1) == Some('=') {
+                b'!' => {
+                    if self.peek_byte(1) == Some(b'=') {
                         tokens.push(Token::Neq);
                         self.pos += 2;
-                    } else if self.peek_ahead(1) == Some('~') {
+                    } else if self.peek_byte(1) == Some(b'~') {
                         // !~ not-like operator
                         tokens.push(Token::NotLike);
                         self.pos += 2;
                     } else {
                         return Err(LqlError::UnexpectedChar {
-                            char: ch,
-                            pos: self.byte_pos(),
+                            char: '!',
+                            pos: self.pos,
                         });
                     }
                 }
-                '>' => {
-                    if self.peek_ahead(1) == Some('=') {
+                b'>' => {
+                    if self.peek_byte(1) == Some(b'=') {
                         tokens.push(Token::Gte);
                         self.pos += 2;
                     } else {
@@ -259,8 +249,8 @@ impl Lexer {
                         self.pos += 1;
                     }
                 }
-                '<' => {
-                    if self.peek_ahead(1) == Some('=') {
+                b'<' => {
+                    if self.peek_byte(1) == Some(b'=') {
                         tokens.push(Token::Lte);
                         self.pos += 2;
                     } else {
@@ -268,35 +258,36 @@ impl Lexer {
                         self.pos += 1;
                     }
                 }
-                '"' | '\'' => {
+                b'"' | b'\'' => {
                     tokens.push(Token::StringLit(self.read_string()?));
                 }
-                '&' if self.peek_ahead(1) == Some('&') => {
+                b'&' if self.peek_byte(1) == Some(b'&') => {
                     tokens.push(Token::And);
                     self.pos += 2;
                 }
-                '#' => {
+                b'#' => {
                     // Line comment — skip to end
-                    while self.pos < self.input.len() && self.input[self.pos] != '\n' {
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
                         self.pos += 1;
                     }
                 }
-                _ if ch.is_ascii_digit() => {
+                b'0'..=b'9' => {
                     tokens.push(self.read_number()?);
                 }
-                _ if ch.is_ascii_alphabetic() || ch == '_' => {
-                    tokens.push(self.read_ident_or_keyword()?);
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                    tokens.push(self.read_ident_or_keyword());
                 }
                 _ => {
+                    let ch = self.input[self.pos..].chars().next().unwrap();
                     return Err(LqlError::UnexpectedChar {
                         char: ch,
-                        pos: self.byte_pos(),
+                        pos: self.pos,
                     });
                 }
             }
             if tokens.len() != token_count {
                 if let Some(spans) = token_spans.as_mut() {
-                    spans.push(Span::new(token_start, self.byte_pos()));
+                    spans.push(Span::new(token_start, self.pos));
                 }
             }
         }
@@ -304,92 +295,95 @@ impl Lexer {
     }
 
     fn skip_whitespace(&mut self) {
-        while self.pos < self.input.len() && self.input[self.pos].is_ascii_whitespace() {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
     }
 
-    fn peek_ahead(&self, offset: usize) -> Option<char> {
-        self.input.get(self.pos + offset).copied()
+    fn peek_byte(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
     }
 
     fn read_string(&mut self) -> Result<String, LqlError> {
-        let quote = self.input[self.pos];
+        let quote = self.bytes[self.pos];
         self.pos += 1; // skip opening quote
-        let _start = self.pos;
-        let mut result = String::new();
-        while self.pos < self.input.len() {
-            let ch = self.input[self.pos];
-            if ch == quote {
+        let start = self.pos;
+        let mut result: Option<String> = None;
+        let mut segment_start = start;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == quote {
+                let out = match result {
+                    Some(mut buf) => {
+                        buf.push_str(&self.input[segment_start..self.pos]);
+                        buf
+                    }
+                    None => self.input[start..self.pos].to_string(),
+                };
                 self.pos += 1; // skip closing quote
-                return Ok(result);
+                return Ok(out);
             }
-            if ch == '\\' && self.pos + 1 < self.input.len() {
+            if b == b'\\' && self.pos + 1 < self.bytes.len() {
+                let buf = result.get_or_insert_with(String::new);
+                buf.push_str(&self.input[segment_start..self.pos]);
                 self.pos += 1;
-                match self.input[self.pos] {
-                    'n' => result.push('\n'),
-                    't' => result.push('\t'),
-                    '\\' => result.push('\\'),
-                    c if c == quote => result.push(c),
+                let escaped = self.input[self.pos..].chars().next().unwrap();
+                match escaped {
+                    'n' => buf.push('\n'),
+                    't' => buf.push('\t'),
+                    '\\' => buf.push('\\'),
+                    c if c == quote as char => buf.push(c),
                     c => {
-                        result.push('\\');
-                        result.push(c);
+                        buf.push('\\');
+                        buf.push(c);
                     }
                 }
+                self.pos += escaped.len_utf8();
+                segment_start = self.pos;
             } else {
-                result.push(ch);
+                self.pos += 1;
             }
-            self.pos += 1;
         }
         Err(LqlError::UnexpectedEof)
     }
 
     fn read_number(&mut self) -> Result<Token, LqlError> {
         let start = self.pos;
-        while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
         // Check for duration suffix (1h, 30m, 7d, etc.)
-        if self.pos < self.input.len() && self.input[self.pos].is_ascii_alphabetic() {
+        if self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
             let unit_start = self.pos;
-            while self.pos < self.input.len() && self.input[self.pos].is_ascii_alphabetic() {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
                 self.pos += 1;
             }
-            let num_text: String = self.input[start..unit_start].iter().collect();
-            let unit: String = self.input[unit_start..self.pos].iter().collect();
+            let num_text = &self.input[start..unit_start];
+            let unit = &self.input[unit_start..self.pos];
             if let Ok(value) = num_text.parse::<u64>() {
-                let duration_unit = match unit.to_lowercase().as_str() {
-                    "ms" => DurationUnit::Milliseconds,
-                    "s" | "sec" | "secs" | "second" | "seconds" => DurationUnit::Seconds,
-                    "m" | "min" | "mins" | "minute" | "minutes" => DurationUnit::Minutes,
-                    "h" | "hr" | "hrs" | "hour" | "hours" => DurationUnit::Hours,
-                    "d" | "day" | "days" => DurationUnit::Days,
-                    "w" | "week" | "weeks" => DurationUnit::Weeks,
-                    _ => {
-                        // Not a valid duration — treat as number + identifier
-                        self.pos = unit_start;
-                        let text: String = self.input[start..self.pos].iter().collect();
-                        return text.parse::<i64>().map(Token::IntegerLit).map_err(|_| {
-                            LqlError::UnexpectedChar {
-                                char: '0',
-                                pos: start,
-                            }
-                        });
+                if let Some(duration_unit) = parse_duration_unit(unit) {
+                    return Ok(Token::DurationLit(Duration {
+                        value,
+                        unit: duration_unit,
+                    }));
+                }
+                // Not a valid duration — treat as number + identifier
+                self.pos = unit_start;
+                return num_text.parse::<i64>().map(Token::IntegerLit).map_err(|_| {
+                    LqlError::UnexpectedChar {
+                        char: '0',
+                        pos: start,
                     }
-                };
-                return Ok(Token::DurationLit(Duration {
-                    value,
-                    unit: duration_unit,
-                }));
+                });
             }
         }
         // Check for float
-        if self.pos < self.input.len() && self.input[self.pos] == '.' {
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
             self.pos += 1;
-            while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
-            let text: String = self.input[start..self.pos].iter().collect();
+            let text = &self.input[start..self.pos];
             return text.parse::<f64>().map(Token::FloatLit).map_err(|_| {
                 LqlError::UnexpectedChar {
                     char: '.',
@@ -397,7 +391,7 @@ impl Lexer {
                 }
             });
         }
-        let text: String = self.input[start..self.pos].iter().collect();
+        let text = &self.input[start..self.pos];
         text.parse::<i64>()
             .map(Token::IntegerLit)
             .map_err(|_| LqlError::UnexpectedChar {
@@ -406,96 +400,91 @@ impl Lexer {
             })
     }
 
-    fn read_ident_or_keyword(&mut self) -> Result<Token, LqlError> {
+    fn read_ident_or_keyword(&mut self) -> Token {
         let start = self.pos;
-        while self.pos < self.input.len()
-            && (self.input[self.pos].is_ascii_alphanumeric() || self.input[self.pos] == '_')
+        while self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_')
         {
             self.pos += 1;
         }
-        let word: String = self.input[start..self.pos].iter().collect();
-        let lower = word.to_lowercase();
-
-        // Check for duration literals like 1h, 30m, 7d
-        if self.pos < self.input.len() && self.input[self.pos].is_ascii_alphabetic() {
-            let unit_start = self.pos;
-            while self.pos < self.input.len() && self.input[self.pos].is_ascii_alphabetic() {
-                self.pos += 1;
-            }
-            let unit: String = self.input[unit_start..self.pos].iter().collect();
-            if let Ok(value) = word.parse::<u64>() {
-                let duration_unit = match unit.to_lowercase().as_str() {
-                    "ms" => DurationUnit::Milliseconds,
-                    "s" | "sec" | "secs" | "second" | "seconds" => DurationUnit::Seconds,
-                    "m" | "min" | "mins" | "minute" | "minutes" => DurationUnit::Minutes,
-                    "h" | "hr" | "hrs" | "hour" | "hours" => DurationUnit::Hours,
-                    "d" | "day" | "days" => DurationUnit::Days,
-                    "w" | "week" | "weeks" => DurationUnit::Weeks,
-                    _ => {
-                        // Not a duration, put unit back as ident
-                        self.pos = unit_start;
-                        return Ok(self.keyword_or_ident(word));
-                    }
-                };
-                return Ok(Token::DurationLit(Duration {
-                    value,
-                    unit: duration_unit,
-                }));
-            }
-            // Not a number followed by unit, reset
-            self.pos = unit_start;
-        }
-
-        match lower.as_str() {
-            "from" => Ok(Token::From),
-            "where" => Ok(Token::Where),
-            "summarize" => Ok(Token::Summarize),
-            "by" => Ok(Token::By),
-            "sort" | "order" => Ok(Token::Sort),
-            "limit" | "take" => Ok(Token::Limit),
-            "offset" | "skip" => Ok(Token::Offset),
-            "distinct" => Ok(Token::Distinct),
-            "project" | "select" => Ok(Token::Project),
-            "extend" => Ok(Token::Extend),
-            "top" => Ok(Token::Top),
-            "timeseries" | "time_series" => Ok(Token::Timeseries),
-            "as" => Ok(Token::As),
-            "asc" | "ascending" => Ok(Token::Asc),
-            "desc" | "descending" => Ok(Token::Desc),
-            "and" => Ok(Token::And),
-            "or" => Ok(Token::Or),
-            "not" => Ok(Token::Not),
-            "in" => Ok(Token::In),
-            "between" => Ok(Token::Between),
-            "matches" | "match" => Ok(Token::Matches),
-            "contains" | "contain" => Ok(Token::Contains),
-            "has" => Ok(Token::Has),
-            "startswith" | "starts_with" => Ok(Token::StartsWith),
-            "endswith" | "ends_with" => Ok(Token::EndsWith),
-            "ago" => Ok(Token::Ago),
-            "count" => Ok(Token::Count),
-            "sum" => Ok(Token::Sum),
-            "avg" | "average" => Ok(Token::Avg),
-            "min" => Ok(Token::Min),
-            "max" => Ok(Token::Max),
-            "p50" | "median" => Ok(Token::P50),
-            "p95" => Ok(Token::P95),
-            "p99" => Ok(Token::P99),
-            "percentile" | "quantile" => Ok(Token::Percentile),
-            "dcount" | "dcountif" => Ok(Token::DCount),
-            "first" => Ok(Token::First),
-            "last" => Ok(Token::Last),
-            "true" => Ok(Token::BoolLit(true)),
-            "false" => Ok(Token::BoolLit(false)),
-            "null" | "none" => Ok(Token::NullLit),
-            _ => Ok(Token::Ident(word)),
-        }
+        let word = &self.input[start..self.pos];
+        match_keyword(word).unwrap_or_else(|| Token::Ident(word.to_string()))
     }
+}
 
-    fn keyword_or_ident(&self, word: String) -> Token {
-        // This is a fallback when duration parsing fails
-        Token::Ident(word)
+fn parse_duration_unit(unit: &str) -> Option<DurationUnit> {
+    let bytes = unit.as_bytes();
+    if bytes.len() > 7 {
+        return None;
     }
+    let mut lower = [0u8; 7];
+    for (dst, &src) in lower.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    match &lower[..bytes.len()] {
+        b"ms" => Some(DurationUnit::Milliseconds),
+        b"s" | b"sec" | b"secs" | b"second" | b"seconds" => Some(DurationUnit::Seconds),
+        b"m" | b"min" | b"mins" | b"minute" | b"minutes" => Some(DurationUnit::Minutes),
+        b"h" | b"hr" | b"hrs" | b"hour" | b"hours" => Some(DurationUnit::Hours),
+        b"d" | b"day" | b"days" => Some(DurationUnit::Days),
+        b"w" | b"week" | b"weeks" => Some(DurationUnit::Weeks),
+        _ => None,
+    }
+}
+
+fn match_keyword(word: &str) -> Option<Token> {
+    let bytes = word.as_bytes();
+    if bytes.len() > 11 {
+        return None;
+    }
+    let mut lower = [0u8; 11];
+    for (dst, &src) in lower.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    Some(match &lower[..bytes.len()] {
+        b"from" => Token::From,
+        b"where" => Token::Where,
+        b"summarize" => Token::Summarize,
+        b"by" => Token::By,
+        b"sort" | b"order" => Token::Sort,
+        b"limit" | b"take" => Token::Limit,
+        b"offset" | b"skip" => Token::Offset,
+        b"distinct" => Token::Distinct,
+        b"project" | b"select" => Token::Project,
+        b"extend" => Token::Extend,
+        b"top" => Token::Top,
+        b"timeseries" | b"time_series" => Token::Timeseries,
+        b"as" => Token::As,
+        b"asc" | b"ascending" => Token::Asc,
+        b"desc" | b"descending" => Token::Desc,
+        b"and" => Token::And,
+        b"or" => Token::Or,
+        b"not" => Token::Not,
+        b"in" => Token::In,
+        b"between" => Token::Between,
+        b"matches" | b"match" => Token::Matches,
+        b"contains" | b"contain" => Token::Contains,
+        b"has" => Token::Has,
+        b"startswith" | b"starts_with" => Token::StartsWith,
+        b"endswith" | b"ends_with" => Token::EndsWith,
+        b"ago" => Token::Ago,
+        b"count" => Token::Count,
+        b"sum" => Token::Sum,
+        b"avg" | b"average" => Token::Avg,
+        b"min" => Token::Min,
+        b"max" => Token::Max,
+        b"p50" | b"median" => Token::P50,
+        b"p95" => Token::P95,
+        b"p99" => Token::P99,
+        b"percentile" | b"quantile" => Token::Percentile,
+        b"dcount" | b"dcountif" => Token::DCount,
+        b"first" => Token::First,
+        b"last" => Token::Last,
+        b"true" => Token::BoolLit(true),
+        b"false" => Token::BoolLit(false),
+        b"null" | b"none" => Token::NullLit,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

@@ -107,3 +107,16 @@ jobs:
         run: wasm-pack build . --target web --release
         env:
           WASM_PACK_PROFILE: release
+
+  cross-repo-ci:
+    name: Cross-Repo Integration CI
+    needs: build
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@269995989ea97083a298f4e13e530126e8097f5a # main
+    with:
+      lql_ref: ${{ github.sha }}
+      build_lql_from_source: true

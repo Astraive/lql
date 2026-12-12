@@ -242,12 +242,17 @@ impl Schema {
                 },
             );
         }
+        let ts_column = physical_columns
+            .get("timestamp")
+            .filter(|(_, storage)| storage == "projection")
+            .map(|(column, _)| column.clone())
+            .unwrap_or_else(|| "ts".to_string());
         Ok(Self {
             source: source.to_string(),
             table: table.to_string(),
             columns,
             raw_column,
-            ts_column: "ts".to_string(),
+            ts_column,
             nullability,
             sensitivity,
             physical_columns,

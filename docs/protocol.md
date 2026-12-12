@@ -161,7 +161,7 @@ Returns known field names from `lql::known_fields()`:
 
 ## 4. WASM Exports
 
-When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports four `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust):
+When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports five `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust):
 
 | Export | Signature | Success Return | Error Return (`JsValue`) |
 | --- | --- | --- | --- |
@@ -169,6 +169,6 @@ When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target w
 | `compile_to_clickhouse` | `(input: &str) -> Result<String, JsValue>` | ClickHouse SQL string (parameters inlined; trusted-tooling-only) | Error message string |
 | `validate` | `(input: &str) -> Result<String, JsValue>` | `"{}"` (empty JSON object string) | JSON array string of `Diagnostic` objects (`serde_json::to_string(&bundle.diagnostics)`) |
 | `known_fields` | `() -> String` | JSON array string of known field names from `Schema::default_for(Target::DuckDB)` (fallback `"[]"`) | N/A |
-| `language_catalog` | `() -> String` | JSON string describing the structured LQL language catalog (fallback `"{}"`) | N/A |
+| `language_catalog` | `() -> String` | Pretty-printed JSON `LanguageCatalog` string from `language_catalog_json()` (fallback `"{}"`) | N/A |
 
 PostgreSQL compilation is available via the Rust library (`Target::PostgreSQL`, `compile_to_postgres`, `render_query`) and the JSON-RPC `compile` / `check` methods; it is not currently exported as a separate `wasm_bindgen` function.

@@ -39,7 +39,7 @@ Additional connection flags for `query`, `connect`, and `shell`: `--collector`, 
 
 ## WASM Exports Summary
 
-When compiled for `wasm32`, `lql` exports four `wasm_bindgen` functions (`src/lib.rs`). See [`protocol.md`](protocol.md#wasm-exports) for full return and error formats:
+When compiled for `wasm32`, `lql` exports five `wasm_bindgen` functions (`src/lib.rs`). See [`protocol.md`](protocol.md#wasm-exports) for full return and error formats:
 
 - `compile_to_duckdb(input: &str) -> Result<String, JsValue>`
 - `compile_to_clickhouse(input: &str) -> Result<String, JsValue>`

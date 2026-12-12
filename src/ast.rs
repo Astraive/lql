@@ -276,6 +276,19 @@ impl Duration {
     }
 }
 
+impl std::fmt::Display for DurationUnit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DurationUnit::Milliseconds => "ms",
+            DurationUnit::Seconds => "s",
+            DurationUnit::Minutes => "m",
+            DurationUnit::Hours => "h",
+            DurationUnit::Days => "d",
+            DurationUnit::Weeks => "w",
+        })
+    }
+}
+
 impl Source {
     /// Returns the default table name for this source.
     pub fn table_name(&self) -> &str {

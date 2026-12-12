@@ -59,7 +59,9 @@ mod tests {
     #[test]
     fn sort_multiple_keys() {
         let sql = compile_query("from events | sort timestamp asc, event_id asc");
-        assert!(sql.contains(r#"ORDER BY q."timestamp" ASC, q."event_id" ASC"#));
+        assert!(
+            sql.contains(r#"ORDER BY q."timestamp" ASC NULLS LAST, q."event_id" ASC NULLS LAST"#)
+        );
     }
 
     #[test]

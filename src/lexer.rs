@@ -32,6 +32,7 @@ pub enum Token {
     As,
     Asc,
     Desc,
+    Nulls,
     And,
     Or,
     Not,
@@ -462,6 +463,7 @@ impl Lexer {
             "as" => Ok(Token::As),
             "asc" | "ascending" => Ok(Token::Asc),
             "desc" | "descending" => Ok(Token::Desc),
+            "nulls" => Ok(Token::Nulls),
             "and" => Ok(Token::And),
             "or" => Ok(Token::Or),
             "not" => Ok(Token::Not),
@@ -589,5 +591,14 @@ mod tests {
             spans,
             spanned.iter().map(|token| token.span).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn sort_nulls_keywords() {
+        let tokens =
+            tokenize("from events | sort duration_ms desc nulls first, event_id asc nulls last");
+        assert!(tokens.contains(&Token::Nulls));
+        assert!(tokens.contains(&Token::First));
+        assert!(tokens.contains(&Token::Last));
     }
 }

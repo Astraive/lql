@@ -223,7 +223,14 @@ fn render_relation(
             let inner = render_relation(input, ctx)?;
             let values = keys
                 .iter()
-                .map(|(expr, order)| Ok(format!("{} {}", render_expr(expr, ctx, "q")?, order)))
+                .map(|(expr, order, nulls)| {
+                    Ok(format!(
+                        "{} {} {}",
+                        render_expr(expr, ctx, "q")?,
+                        order,
+                        nulls
+                    ))
+                })
                 .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
             Ok(format!(
                 "SELECT * FROM ({}) AS q ORDER BY {}",
@@ -298,12 +305,12 @@ fn render_aggregate(
         // dialect-appropriate aggregate functions instead.
         (AggFunction::First, Some(value)) => match ctx.target {
             Target::DuckDB => format!("FIRST({})", value),
-            Target::ClickHouse => format!("any({})", value),
+            Target::ClickHouse => format!("anyRespectNulls({})", value),
             Target::PostgreSQL => format!("(array_agg({}))[1]", value),
         },
         (AggFunction::Last, Some(value)) => match ctx.target {
             Target::DuckDB => format!("LAST({})", value),
-            Target::ClickHouse => format!("anyLast({})", value),
+            Target::ClickHouse => format!("anyLastRespectNulls({})", value),
             Target::PostgreSQL => {
                 format!(
                     "(array_agg({}))[array_length(array_agg({}), 1)]",

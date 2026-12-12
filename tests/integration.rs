@@ -942,13 +942,13 @@ fn first_and_last_aggregates_render_as_dialect_aggregates() {
 
     let clickhouse_first = compile_to_clickhouse("from events | summarize first(service)").unwrap();
     assert!(
-        clickhouse_first.contains("any(q.`service`)"),
+        clickhouse_first.contains("anyRespectNulls(q.`service`)"),
         "{clickhouse_first}"
     );
 
     let clickhouse_last = compile_to_clickhouse("from events | summarize last(service)").unwrap();
     assert!(
-        clickhouse_last.contains("anyLast(q.`service`)"),
+        clickhouse_last.contains("anyLastRespectNulls(q.`service`)"),
         "{clickhouse_last}"
     );
 
@@ -1587,4 +1587,192 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     let shallow = "from events | where (((((1)))))";
     assert!(lql::parse_with_max_depth(shallow, 3).is_err());
     assert!(lql::parse_with_max_depth(shallow, 10).is_ok());
+}
+
+#[test]
+fn sort_null_placement_parity_across_all_targets() {
+    // Ascending sort defaults to NULLS LAST across all targets
+    let asc_query = "from events | sort duration_ms asc";
+    let duckdb = compile_to_duckdb(asc_query).unwrap();
+    let clickhouse = compile_to_clickhouse(asc_query).unwrap();
+    let postgres = compile_to_postgres(asc_query).unwrap();
+    assert!(
+        duckdb.contains(r#"ORDER BY q."duration_ms" ASC NULLS LAST"#),
+        "{duckdb}"
+    );
+    assert!(
+        clickhouse.contains("ORDER BY q.`duration_ms` ASC NULLS LAST"),
+        "{clickhouse}"
+    );
+    assert!(
+        postgres.contains(r#"ORDER BY q."duration_ms" ASC NULLS LAST"#),
+        "{postgres}"
+    );
+
+    // Multi-key descending + ascending sort emits explicit NULLS LAST for every key
+    let desc_multi =
+        "from events | project event_id, duration_ms | sort duration_ms desc, event_id asc";
+    let duckdb = compile_to_duckdb(desc_multi).unwrap();
+    let clickhouse = compile_to_clickhouse(desc_multi).unwrap();
+    let postgres = compile_to_postgres(desc_multi).unwrap();
+    assert!(
+        duckdb.contains(r#"ORDER BY q."duration_ms" DESC NULLS LAST, q."event_id" ASC NULLS LAST"#),
+        "{duckdb}"
+    );
+    assert!(
+        clickhouse
+            .contains("ORDER BY q.`duration_ms` DESC NULLS LAST, q.`event_id` ASC NULLS LAST"),
+        "{clickhouse}"
+    );
+    assert!(
+        postgres
+            .contains(r#"ORDER BY q."duration_ms" DESC NULLS LAST, q."event_id" ASC NULLS LAST"#),
+        "{postgres}"
+    );
+
+    // Explicit NULLS FIRST on descending sort
+    let nulls_first = "from events | sort duration_ms desc nulls first";
+    let duckdb = compile_to_duckdb(nulls_first).unwrap();
+    let clickhouse = compile_to_clickhouse(nulls_first).unwrap();
+    let postgres = compile_to_postgres(nulls_first).unwrap();
+    assert!(
+        duckdb.contains(r#"ORDER BY q."duration_ms" DESC NULLS FIRST"#),
+        "{duckdb}"
+    );
+    assert!(
+        clickhouse.contains("ORDER BY q.`duration_ms` DESC NULLS FIRST"),
+        "{clickhouse}"
+    );
+    assert!(
+        postgres.contains(r#"ORDER BY q."duration_ms" DESC NULLS FIRST"#),
+        "{postgres}"
+    );
+}
+
+#[test]
+fn top_stage_emits_explicit_nulls_order_across_all_targets() {
+    let top_default = "from events | top 3 by duration_ms";
+    let duckdb = compile_to_duckdb(top_default).unwrap();
+    let clickhouse = compile_to_clickhouse(top_default).unwrap();
+    let postgres = compile_to_postgres(top_default).unwrap();
+    assert!(
+        duckdb.contains(r#"ORDER BY q."duration_ms" DESC NULLS LAST"#)
+            && duckdb.contains("LIMIT 3"),
+        "{duckdb}"
+    );
+    assert!(
+        clickhouse.contains("ORDER BY q.`duration_ms` DESC NULLS LAST")
+            && clickhouse.contains("LIMIT 3"),
+        "{clickhouse}"
+    );
+    assert!(
+        postgres.contains(r#"ORDER BY q."duration_ms" DESC NULLS LAST"#)
+            && postgres.contains("LIMIT 3"),
+        "{postgres}"
+    );
+
+    let top_nulls_first = "from events | top 3 desc nulls first by duration_ms";
+    let duckdb = compile_to_duckdb(top_nulls_first).unwrap();
+    let clickhouse = compile_to_clickhouse(top_nulls_first).unwrap();
+    let postgres = compile_to_postgres(top_nulls_first).unwrap();
+    assert!(
+        duckdb.contains(r#"ORDER BY q."duration_ms" DESC NULLS FIRST"#),
+        "{duckdb}"
+    );
+    assert!(
+        clickhouse.contains("ORDER BY q.`duration_ms` DESC NULLS FIRST"),
+        "{clickhouse}"
+    );
+    assert!(
+        postgres.contains(r#"ORDER BY q."duration_ms" DESC NULLS FIRST"#),
+        "{postgres}"
+    );
+}
+
+#[test]
+fn ordered_first_last_over_nullable_column_parity_across_all_targets() {
+    let query = r#"from events | where service = "api_v1" | sort event_id asc | summarize f = first(duration_ms), l = last(duration_ms)"#;
+
+    let duckdb = compile_to_duckdb(query).unwrap();
+    assert!(
+        duckdb.contains(r#"ORDER BY q."event_id" ASC NULLS LAST"#),
+        "{duckdb}"
+    );
+    assert!(
+        duckdb.contains(r#"FIRST(q."duration_ms") AS "f""#),
+        "{duckdb}"
+    );
+    assert!(
+        duckdb.contains(r#"LAST(q."duration_ms") AS "l""#),
+        "{duckdb}"
+    );
+
+    let clickhouse = compile_to_clickhouse(query).unwrap();
+    assert!(
+        clickhouse.contains("ORDER BY q.`event_id` ASC NULLS LAST"),
+        "{clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("anyRespectNulls(q.`duration_ms`) AS `f`"),
+        "{clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("anyLastRespectNulls(q.`duration_ms`) AS `l`"),
+        "{clickhouse}"
+    );
+
+    let postgres = compile_to_postgres(query).unwrap();
+    assert!(
+        postgres.contains(r#"ORDER BY q."event_id" ASC NULLS LAST"#),
+        "{postgres}"
+    );
+    assert!(
+        postgres.contains(r#"(array_agg(q."duration_ms"))[1] AS "f""#),
+        "{postgres}"
+    );
+    assert!(
+        postgres.contains(
+            r#"(array_agg(q."duration_ms"))[array_length(array_agg(q."duration_ms"), 1)] AS "l""#
+        ),
+        "{postgres}"
+    );
+}
+
+#[test]
+fn legacy_serialized_sort_and_top_ast_default_to_nulls_last() {
+    let legacy_pipeline_json = serde_json::json!({
+        "statements": [
+            { "From": "Events" },
+            { "Sort": { "field": { "Column": "duration_ms" }, "order": "Desc" } },
+            { "SortBy": { "keys": [[{ "Column": "duration_ms" }, "Desc"], [{ "Column": "event_id" }, "Asc"]] } },
+            { "Top": { "count": 3, "by": [{ "Column": "duration_ms" }], "order": "Desc" } }
+        ]
+    });
+
+    let pipeline: lql::Pipeline = serde_json::from_value(legacy_pipeline_json).unwrap();
+    assert!(matches!(
+        &pipeline.statements[1],
+        lql::Statement::Sort {
+            order: lql::Order::Desc,
+            nulls: lql::NullsOrder::Last,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &pipeline.statements[2],
+        lql::Statement::SortBy { keys }
+            if keys == &vec![
+                (lql::Expr::Column("duration_ms".to_string()), lql::Order::Desc, lql::NullsOrder::Last),
+                (lql::Expr::Column("event_id".to_string()), lql::Order::Asc, lql::NullsOrder::Last),
+            ]
+    ));
+    assert!(matches!(
+        &pipeline.statements[3],
+        lql::Statement::Top {
+            count: 3,
+            order: lql::Order::Desc,
+            nulls: lql::NullsOrder::Last,
+            ..
+        }
+    ));
 }

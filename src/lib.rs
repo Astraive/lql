@@ -1,7 +1,7 @@
 //! Loza Query Language (LQL)
 //!
 //! Public compilation follows one explicit sequence:
-//! `parse` -> `analyze` -> `compiler::render`.
+//! `parse` -> `analyze` -> `optimize` -> `compiler::render`.
 
 pub mod ast;
 pub mod compiler;
@@ -11,6 +11,7 @@ pub mod functions;
 pub mod ir;
 pub mod lexer;
 pub mod limits;
+pub mod optimize;
 pub mod parser;
 pub mod protocol;
 pub mod schema;
@@ -27,6 +28,7 @@ pub use ir::{
     ValueType,
 };
 pub use limits::{CompileBudget, CompileLimits};
+pub use optimize::optimize;
 pub use schema::Schema;
 
 /// Default maximum expression nesting depth (see [`parser::DEFAULT_MAX_DEPTH`]).
@@ -52,9 +54,10 @@ pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Pipeline, L
 /// Parse LQL input into an AST pipeline using explicit [`CompileLimits`].
 pub fn parse_with_limits(input: &str, limits: &CompileLimits) -> Result<Pipeline, LqlError> {
     let mut lexer = lexer::Lexer::with_limits(input, *limits);
-    let tokens = lexer.tokenize()?;
+    let tokens = lexer.tokenize_spanned()?;
     let budget = lexer.into_budget();
-    parser::Parser::with_max_depth_and_budget(tokens, limits.max_expression_depth, budget).parse()
+    parser::Parser::from_spanned_tokens_with_budget(tokens, limits.max_expression_depth, budget)
+        .parse()
 }
 
 /// Parse LQL input and retain token and statement byte ranges.
@@ -185,7 +188,8 @@ pub fn render_query_with_limits(
         Target::PostgreSQL => AnalysisOptions::postgres(),
     };
     let typed = analyze_source_with_limits(input, &options, limits)?;
-    compiler::render(&typed, target)
+    let optimized = optimize::optimize(&typed);
+    compiler::render(&optimized, target)
 }
 /// Parse, bind named `$name` parameters, and render with trusted scope.
 pub fn render_query_with_parameters(
@@ -301,7 +305,8 @@ pub(crate) fn render_parsed_with_options_and_budget(
         synthetic_statement_index,
         budget,
     )?;
-    compiler::render(&typed, target)
+    let optimized = optimize::optimize(&typed);
+    compiler::render(&optimized, target)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1276,5 +1281,96 @@ mod tests {
         let error = analyze_source(input, &options).unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "limit 1");
+    }
+
+    #[test]
+    fn syntax_diagnostics_report_exact_utf8_spans_and_lql_tokens_across_entry_points() {
+        // Missing `|` before `where` on line 2 after multi-byte UTF-8 comment & string.
+        let missing_pipe = "from events # café\nwhere message = \"é\"";
+        let expected_start = missing_pipe.find("where").unwrap();
+        let expected_span = Span::new(expected_start, expected_start + "where".len());
+
+        for bundle in [
+            parse_diagnostics(missing_pipe).unwrap_err(),
+            analyze_source(missing_pipe, &AnalysisOptions::duckdb()).unwrap_err(),
+            render_query(missing_pipe, Target::DuckDB).unwrap_err(),
+        ] {
+            let diag = &bundle.diagnostics[0];
+            assert_eq!(diag.code, "LQL003");
+            assert_eq!(diag.primary_span, Some(expected_span));
+            assert_eq!(diag.message, "unexpected token 'where', expected |");
+            assert!(!diag.message.contains("Pipe"));
+            assert!(!diag.message.contains("Where"));
+            assert!(!diag.message.contains("at position"));
+            assert_eq!(
+                diag.render(missing_pipe),
+                "error[LQL003] at 2:1: unexpected token 'where', expected | (\"where\")"
+            );
+        }
+
+        // Missing `)` before `|`: expected symbol must be `)` instead of `RParen`.
+        let missing_rparen = "from events\n| where (message = \"é\" | limit 5";
+        let pipe_start = missing_rparen.rfind('|').unwrap();
+        let bundle = parse_diagnostics(missing_rparen).unwrap_err();
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, "LQL003");
+        assert_eq!(
+            diag.primary_span,
+            Some(Span::new(pipe_start, pipe_start + 1))
+        );
+        assert_eq!(diag.message, "unexpected token '|', expected )");
+        assert!(!diag.message.contains("RParen"));
+        assert!(!diag.message.contains("Pipe"));
+        assert_eq!(
+            diag.render(missing_rparen),
+            "error[LQL003] at 2:24: unexpected token '|', expected ) (\"|\")"
+        );
+    }
+
+    #[test]
+    fn unexpected_eof_reports_eof_span_and_coordinates() {
+        let input = "from events # café\n| where level =";
+        let bundle = parse_diagnostics(input).unwrap_err();
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, "LQL002");
+        assert_eq!(diag.primary_span, Some(Span::empty(input.len())));
+        assert_eq!(
+            diag.render(input),
+            "error[LQL002] at 2:16: unexpected end of input"
+        );
+    }
+
+    #[test]
+    fn unclosed_string_and_overflowing_number_render_accurate_coordinates() {
+        let unclosed_double = "from events # café\n| where message = \"héllo";
+        let quote_offset = unclosed_double.find('"').unwrap();
+        let bundle = render_query(unclosed_double, Target::DuckDB).unwrap_err();
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, "LQL002");
+        assert_eq!(
+            diag.primary_span,
+            Some(Span::new(quote_offset, quote_offset + 1))
+        );
+        assert_eq!(
+            diag.render(unclosed_double),
+            "error[LQL002] at 2:19: unclosed string literal (\"\\\"\")"
+        );
+
+        let huge = "999999999999999999999999999999";
+        let overflowing = format!("from events | where message = \"café\" and status = {huge}");
+        let huge_offset = overflowing.find(huge).unwrap();
+        let bundle = analyze_source(&overflowing, &AnalysisOptions::duckdb()).unwrap_err();
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, "LQL001");
+        assert_eq!(
+            diag.primary_span,
+            Some(Span::new(huge_offset, huge_offset + huge.len()))
+        );
+        assert!(!diag.message.contains("'0'"));
+        assert!(!diag.message.contains("'.'"));
+        assert_eq!(
+            diag.render(&overflowing),
+            format!("error[LQL001] at 1:51: invalid numeric literal '{huge}' (\"{huge}\")")
+        );
     }
 }

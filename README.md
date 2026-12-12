@@ -44,6 +44,45 @@ produced.
 > `render_query_with_parameters` and bind the returned parameters through your
 > database driver instead.
 
+## Specifications
+
+Versioned specifications for LQL `0.5.1` (language version `0.1`, JSON-RPC protocol version `1`) live under [`docs/`](docs/README.md):
+
+- [Grammar](docs/grammar.md) — lexical rules, literals, operators, pipeline stages, and parser recursion limit
+- [Semantics](docs/semantics.md) — lexical stage scoping, type rules, dialect differences, parameter binding, trusted scope, and diagnostics
+- [Function Catalog](docs/function-catalog.md) — scalar functions (`FUNCTION_CATALOG`) and `summarize` aggregates across DuckDB, ClickHouse, and PostgreSQL
+- [Schema Contract](docs/schema.md) — `v1` schema documents, physical storage mappings, safety limits, and bundled `loza-v1` schema
+- [Query Policy](docs/policy.md) — `QueryPolicy` guardrails, wildcard restrictions, and policy diagnostic codes
+- [JSON-RPC & WASM Protocol](docs/protocol.md) — `serve --stdio` framing, RPC methods, `CompiledQuery` envelopes, and browser WASM exports
+
+## CLI subcommands
+
+The `lql` binary (`src/bin/lql.rs`) supports offline compilation, validation, JSON-RPC serving, and Collector-backed live queries. Global flags `--help` (`-h`), `--version` (`-v`), and `--json` may be passed before the subcommand (`--json` is also accepted after offline subcommands):
+
+| Subcommand | Usage | Description |
+| --- | --- | --- |
+| `compile` | `lql compile [--json] <query>` | Compile LQL to a DuckDB parameterized plan (reads stdin if `<query>` is omitted) |
+| `compile-ch` | `lql compile-ch [--json] <query>` | Compile LQL to a ClickHouse parameterized plan (reads stdin if `<query>` is omitted) |
+| `check` | `lql check [--json] <query>` | Parse and analyze LQL against default DuckDB options |
+| `fields` | `lql fields [--json]` | List known fields from the default `loza-v1` schema |
+| `serve --stdio` | `lql serve --stdio` | Start the line-delimited JSON-RPC compiler service (`protocol_version = 1`, `language_version = "0.1"`) |
+| `query` | `lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value] [--limit N] [--format table\|json\|csv] [--json]` | Run a query against a Collector endpoint (reads stdin if `--query` is omitted) |
+| `connect` | `lql connect [<dsn>] [--database-connection NAME]` | Open an interactive LQL shell against a Collector DSN |
+| `shell` | `lql shell [<dsn>] [--database-connection NAME]` | Alias for `connect` |
+
+Additional connection flags for `query`, `connect`, and `shell`: `--endpoint`, `--collector`, `--env`, `--service`, `--username`, `--password-env`, and `--api-key-env` (plain `--password` and `--api-key` are rejected).
+
+## WASM exports
+
+When compiled for `wasm32-unknown-unknown` (`wasm-pack build . --target web --release`), `src/lib.rs` exports four `wasm_bindgen` functions for browser editor integration (never server authorization):
+
+- `compile_to_duckdb(input: &str) -> Result<String, JsValue>` — returns DuckDB SQL with parameters inlined (trusted-tooling-only), or an error message string.
+- `compile_to_clickhouse(input: &str) -> Result<String, JsValue>` — returns ClickHouse SQL with parameters inlined (trusted-tooling-only), or an error message string.
+- `validate(input: &str) -> Result<String, JsValue>` — returns `"{}"` when valid, or a JSON array string of structured `Diagnostic` objects on failure.
+- `known_fields() -> String` — returns a JSON array string of known field names from the default `loza-v1` schema (fallback `"[]"`).
+
+PostgreSQL compilation is supported via the Rust library (`Target::PostgreSQL`, `render_query`, `compile_to_postgres`) and the JSON-RPC `compile` / `check` methods.
+
 ## Collector-managed database targets
 
 The released client uses only `loza://` Collector DSNs for transport and

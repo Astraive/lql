@@ -172,15 +172,19 @@ impl std::error::Error for DiagnosticBundle {}
 /// convert it to a serializable DiagnosticBundle.
 #[derive(Debug, Clone, Error)]
 pub enum LqlError {
-    #[error("unexpected character '{char}' at position {pos}")]
+    #[error("unexpected character '{char}'")]
     UnexpectedChar { char: char, pos: usize },
+    #[error("invalid numeric literal '{literal}'")]
+    InvalidNumber { literal: String, span: Span },
     #[error("unexpected end of input")]
-    UnexpectedEof,
-    #[error("unexpected token '{token}' at position {pos}, expected {expected}")]
+    UnexpectedEof { span: Option<Span> },
+    #[error("unclosed string literal")]
+    UnclosedString { span: Span },
+    #[error("unexpected token '{token}', expected {expected}")]
     UnexpectedToken {
         token: String,
         expected: String,
-        pos: usize,
+        span: Span,
     },
     #[error("expression nesting depth exceeds the configured limit of {max_depth}")]
     RecursionLimitExceeded { max_depth: usize },
@@ -207,8 +211,8 @@ pub enum LqlError {
 impl LqlError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::UnexpectedChar { .. } => "LQL001",
-            Self::UnexpectedEof => "LQL002",
+            Self::UnexpectedChar { .. } | Self::InvalidNumber { .. } => "LQL001",
+            Self::UnexpectedEof { .. } | Self::UnclosedString { .. } => "LQL002",
             Self::UnexpectedToken { .. } => "LQL003",
             Self::RecursionLimitExceeded { .. } => "LQL004",
             Self::InputTooLarge { .. } => "LQL005",
@@ -225,20 +229,22 @@ impl LqlError {
 
     pub fn span(&self) -> Option<Span> {
         match self {
-            Self::UnexpectedChar { pos, .. } | Self::UnexpectedToken { pos, .. } => {
-                Some(Span::new(*pos, pos.saturating_add(1)))
+            Self::UnexpectedChar { char, pos } => {
+                Some(Span::new(*pos, pos.saturating_add(char.len_utf8())))
             }
-            Self::UnexpectedEof
-            | Self::RecursionLimitExceeded { .. }
+            Self::UnexpectedEof { span } | Self::Compile { span, .. } => *span,
+            Self::RecursionLimitExceeded { .. }
             | Self::InputTooLarge { .. }
             | Self::TokenLimitExceeded { .. }
             | Self::CompileTimeout { .. } => None,
-            Self::UnknownFunction { span, .. }
+            Self::InvalidNumber { span, .. }
+            | Self::UnclosedString { span }
+            | Self::UnexpectedToken { span, .. }
+            | Self::UnknownFunction { span, .. }
             | Self::UnknownField { span, .. }
             | Self::TypeMismatch { span, .. }
             | Self::InvalidDuration { span, .. }
             | Self::InvalidAggregation { span, .. } => Some(*span),
-            Self::Compile { span, .. } => *span,
         }
     }
 
@@ -252,10 +258,6 @@ impl LqlError {
 }
 
 pub fn line_column(source: &str, byte_offset: usize) -> (usize, usize) {
-    let mut offset = byte_offset.min(source.len());
-    while offset > 0 && !source.is_char_boundary(offset) {
-        offset -= 1;
-    }
     // Clamp to a valid UTF-8 char boundary before slicing: a caller-supplied
     // offset may land in the middle of a multi-byte character, which would
     // otherwise panic on `&source[..offset]`.

@@ -1588,3 +1588,156 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     assert!(lql::parse_with_max_depth(shallow, 3).is_err());
     assert!(lql::parse_with_max_depth(shallow, 10).is_ok());
 }
+
+#[test]
+fn aggregate_bin_group_expression_is_aliased_across_dialects() {
+    let query = "from events | summarize cnt = count() by bin(timestamp, 5m) | sort bin asc";
+
+    let duckdb = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duckdb.sql.contains(
+            r#"SELECT time_bucket((? * INTERVAL '1 minute'), q."timestamp") AS "bin", COUNT(*) AS "cnt""#
+        ),
+        "DuckDB: {}",
+        duckdb.sql
+    );
+    assert!(duckdb.sql.contains("GROUP BY 1"), "DuckDB: {}", duckdb.sql);
+    assert!(
+        duckdb.sql.contains(r#"ORDER BY q."bin" ASC"#),
+        "DuckDB: {}",
+        duckdb.sql
+    );
+    assert_eq!(duckdb.parameters.len(), 1);
+    assert_eq!(duckdb.parameters[0].value, serde_json::json!(5));
+
+    let postgres = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        postgres.sql.contains(
+            r#"SELECT date_bin(($1 * INTERVAL '1 minute'), q."timestamp", TIMESTAMP 'epoch') AS "bin", COUNT(*) AS "cnt""#
+        ),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.contains("GROUP BY 1"),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.contains(r#"ORDER BY q."bin" ASC"#),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert_eq!(postgres.parameters.len(), 1);
+    assert_eq!(postgres.parameters[0].value, serde_json::json!(5));
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse.sql.contains(
+            "SELECT toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `bin`, COUNT(*) AS `cnt`"
+        ),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse
+            .sql
+            .contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute({p1:Int64}))"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        !clickhouse.sql.contains("GROUP BY 1"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    let group_by_segment = clickhouse
+        .sql
+        .split("GROUP BY ")
+        .nth(1)
+        .expect("ClickHouse GROUP BY clause")
+        .split(") AS q")
+        .next()
+        .expect("ClickHouse GROUP BY end");
+    assert!(
+        !group_by_segment.contains(" AS "),
+        "ClickHouse GROUP BY must not include AS alias: {group_by_segment}"
+    );
+    assert!(
+        clickhouse.sql.contains("ORDER BY q.`bin` ASC"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 2);
+    assert_eq!(clickhouse.parameters[0].value, serde_json::json!(5));
+    assert_eq!(clickhouse.parameters[1].value, serde_json::json!(5));
+}
+
+#[test]
+fn aggregate_function_group_expression_is_aliased_for_downstream_filter() {
+    let query = r#"from events | summarize count() by tolower(service) | where tolower = "api""#;
+
+    let duckdb = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duckdb
+            .sql
+            .contains(r#"SELECT LOWER(q."service") AS "tolower", COUNT(*) AS "count""#),
+        "DuckDB: {}",
+        duckdb.sql
+    );
+    assert!(duckdb.sql.contains("GROUP BY 1"), "DuckDB: {}", duckdb.sql);
+    assert!(
+        duckdb.sql.contains(r#"WHERE (q."tolower" = ?)"#),
+        "DuckDB: {}",
+        duckdb.sql
+    );
+    assert_eq!(duckdb.parameters.len(), 1);
+    assert_eq!(duckdb.parameters[0].value, serde_json::json!("api"));
+
+    let postgres = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        postgres
+            .sql
+            .contains(r#"SELECT LOWER(q."service") AS "tolower", COUNT(*) AS "count""#),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.contains("GROUP BY 1"),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.contains(r#"WHERE (q."tolower" = $1)"#),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert_eq!(postgres.parameters.len(), 1);
+    assert_eq!(postgres.parameters[0].value, serde_json::json!("api"));
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse
+            .sql
+            .contains("SELECT LOWER(q.`service`) AS `tolower`, COUNT(*) AS `count`"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains("GROUP BY LOWER(q.`service`)"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        !clickhouse.sql.contains("GROUP BY LOWER(q.`service`) AS"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains("WHERE (q.`tolower` = {p0:String})"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 1);
+    assert_eq!(clickhouse.parameters[0].value, serde_json::json!("api"));
+}

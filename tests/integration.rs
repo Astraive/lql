@@ -147,7 +147,7 @@ fn averages_report_target_and_input_aware_types() {
     for (target, expected_type) in [
         (Target::DuckDB, ValueType::Float),
         (Target::ClickHouse, ValueType::Float),
-        (Target::PostgreSQL, ValueType::Decimal),
+        (Target::PostgreSQL, ValueType::Float),
     ] {
         let plan = lql::render_query_with_options(
             "from events | summarize avg(status_code / status_code)",
@@ -1143,20 +1143,24 @@ fn division_types_and_sql_match_backend_semantics() {
     let postgres_int_division =
         render_query("from events | project 5 / 2", Target::PostgreSQL).unwrap();
     assert!(
-        postgres_int_division.sql.contains("($1 / $2)"),
-        "PostgreSQL integer division must retain native truncating `/`: {}",
+        postgres_int_division
+            .sql
+            .contains("(CAST($1 AS DOUBLE PRECISION) / $2)"),
+        "PostgreSQL integer division must cast dividend to DOUBLE PRECISION: {}",
         postgres_int_division.sql
     );
     assert_eq!(
         postgres_int_division.output_schema[0].field_type,
-        ValueType::Int
+        ValueType::Float
     );
 
     let postgres_mixed_division =
         render_query("from events | project 5 / 2.0", Target::PostgreSQL).unwrap();
     assert!(
-        postgres_mixed_division.sql.contains("($1 / $2)"),
-        "mixed numeric division should use PostgreSQL's native floating `/`: {}",
+        postgres_mixed_division
+            .sql
+            .contains("(CAST($1 AS DOUBLE PRECISION) / $2)"),
+        "PostgreSQL mixed division must cast dividend to DOUBLE PRECISION: {}",
         postgres_mixed_division.sql
     );
     assert_eq!(
@@ -1168,6 +1172,79 @@ fn division_types_and_sql_match_backend_semantics() {
         let plan = render_query("from events | project 5 / 2", target).unwrap();
         assert_eq!(plan.output_schema[0].field_type, ValueType::Float);
         assert!(!plan.sql.contains("CAST("), "{target:?}: {}", plan.sql);
+    }
+}
+
+#[test]
+fn postgres_startswith_and_endswith_escape_wildcards() {
+    let starts = render_query(
+        r#"from events | where service startswith "api_v1%""#,
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        starts.sql.contains(r#"starts_with(q."service", $1)"#),
+        "PostgreSQL startswith must use starts_with(): {}",
+        starts.sql
+    );
+    assert!(
+        !starts.sql.contains("LIKE"),
+        "PostgreSQL startswith must not emit LIKE: {}",
+        starts.sql
+    );
+
+    let ends = render_query(
+        r#"from events | where service endswith "v1_0%!""#,
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        ends.sql.contains(
+            r#"q."service" LIKE ('%' || REPLACE(REPLACE(REPLACE($1, '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'"#
+        ),
+        "PostgreSQL endswith must escape LIKE wildcards: {}",
+        ends.sql
+    );
+}
+
+#[test]
+fn postgres_two_arg_round_casts_arguments_and_result() {
+    let pg_two_arg = render_query(
+        "from events | project round(duration_ms, 1)",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        pg_two_arg.sql.contains(
+            r#"CAST(ROUND(CAST(q."duration_ms" AS NUMERIC), CAST($1 AS INTEGER)) AS DOUBLE PRECISION)"#
+        ),
+        "PostgreSQL 2-arg round must cast to NUMERIC/INTEGER and back to DOUBLE PRECISION: {}",
+        pg_two_arg.sql
+    );
+
+    let pg_one_arg = render_query(
+        "from events | project round(duration_ms)",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        pg_one_arg.sql.contains(r#"ROUND(q."duration_ms")"#),
+        "PostgreSQL 1-arg round must remain uncast ROUND(): {}",
+        pg_one_arg.sql
+    );
+    assert!(
+        !pg_one_arg.sql.contains("NUMERIC"),
+        "PostgreSQL 1-arg round must not cast to NUMERIC: {}",
+        pg_one_arg.sql
+    );
+
+    for target in [Target::DuckDB, Target::ClickHouse] {
+        let plan = render_query("from events | project round(duration_ms, 1)", target).unwrap();
+        assert!(
+            plan.sql.contains("ROUND(") && !plan.sql.contains("NUMERIC"),
+            "{target:?} 2-arg round must remain uncast: {}",
+            plan.sql
+        );
     }
 }
 

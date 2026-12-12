@@ -389,12 +389,15 @@ fn render_expr(
                 BinOp::StartsWith => match ctx.target {
                     Target::DuckDB => format!("starts_with({}, {})", left_value, right_value),
                     Target::ClickHouse => format!("startsWith({}, {})", left_value, right_value),
-                    Target::PostgreSQL => format!("{} LIKE ({} || '%')", left_value, right_value),
+                    Target::PostgreSQL => format!("starts_with({}, {})", left_value, right_value),
                 },
                 BinOp::EndsWith => match ctx.target {
                     Target::DuckDB => format!("ends_with({}, {})", left_value, right_value),
                     Target::ClickHouse => format!("endsWith({}, {})", left_value, right_value),
-                    Target::PostgreSQL => format!("{} LIKE ('%' || {})", left_value, right_value),
+                    Target::PostgreSQL => format!(
+                        "{} LIKE ('%' || REPLACE(REPLACE(REPLACE({}, '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'",
+                        left_value, right_value
+                    ),
                 },
                 BinOp::Matches | BinOp::NotMatches => match ctx.target {
                     Target::DuckDB => format!(
@@ -428,6 +431,9 @@ fn render_expr(
                         right_value
                     ),
                 },
+                BinOp::Div if ctx.target == Target::PostgreSQL => {
+                    format!("CAST({} AS DOUBLE PRECISION) / {}", left_value, right_value)
+                }
                 _ => format!("{} {} {}", left_value, op, right_value),
             };
             Ok(format!("({})", rendered))
@@ -540,7 +546,16 @@ fn render_expr(
                     Target::PostgreSQL => format!("CAST({} AS DOUBLE PRECISION)", values[0]),
                 },
                 "abs" => format!("ABS({})", values[0]),
-                "round" => format!("ROUND({})", values.join(", ")),
+                "round" => {
+                    if ctx.target == Target::PostgreSQL && values.len() == 2 {
+                        format!(
+                            "CAST(ROUND(CAST({} AS NUMERIC), CAST({} AS INTEGER)) AS DOUBLE PRECISION)",
+                            values[0], values[1]
+                        )
+                    } else {
+                        format!("ROUND({})", values.join(", "))
+                    }
+                }
                 "floor" => format!("FLOOR({})", values[0]),
                 "ceil" => format!("CEIL({})", values[0]),
                 "sqrt" => format!("SQRT({})", values[0]),

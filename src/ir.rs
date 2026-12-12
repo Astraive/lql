@@ -26,6 +26,37 @@ impl ValueType {
     pub fn is_numeric(&self) -> bool {
         matches!(self, Self::Int | Self::Float | Self::Decimal)
     }
+
+    pub fn is_ordered(&self) -> bool {
+        matches!(
+            self,
+            Self::Bool
+                | Self::Int
+                | Self::Float
+                | Self::Decimal
+                | Self::String
+                | Self::Timestamp
+                | Self::Duration
+        )
+    }
+
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Int => "int",
+            Self::Float => "float",
+            Self::Decimal => "decimal",
+            Self::String => "string",
+            Self::Timestamp => "timestamp",
+            Self::Duration => "duration",
+            Self::Json => "json",
+            Self::Array => "array",
+            Self::Object => "object",
+            Self::Dynamic => "dynamic",
+            Self::Unknown => "null",
+        }
+    }
+
     fn from_field(t: &FieldType) -> Self {
         match t {
             FieldType::String => Self::String,
@@ -532,7 +563,8 @@ fn analyze_internal(
         } else {
             SourceSpanCursor::new("", &[])
         };
-        let (spans, policy_spans) = if Some(statement_index) == synthetic_statement_index {
+        let is_synthetic_scope = Some(statement_index) == synthetic_statement_index;
+        let (spans, policy_spans) = if is_synthetic_scope {
             (&mut synthetic_spans, &mut synthetic_policy_spans)
         } else {
             (&mut source_spans, &mut source_policy_spans)
@@ -540,7 +572,22 @@ fn analyze_internal(
         validate_policy_fields(statement, &derived_fields, &options.policy, policy_spans)?;
         root = match statement {
             Statement::Where(expr) => {
-                let typed = type_expr(expr, &columns, options.target, spans)?;
+                let typed = if is_synthetic_scope {
+                    let scope_columns: Vec<TypedColumn> = columns
+                        .iter()
+                        .cloned()
+                        .map(|mut column| {
+                            if column.name == "collector" && column.field_type == ValueType::Object
+                            {
+                                column.field_type = ValueType::String;
+                            }
+                            column
+                        })
+                        .collect();
+                    type_expr(expr, &scope_columns, options.target, spans)?
+                } else {
+                    type_expr(expr, &columns, options.target, spans)?
+                };
                 if typed.field_type != ValueType::Bool {
                     return Err(type_error_at("where predicate must be bool", typed.span));
                 }
@@ -974,6 +1021,90 @@ fn numeric_binary_type(
     }
 }
 
+fn is_unbound_parameter(expr: &TypedExpr) -> bool {
+    matches!(expr.expr, Expr::Parameter(_))
+}
+
+fn common_value_type(left: &ValueType, right: &ValueType) -> Option<ValueType> {
+    if left == &ValueType::Unknown || left == &ValueType::Dynamic {
+        return Some(right.clone());
+    }
+    if right == &ValueType::Unknown || right == &ValueType::Dynamic {
+        return Some(left.clone());
+    }
+    if left == right {
+        return Some(left.clone());
+    }
+    if matches!(
+        (left, right),
+        (ValueType::Timestamp, ValueType::String) | (ValueType::String, ValueType::Timestamp)
+    ) {
+        return Some(ValueType::Timestamp);
+    }
+    if left.is_numeric() && right.is_numeric() {
+        return Some(if left == &ValueType::Float || right == &ValueType::Float {
+            ValueType::Float
+        } else if left == &ValueType::Decimal || right == &ValueType::Decimal {
+            ValueType::Decimal
+        } else {
+            ValueType::Int
+        });
+    }
+    None
+}
+
+fn are_equality_compatible(left: &TypedExpr, right: &TypedExpr) -> bool {
+    is_unbound_parameter(left)
+        || is_unbound_parameter(right)
+        || common_value_type(&left.field_type, &right.field_type).is_some()
+}
+
+fn are_order_compatible(left: &TypedExpr, right: &TypedExpr) -> bool {
+    let left_dynamic = is_unbound_parameter(left) || left.field_type == ValueType::Dynamic;
+    let right_dynamic = is_unbound_parameter(right) || right.field_type == ValueType::Dynamic;
+    match (left_dynamic, right_dynamic) {
+        (true, true) => true,
+        (true, false) => right.field_type.is_ordered(),
+        (false, true) => left.field_type.is_ordered(),
+        (false, false) => {
+            left.field_type.is_ordered()
+                && right.field_type.is_ordered()
+                && common_value_type(&left.field_type, &right.field_type).is_some()
+        }
+    }
+}
+
+fn is_string_operand(expr: &TypedExpr) -> bool {
+    is_unbound_parameter(expr) || matches!(expr.field_type, ValueType::String | ValueType::Dynamic)
+}
+
+fn matches_param_type(arg: &TypedExpr, expected: crate::functions::ParamType) -> bool {
+    if is_unbound_parameter(arg) || arg.field_type == ValueType::Dynamic {
+        return true;
+    }
+    match expected {
+        crate::functions::ParamType::Any => true,
+        crate::functions::ParamType::Bool => arg.field_type == ValueType::Bool,
+        crate::functions::ParamType::Int => arg.field_type == ValueType::Int,
+        crate::functions::ParamType::Numeric => arg.field_type.is_numeric(),
+        crate::functions::ParamType::String => arg.field_type == ValueType::String,
+        crate::functions::ParamType::Timestamp => {
+            matches!(arg.field_type, ValueType::Timestamp | ValueType::String)
+        }
+        crate::functions::ParamType::Duration => arg.field_type == ValueType::Duration,
+        crate::functions::ParamType::Array => arg.field_type == ValueType::Array,
+    }
+}
+
+fn resolve_common_expr_type(args: &[TypedExpr]) -> Option<ValueType> {
+    let first = args.first()?;
+    let mut acc_type = first.field_type.clone();
+    for arg in &args[1..] {
+        acc_type = common_value_type(&acc_type, &arg.field_type)?;
+    }
+    Some(acc_type)
+}
+
 fn type_expr(
     expr: &Expr,
     columns: &[TypedColumn],
@@ -1156,22 +1287,53 @@ fn type_expr(
                         span,
                     ));
                 }
-                BinOp::And
-                | BinOp::Or
-                | BinOp::Eq
-                | BinOp::Neq
-                | BinOp::Gt
-                | BinOp::Lt
-                | BinOp::Gte
-                | BinOp::Lte
-                | BinOp::Like
+                BinOp::And | BinOp::Or => ValueType::Bool,
+                BinOp::Eq | BinOp::Neq => {
+                    if !are_equality_compatible(&l, &r) {
+                        return Err(type_error_at(
+                            &format!(
+                                "cannot compare {} and {} for equality",
+                                l.field_type.label(),
+                                r.field_type.label()
+                            ),
+                            span,
+                        ));
+                    }
+                    ValueType::Bool
+                }
+                BinOp::Gt | BinOp::Lt | BinOp::Gte | BinOp::Lte => {
+                    if !are_order_compatible(&l, &r) {
+                        return Err(type_error_at(
+                            &format!(
+                                "ordered comparison requires compatible ordered operands, found {} and {}",
+                                l.field_type.label(),
+                                r.field_type.label()
+                            ),
+                            span,
+                        ));
+                    }
+                    ValueType::Bool
+                }
+                BinOp::Like
                 | BinOp::NotLike
                 | BinOp::Contains
                 | BinOp::Has
                 | BinOp::StartsWith
                 | BinOp::EndsWith
                 | BinOp::Matches
-                | BinOp::NotMatches => ValueType::Bool,
+                | BinOp::NotMatches => {
+                    if !is_string_operand(&l) || !is_string_operand(&r) {
+                        return Err(type_error_at(
+                            &format!(
+                                "string matching requires string operands, found {} and {}",
+                                l.field_type.label(),
+                                r.field_type.label()
+                            ),
+                            span,
+                        ));
+                    }
+                    ValueType::Bool
+                }
             };
             Ok(TypedExpr {
                 expr: expr.clone(),
@@ -1188,16 +1350,33 @@ fn type_expr(
         } => {
             let left = type_expr(value, columns, target, spans)?;
             let mut end = left.span.end;
+            let mut any_item_nullable = false;
+            let mut typed_items = Vec::with_capacity(values.len());
             for item in values {
-                end = type_expr(item, columns, target, spans)?.span.end;
+                let typed_item = type_expr(item, columns, target, spans)?;
+                end = typed_item.span.end;
+                any_item_nullable |= typed_item.nullable;
+                typed_items.push(typed_item);
             }
             if !spans.structural() {
                 span = Span::new(left.span.start, end);
             }
+            for typed_item in &typed_items {
+                if !are_equality_compatible(&left, typed_item) {
+                    return Err(type_error_at(
+                        &format!(
+                            "in list element of type {} is not compatible with {}",
+                            typed_item.field_type.label(),
+                            left.field_type.label()
+                        ),
+                        span,
+                    ));
+                }
+            }
             Ok(TypedExpr {
                 expr: whole.clone(),
                 field_type: ValueType::Bool,
-                nullable: left.nullable,
+                nullable: left.nullable || any_item_nullable,
                 symbol: None,
                 span,
             })
@@ -1209,15 +1388,29 @@ fn type_expr(
             ..
         } => {
             let left = type_expr(value, columns, target, spans)?;
-            let _low = type_expr(low, columns, target, spans)?;
+            let low = type_expr(low, columns, target, spans)?;
             let high = type_expr(high, columns, target, spans)?;
             if !spans.structural() {
                 span = Span::new(left.span.start, high.span.end);
             }
+            if !are_order_compatible(&left, &low)
+                || !are_order_compatible(&left, &high)
+                || !are_order_compatible(&low, &high)
+            {
+                return Err(type_error_at(
+                    &format!(
+                        "between requires compatible ordered operands, found {}, {}, and {}",
+                        left.field_type.label(),
+                        low.field_type.label(),
+                        high.field_type.label()
+                    ),
+                    span,
+                ));
+            }
             Ok(TypedExpr {
                 expr: whole.clone(),
                 field_type: ValueType::Bool,
-                nullable: left.nullable,
+                nullable: left.nullable || low.nullable || high.nullable,
                 symbol: None,
                 span,
             })
@@ -1252,17 +1445,49 @@ fn type_expr(
             }
             let signature = crate::functions::function_signature(&lower)
                 .expect("is_builtin_function and the catalog must agree");
+            for (index, arg) in typed_args.iter().enumerate() {
+                let expected = signature.params.expected_at(index);
+                if !matches_param_type(arg, expected) {
+                    return Err(type_error_at(
+                        &format!(
+                            "{}() argument {} requires {}, found {}",
+                            signature.name,
+                            index + 1,
+                            expected.label(),
+                            arg.field_type.label()
+                        ),
+                        arg.span,
+                    ));
+                }
+            }
             let ty = match &signature.returns {
                 crate::functions::ReturnType::Fixed(value_type) => value_type.clone(),
                 crate::functions::ReturnType::Arg(index) => typed_args
                     .get(*index)
                     .map(|a| a.field_type.clone())
                     .unwrap_or(ValueType::Unknown),
+                crate::functions::ReturnType::CommonFrom(start) => {
+                    let branch_args = typed_args.get(*start..).unwrap_or(&[]);
+                    resolve_common_expr_type(branch_args).ok_or_else(|| {
+                        type_error_at(
+                            &format!("{}() requires compatible argument types", signature.name),
+                            span,
+                        )
+                    })?
+                }
+            };
+            let nullable = match signature.nullability {
+                crate::functions::NullabilityRule::NonNull => false,
+                crate::functions::NullabilityRule::AnyArg => typed_args.iter().any(|a| a.nullable),
+                crate::functions::NullabilityRule::AllArgs => typed_args.iter().all(|a| a.nullable),
+                crate::functions::NullabilityRule::AnyArgFrom(start) => typed_args
+                    .get(start..)
+                    .is_some_and(|slice| slice.iter().any(|a| a.nullable)),
             };
             Ok(TypedExpr {
                 expr: expr.clone(),
                 field_type: ty,
-                nullable: typed_args.iter().any(|a| a.nullable),
+                nullable,
                 symbol: None,
                 span,
             })
@@ -1375,12 +1600,21 @@ fn aggregate_type(
             };
             Ok((ty, true))
         }
-        AggFunction::Sum | AggFunction::Min | AggFunction::Max => {
+        AggFunction::Sum => {
             let Some(arg) = arg else {
                 return Err(type_error("aggregate requires an argument"));
             };
             if !arg.field_type.is_numeric() {
                 return Err(type_error("numeric aggregate requires a numeric argument"));
+            }
+            Ok((arg.field_type.clone(), true))
+        }
+        AggFunction::Min | AggFunction::Max => {
+            let Some(arg) = arg else {
+                return Err(type_error("aggregate requires an argument"));
+            };
+            if !arg.field_type.is_ordered() {
+                return Err(type_error("min/max aggregate requires an ordered argument"));
             }
             Ok((arg.field_type.clone(), true))
         }
@@ -1390,7 +1624,17 @@ fn aggregate_type(
             };
             Ok((arg.field_type.clone(), true))
         }
-        _ => Ok((ValueType::Float, true)),
+        AggFunction::P50 | AggFunction::P95 | AggFunction::P99 | AggFunction::Percentile(_) => {
+            let Some(arg) = arg else {
+                return Err(type_error("aggregate requires an argument"));
+            };
+            if !arg.field_type.is_numeric() {
+                return Err(type_error(
+                    "percentile aggregate requires a numeric argument",
+                ));
+            }
+            Ok((ValueType::Float, true))
+        }
     }
 }
 
@@ -1522,5 +1766,234 @@ mod policy_tests {
             ),
             ValueType::Float
         );
+    }
+
+    #[test]
+    fn scalar_function_return_types_and_nullability_follow_catalog() {
+        let options = AnalysisOptions::duckdb();
+
+        let split = crate::analyze_source("from events | project split(message, \",\")", &options)
+            .expect("split on string");
+        assert_eq!(split.output_schema[0].field_type, ValueType::Array);
+        assert!(split.output_schema[0].nullable);
+
+        let arr_len = crate::analyze_source(
+            "from events | project array_length(split(message, \",\"))",
+            &options,
+        )
+        .expect("array_length on split result");
+        assert_eq!(arr_len.output_schema[0].field_type, ValueType::Int);
+        assert!(arr_len.output_schema[0].nullable);
+
+        let log_res =
+            crate::analyze_source("from events | project log(duration_ms)", &options).expect("log");
+        assert_eq!(log_res.output_schema[0].field_type, ValueType::Float);
+
+        let sqrt_res = crate::analyze_source("from events | project sqrt(duration_ms)", &options)
+            .expect("sqrt");
+        assert_eq!(sqrt_res.output_schema[0].field_type, ValueType::Float);
+
+        for query in [
+            "from events | project now()",
+            "from events | project isempty(message)",
+            "from events | project isnotempty(message)",
+            "from events | project typeof(message)",
+        ] {
+            let typed = crate::analyze_source(query, &options)
+                .unwrap_or_else(|err| panic!("{query} should succeed: {err}"));
+            assert!(
+                !typed.output_schema[0].nullable,
+                "{query} should be non-nullable"
+            );
+        }
+
+        let coalesce_non_null = crate::analyze_source(
+            "from events | project coalesce(null, \"fallback\")",
+            &options,
+        )
+        .expect("coalesce(null, string)");
+        assert_eq!(
+            coalesce_non_null.output_schema[0].field_type,
+            ValueType::String
+        );
+        assert!(!coalesce_non_null.output_schema[0].nullable);
+
+        let coalesce_nullable = crate::analyze_source(
+            "from events | project coalesce(message, environment)",
+            &options,
+        )
+        .expect("coalesce of two nullable strings");
+        assert_eq!(
+            coalesce_nullable.output_schema[0].field_type,
+            ValueType::String
+        );
+        assert!(coalesce_nullable.output_schema[0].nullable);
+
+        let coalesce_numeric =
+            crate::analyze_source("from events | project coalesce(1, 2.5)", &options)
+                .expect("coalesce numeric promotion");
+        assert_eq!(
+            coalesce_numeric.output_schema[0].field_type,
+            ValueType::Float
+        );
+        assert!(!coalesce_numeric.output_schema[0].nullable);
+
+        let if_non_null_branches = crate::analyze_source(
+            "from events | project if(level = \"error\", \"yes\", \"no\")",
+            &options,
+        )
+        .expect("if with nullable condition and non-null branches");
+        assert_eq!(
+            if_non_null_branches.output_schema[0].field_type,
+            ValueType::String
+        );
+        assert!(!if_non_null_branches.output_schema[0].nullable);
+
+        let if_nullable_branch =
+            crate::analyze_source("from events | project if(true, message, \"no\")", &options)
+                .expect("if with nullable branch");
+        assert_eq!(
+            if_nullable_branch.output_schema[0].field_type,
+            ValueType::String
+        );
+        assert!(if_nullable_branch.output_schema[0].nullable);
+
+        let if_null_literal =
+            crate::analyze_source("from events | project if(true, null, 42)", &options)
+                .expect("if with null literal and int");
+        assert_eq!(if_null_literal.output_schema[0].field_type, ValueType::Int);
+        assert!(if_null_literal.output_schema[0].nullable);
+    }
+
+    #[test]
+    fn scalar_function_rejects_mismatched_argument_types_with_lql103() {
+        let options = AnalysisOptions::duckdb();
+        for query in [
+            "from events | project isempty(1)",
+            "from events | project isnotempty(duration_ms)",
+            "from events | project strlen(duration_ms)",
+            "from events | project split(duration_ms, \",\")",
+            "from events | project array_length(attrs)",
+            "from events | project array_length(1)",
+            "from events | project abs(message)",
+            "from events | project round(duration_ms, 1.5)",
+            "from events | project log(message)",
+            "from events | project sqrt(message)",
+            "from events | project substring(message, \"1\", 2)",
+            "from events | project bin(duration_ms, 1h)",
+            "from events | project bin(timestamp, 1)",
+            "from events | project if(message, 1, 2)",
+            "from events | project coalesce(message, 1)",
+            "from events | project if(true, message, 1)",
+        ] {
+            let err = crate::analyze_source(query, &options)
+                .expect_err(&format!("{query} must fail type checking"));
+            assert_eq!(
+                err.diagnostics[0].code, "LQL103",
+                "{query} produced unexpected diagnostic: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn comparison_in_list_and_between_enforce_operand_compatibility() {
+        let options = AnalysisOptions::duckdb();
+
+        for valid in [
+            "from events | where level = \"error\"",
+            "from events | where level = null",
+            "from events | where null = level",
+            "from events | where duration_ms = 100.5",
+            "from events | where duration_ms > 100",
+            "from events | where level in (\"warn\", \"error\", null)",
+            "from events | where duration_ms in (1, 2.5)",
+            "from events | where duration_ms between 100 and 200.5",
+            "from events | where level between \"a\" and \"z\"",
+            "from events | where timestamp between ago(2h) and ago(1h)",
+            "from events | where level = $lvl",
+            "from events | where duration_ms > $min_ms",
+            "from events | where message contains $needle",
+            "from events | project strlen($s)",
+        ] {
+            crate::analyze_source(valid, &options)
+                .unwrap_or_else(|err| panic!("{valid} should succeed: {err}"));
+        }
+
+        for invalid in [
+            "from events | where level = 1",
+            "from events | where duration_ms = true",
+            "from events | where attrs = \"x\"",
+            "from events | where level > 1",
+            "from events | where attrs > attrs",
+            "from events | where duration_ms contains \"10\"",
+            "from events | where message matches 123",
+            "from events | where level in (\"error\", 1)",
+            "from events | where duration_ms between \"a\" and \"z\"",
+            "from events | where duration_ms between 100 and \"200\"",
+            "from events | where attrs between attrs and attrs",
+        ] {
+            let err = crate::analyze_source(invalid, &options)
+                .expect_err(&format!("{invalid} must fail type checking"));
+            assert_eq!(
+                err.diagnostics[0].code, "LQL103",
+                "{invalid} produced unexpected diagnostic: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregates_allow_ordered_min_max_and_require_numeric_percentiles() {
+        let mut duckdb_default_options = AnalysisOptions::duckdb();
+        duckdb_default_options.schema = Schema::duckdb_default();
+
+        let min_ts = crate::analyze_source(
+            "from events | summarize first_ts = min(timestamp), last_ts = max(timestamp)",
+            &duckdb_default_options,
+        )
+        .expect("min/max on timestamp must succeed");
+        assert_eq!(min_ts.output_schema[0].field_type, ValueType::Timestamp);
+        assert_eq!(min_ts.output_schema[1].field_type, ValueType::Timestamp);
+
+        let min_str = crate::analyze_source(
+            "from events | summarize min(message), max(level)",
+            &AnalysisOptions::duckdb(),
+        )
+        .expect("min/max on string must succeed");
+        assert_eq!(min_str.output_schema[0].field_type, ValueType::String);
+        assert_eq!(min_str.output_schema[1].field_type, ValueType::String);
+
+        let min_bool_dur = crate::analyze_source(
+            "from events | summarize min(isempty(message)), max(ts - ts)",
+            &AnalysisOptions::duckdb(),
+        )
+        .expect("min/max on bool and duration must succeed");
+        assert_eq!(min_bool_dur.output_schema[0].field_type, ValueType::Bool);
+        assert_eq!(
+            min_bool_dur.output_schema[1].field_type,
+            ValueType::Duration
+        );
+
+        let p95_num = crate::analyze_source(
+            "from events | summarize p95(duration_ms)",
+            &AnalysisOptions::duckdb(),
+        )
+        .expect("p95 on numeric must succeed");
+        assert_eq!(p95_num.output_schema[0].field_type, ValueType::Float);
+
+        for invalid in [
+            "from events | summarize min(attrs)",
+            "from events | summarize max(attrs)",
+            "from events | summarize p50(message)",
+            "from events | summarize p95(message)",
+            "from events | summarize p99(message)",
+            "from events | summarize percentile(message, 90)",
+        ] {
+            let err = crate::analyze_source(invalid, &AnalysisOptions::duckdb())
+                .expect_err(&format!("{invalid} must fail type checking"));
+            assert_eq!(
+                err.diagnostics[0].code, "LQL103",
+                "{invalid} produced unexpected diagnostic: {err}"
+            );
+        }
     }
 }

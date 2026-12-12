@@ -12,7 +12,16 @@ fn schema_without_region() -> Schema {
 
 #[test]
 fn every_catalog_builtin_renders_for_all_targets() {
-    use lql::functions::{Arity, FUNCTION_CATALOG};
+    use lql::functions::{Arity, ParamType, FUNCTION_CATALOG};
+
+    let sample_arg = |param: ParamType| match param {
+        ParamType::Any | ParamType::Int | ParamType::Numeric => "1",
+        ParamType::Bool => "true",
+        ParamType::String => "\"sample\"",
+        ParamType::Timestamp => "timestamp",
+        ParamType::Duration => "1h",
+        ParamType::Array => "split(\"a,b\", \",\")",
+    };
 
     for signature in FUNCTION_CATALOG {
         let count = match signature.arity {
@@ -20,15 +29,11 @@ fn every_catalog_builtin_renders_for_all_targets() {
             Arity::Range(min, _) => min,
             Arity::AtLeast(min) => min,
         };
-        let query = match signature.name {
-            "ago" => "from events | project ago(1h)".to_string(),
-            "bin" => "from events | project bin(timestamp, 1h)".to_string(),
-            _ => format!(
-                "from events | project {}({})",
-                signature.name,
-                vec!["1"; count].join(", ")
-            ),
-        };
+        let args = (0..count)
+            .map(|index| sample_arg(signature.params.expected_at(index)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!("from events | project {}({})", signature.name, args);
         for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
             let plan = render_query(&query, target)
                 .unwrap_or_else(|error| panic!("{} failed for {:?}: {}", query, target, error));
@@ -782,7 +787,7 @@ fn validate_rejects_invalid_function_arity() {
 #[test]
 fn string_and_array_builtins_compile_for_both_targets() {
     let duckdb = compile_to_duckdb(
-        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(attrs)"#,
+        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(split(service, "/"))"#,
     )
     .unwrap();
     assert!(duckdb.contains("REPLACE("));
@@ -790,7 +795,7 @@ fn string_and_array_builtins_compile_for_both_targets() {
     assert!(duckdb.contains("ARRAY_LENGTH("));
 
     let clickhouse = compile_to_clickhouse(
-        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(attrs)"#,
+        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(split(service, "/"))"#,
     )
     .unwrap();
     assert!(clickhouse.contains("replaceAll("));

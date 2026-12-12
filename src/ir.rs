@@ -415,6 +415,24 @@ pub fn analyze(
     analyze_with_spans(pipeline, options, "", &[], None)
 }
 
+struct AnalysisContext<'a> {
+    schema: &'a Schema,
+    target: Target,
+    policy: &'a QueryPolicy,
+    language_version: &'a str,
+}
+
+impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
+    fn from(options: &'a AnalysisOptions) -> Self {
+        Self {
+            schema: &options.schema,
+            target: options.target,
+            policy: &options.policy,
+            language_version: options.language_version.as_str(),
+        }
+    }
+}
+
 /// Analyze a pipeline while resolving diagnostics against its original tokens.
 pub fn analyze_with_spans(
     pipeline: &Pipeline,
@@ -425,7 +443,7 @@ pub fn analyze_with_spans(
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     analyze_internal(
         pipeline,
-        options,
+        AnalysisContext::from(options),
         source,
         token_spans,
         None,
@@ -443,7 +461,33 @@ pub(crate) fn analyze_with_node_spans(
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     analyze_internal(
         pipeline,
-        options,
+        AnalysisContext::from(options),
+        source,
+        token_spans,
+        Some(node_spans),
+        synthetic_statement_index,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_with_node_spans_and_schema(
+    pipeline: &Pipeline,
+    schema: &Schema,
+    target: Target,
+    policy: &QueryPolicy,
+    source: &str,
+    token_spans: &[Span],
+    node_spans: &NodeSpans,
+    synthetic_statement_index: Option<usize>,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    analyze_internal(
+        pipeline,
+        AnalysisContext {
+            schema,
+            target,
+            policy,
+            language_version: "0.1",
+        },
         source,
         token_spans,
         Some(node_spans),
@@ -453,7 +497,7 @@ pub(crate) fn analyze_with_node_spans(
 
 fn analyze_internal(
     pipeline: &Pipeline,
-    options: &AnalysisOptions,
+    options: AnalysisContext<'_>,
     source: &str,
     token_spans: &[Span],
     node_spans: Option<&NodeSpans>,
@@ -500,7 +544,7 @@ fn analyze_internal(
             Some(source_span),
         )));
     }
-    let mut columns = schema_columns(&options.schema);
+    let mut columns = schema_columns(options.schema);
     let physical_columns = columns
         .iter()
         .filter_map(|column| {
@@ -537,7 +581,7 @@ fn analyze_internal(
         } else {
             (&mut source_spans, &mut source_policy_spans)
         };
-        validate_policy_fields(statement, &derived_fields, &options.policy, policy_spans)?;
+        validate_policy_fields(statement, &derived_fields, options.policy, policy_spans)?;
         root = match statement {
             Statement::Where(expr) => {
                 let typed = type_expr(expr, &columns, options.target, spans)?;
@@ -810,7 +854,7 @@ fn analyze_internal(
     Ok(TypedPipeline {
         output_schema: columns,
         root,
-        language_version: options.language_version.clone(),
+        language_version: options.language_version.to_string(),
         target: options.target,
     })
 }

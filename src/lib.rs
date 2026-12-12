@@ -115,12 +115,18 @@ pub fn analyze_source(
 
 /// Parse, analyze and render a parameterized query plan.
 pub fn render_query(input: &str, target: Target) -> Result<CompiledQuery, DiagnosticBundle> {
-    let options = match target {
-        Target::DuckDB => AnalysisOptions::duckdb(),
-        Target::ClickHouse => AnalysisOptions::clickhouse(),
-        Target::PostgreSQL => AnalysisOptions::postgres(),
-    };
-    let typed = analyze_source(input, &options)?;
+    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    let policy = QueryPolicy::default();
+    let typed = ir::analyze_with_node_spans_and_schema(
+        &parsed.pipeline,
+        Schema::default_ref(target),
+        target,
+        &policy,
+        input,
+        &parsed.token_spans,
+        &parsed.node_spans,
+        None,
+    )?;
     compiler::render(&typed, target)
 }
 /// Parse, bind named `$name` parameters, and render with trusted scope.
@@ -138,13 +144,16 @@ pub fn render_query_with_context(
     parameters: &serde_json::Value,
     scope: &serde_json::Value,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    render_query_with_options(
+    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    let policy = QueryPolicy::default();
+    render_parsed_with_options(
+        parsed,
         input,
         target,
         parameters,
         scope,
-        Schema::default_for(target),
-        QueryPolicy::default(),
+        Schema::default_ref(target),
+        &policy,
     )
 }
 
@@ -157,13 +166,25 @@ pub fn render_query_with_options(
     policy: QueryPolicy,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
     let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    render_parsed_with_options(parsed, input, target, parameters, scope, &schema, &policy)
+}
+
+pub(crate) fn render_parsed_with_options(
+    parsed: ast::SpannedParsedPipeline,
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: &Schema,
+    policy: &QueryPolicy,
+) -> Result<CompiledQuery, DiagnosticBundle> {
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
     let synthetic_statement_index = prepare_pipeline(
         &mut pipeline,
         parameters,
         scope,
-        &policy,
+        policy,
         input,
         &parsed.token_spans,
     )?;
@@ -172,15 +193,11 @@ pub fn render_query_with_options(
             .statements
             .insert(index, ast::StatementNodeSpans::default());
     }
-    let options = AnalysisOptions {
+    let typed = ir::analyze_with_node_spans_and_schema(
+        &pipeline,
         schema,
         target,
         policy,
-        language_version: "0.1".to_string(),
-    };
-    let typed = ir::analyze_with_node_spans(
-        &pipeline,
-        &options,
         input,
         &parsed.token_spans,
         &node_spans,
@@ -594,13 +611,11 @@ pub fn compile_with_policy(
 /// string-returning API. This is the single path behind the WASM and legacy
 /// compile wrappers, so neither can bypass policy or use a different schema.
 fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
-    let plan = render_query_with_options(
+    let plan = render_query_with_context(
         input,
         target,
         &serde_json::Value::Null,
         &serde_json::Value::Null,
-        Schema::default_for(target),
-        QueryPolicy::default(),
     )
     .map_err(|bundle| LqlError::Compile {
         message: bundle.to_string(),
@@ -674,14 +689,13 @@ pub fn validate_query_with_options(
 /// Validate a query against the canonical DuckDB defaults, retaining all
 /// diagnostics. This is the validation path shared by the WASM binding.
 pub fn validate_query_diagnostics(input: &str) -> Result<(), DiagnosticBundle> {
-    validate_query_with_options(
+    render_query_with_context(
         input,
         Target::DuckDB,
         &serde_json::Value::Null,
         &serde_json::Value::Null,
-        Schema::default_for(Target::DuckDB),
-        QueryPolicy::default(),
     )
+    .map(|_| ())
 }
 
 /// Validate a LQL query against the canonical default event schema.
@@ -702,11 +716,14 @@ pub fn compile(input: &str, target: Target) -> Result<String, LqlError> {
 
 /// Get all known field names for autocomplete.
 pub fn known_fields() -> Vec<String> {
-    let schema = Schema::default_for(Target::DuckDB);
-    schema.columns.keys().cloned().collect()
+    Schema::default_ref(Target::DuckDB)
+        .columns
+        .keys()
+        .cloned()
+        .collect()
 }
 
-fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
+pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
     let mut diagnostic = error.diagnostic();
     let needle = match &error {
         LqlError::UnknownField { name, .. } => Some(name.as_str()),
@@ -1037,5 +1054,28 @@ mod tests {
         let error = analyze_source(input, &options).unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "limit 1");
+    }
+
+    #[test]
+    fn invalid_queries_return_identical_diagnostics_across_entry_points() {
+        for input in ["from events | where @#$%", "from events | where level = "] {
+            let expected = parse_diagnostics(input).unwrap_err();
+            for target in Target::ALL {
+                assert_eq!(render_query(input, target).unwrap_err(), expected);
+                assert_eq!(
+                    render_query_with_context(
+                        input,
+                        target,
+                        &serde_json::Value::Null,
+                        &serde_json::Value::Null,
+                    )
+                    .unwrap_err(),
+                    expected
+                );
+                let compat_err = compile(input, target).unwrap_err();
+                assert_eq!(compat_err.to_string(), expected.to_string());
+            }
+            assert_eq!(validate_query_diagnostics(input).unwrap_err(), expected);
+        }
     }
 }

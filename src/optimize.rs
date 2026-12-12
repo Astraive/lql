@@ -494,7 +494,7 @@ fn collect_expr_columns(root: &Expr, out: &mut HashSet<String>) -> bool {
 /// Expressions containing division/modulo, regex matching, type casts,
 /// domain-restricted math (`log`, `sqrt`), `substring`, `bin`, `round`, or
 /// unknown functions are conservatively treated as fallible and preserved.
-fn is_safe_to_eliminate(root: &Expr) -> bool {
+pub(crate) fn is_safe_to_eliminate(root: &Expr) -> bool {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         match expr {

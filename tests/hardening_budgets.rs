@@ -1,13 +1,45 @@
 use lql::compiler::{render_with_limits, RenderLimits};
+use lql::error::DiagnosticBundle;
+use lql::ir;
+use lql::lexer::Lexer;
+use lql::optimize;
+use lql::parser::Parser;
 use lql::protocol::serve_stdio;
 use lql::{
     compile_to_clickhouse, compile_to_duckdb, compile_to_postgres, compile_with_policy,
-    render_query, render_query_with_options, validate_query, AnalysisOptions, QueryPolicy, Schema,
-    Target,
+    render_query, render_query_with_options, validate_query, AnalysisOptions, CompiledQuery,
+    QueryPolicy, Schema, Target,
 };
 use serde_json::{json, Value};
 use std::io::Cursor;
 use std::time::Instant;
+
+fn compile_with_relaxed_parser_limits(
+    query: &str,
+    target: Target,
+    max_depth: usize,
+    max_stages: usize,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    let tokens = Lexer::new(query)
+        .tokenize()
+        .map_err(|err| DiagnosticBundle::one(err.diagnostic()))?;
+    let pipeline = Parser::with_max_depth(tokens, max_depth)
+        .with_max_stages(max_stages)
+        .parse()
+        .map_err(|err| DiagnosticBundle::one(err.diagnostic()))?;
+    let options = match target {
+        Target::DuckDB => AnalysisOptions::duckdb(),
+        Target::ClickHouse => AnalysisOptions::clickhouse(),
+        Target::PostgreSQL => AnalysisOptions::postgres(),
+    };
+    let typed = ir::analyze(&pipeline, &options)?;
+    let optimized = optimize::optimize(&typed);
+    render_with_limits(
+        &optimized,
+        target,
+        RenderLimits::from_policy(&options.policy),
+    )
+}
 
 fn rpc_compile(query: &str, target: &str, policy: Option<Value>) -> Value {
     let mut params = json!({"query": query, "target": target});
@@ -38,7 +70,8 @@ fn long_add_chain_2000_compiles_quickly_without_quadratic_blowup() {
 
     for target in Target::ALL {
         let start = Instant::now();
-        let plan = render_query(&query, target).expect("2,000-term add chain must compile");
+        let plan = compile_with_relaxed_parser_limits(&query, target, 4_096, 64)
+            .expect("2,000-term add chain must compile");
         let elapsed = start.elapsed();
         assert_eq!(plan.parameters.len(), 2_000);
         if !cfg!(debug_assertions) {
@@ -61,7 +94,8 @@ fn long_or_chain_2000_compiles_quickly_without_quadratic_blowup() {
 
     for target in Target::ALL {
         let start = Instant::now();
-        let plan = render_query(&query, target).expect("2,000-term or chain must compile");
+        let plan = compile_with_relaxed_parser_limits(&query, target, 4_096, 64)
+            .expect("2,000-term or chain must compile");
         let elapsed = start.elapsed();
         assert_eq!(plan.parameters.len(), 2_000);
         if !cfg!(debug_assertions) {
@@ -86,13 +120,27 @@ fn long_and_chain_10000_returns_deterministic_budget_error_fast() {
     for target in Target::ALL {
         let start = Instant::now();
         let err = render_query(&query, target)
+            .expect_err("10,000-term and chain must hit default parser depth budget");
+        let elapsed = start.elapsed();
+        assert_eq!(err.diagnostics[0].code, "LQL004");
+        if !cfg!(debug_assertions) {
+            assert!(
+                elapsed.as_millis() < 100,
+                "long_and_chain_10000 default parse took {:?} on {:?}",
+                elapsed,
+                target
+            );
+        }
+
+        let start = Instant::now();
+        let err = compile_with_relaxed_parser_limits(&query, target, 16_384, 64)
             .expect_err("10,000-term and chain must hit AST node complexity budget");
         let elapsed = start.elapsed();
         assert_eq!(err.diagnostics[0].code, "LQL125");
         if !cfg!(debug_assertions) {
             assert!(
                 elapsed.as_millis() < 100,
-                "long_and_chain_10000 took {:?} on {:?}",
+                "long_and_chain_10000 AST budget took {:?} on {:?}",
                 elapsed,
                 target
             );
@@ -177,7 +225,8 @@ fn many_extend_stages_500_compiles_in_linear_time_and_bounded_memory() {
 
     for target in Target::ALL {
         let start = Instant::now();
-        let plan = render_query(&query, target).expect("500-stage extend pipeline must compile");
+        let plan = compile_with_relaxed_parser_limits(&query, target, 128, 1_024)
+            .expect("500-stage extend pipeline must compile");
         let elapsed = start.elapsed();
         assert_eq!(plan.parameters.len(), 500);
         assert!(

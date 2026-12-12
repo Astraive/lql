@@ -45,6 +45,7 @@ When compiled for `wasm32`, `lql` exports four `wasm_bindgen` functions (`src/li
 - `compile_to_clickhouse(input: &str) -> Result<String, JsValue>`
 - `validate(input: &str) -> Result<String, JsValue>`
 - `known_fields() -> String`
+- `language_catalog() -> String`
 
 ## Automated Drift Verification
 

@@ -42,21 +42,20 @@ Every intentional difference below is declared in `conformance/v1/dialect-contra
 ### 3.1 `typeof_labels` — `typeof(expr)` Type Names
 
 - **Rendering:**
-  - DuckDB: `TYPEOF(expr)`
-  - ClickHouse: `toTypeName(expr)`
-  - PostgreSQL: `pg_typeof(expr)`
-- **Behavior:** Each engine returns its native type label string (for example, `VARCHAR`/`BIGINT` on DuckDB, `String`/`Nullable(Int64)` on ClickHouse, `text`/`bigint` on PostgreSQL).
-- **Harness Rule:** `per_engine_expected` — asserts exact native type strings per engine.
+  - DuckDB: `CASE` mapping `LOWER(TYPEOF(expr))` to canonical LQL type names
+  - ClickHouse: `CASE` mapping stripped `lower(toTypeName(expr))` to canonical LQL type names
+  - PostgreSQL: `CASE` mapping `LOWER(CAST(pg_typeof(expr) AS TEXT))` to canonical LQL type names
+- **Behavior:** All three engines return canonical LQL type label strings (for example, `string`/`int`).
+- **Harness Rule:** `per_engine_expected` — asserts canonical type strings per engine.
 
 ### 3.2 `integer_division` — `/` on Integer Operands
 
-- **Rendering:** `left / right` on all three targets.
+- **Rendering:** `left / right` on DuckDB/ClickHouse and `CAST(left AS DOUBLE PRECISION) / right` on PostgreSQL.
 - **Behavior:**
   - DuckDB: floating-point division (`250 / 100` -> `2.5`)
   - ClickHouse: floating-point division (`250 / 100` -> `2.5`)
-  - PostgreSQL: truncating integer division (`250 / 100` -> `2`)
-- **Portable Guidance:** Use `to_float(a) / b` when floating-point division is required across all targets.
-- **Harness Rule:** `per_engine_expected` — asserts `2.5` on DuckDB/ClickHouse and `2` on PostgreSQL.
+  - PostgreSQL: floating-point division (`250 / 100` -> `2.5`)
+- **Harness Rule:** `per_engine_expected` — asserts `2.5` on all three engines.
 
 ### 3.3 `null_sort_order` — Default `NULL` Placement in `sort`
 
@@ -86,11 +85,11 @@ Unsupported functions, invalid arities, unknown schema fields, and unbound `$par
 
 | Diagnostic Code | Meaning |
 | --- | --- |
-| `LQL101` | Unknown or disallowed scalar function |
-| `LQL102` | Unknown column/field in current pipeline stage |
-| `LQL103` | Missing or incompatible named `$parameter` binding |
-| `LQL104` | Invalid function arity or unknown supplied parameter |
-| `LQL122` | Policy limit violation (e.g., `max_parameters`) |
+| `LQL1001` | Unknown or disallowed scalar function |
+| `LQL1002` | Unknown column/field in current pipeline stage |
+| `LQL1006` | Invalid function arity |
+| `LQL1009` | Missing named `$parameter` binding |
+| `LQL1202` | Policy limit violation (e.g., `max_parameters`) |
 
 ---
 

@@ -170,6 +170,10 @@ pub enum DiagnosticCode {
     MissingAggregateArgument,
     #[serde(rename = "LQL2002")]
     UnsupportedFunction,
+    #[serde(rename = "LQL2003")]
+    MissingRawSchemaExpression,
+    #[serde(rename = "LQL2004")]
+    InvalidBindIndex,
 }
 
 impl DiagnosticCode {
@@ -202,6 +206,8 @@ impl DiagnosticCode {
             Self::CompileError => "LQL2000",
             Self::MissingAggregateArgument => "LQL2001",
             Self::UnsupportedFunction => "LQL2002",
+            Self::MissingRawSchemaExpression => "LQL2003",
+            Self::InvalidBindIndex => "LQL2004",
         }
     }
 }
@@ -250,6 +256,8 @@ impl FromStr for DiagnosticCode {
             "LQL2000" => Ok(Self::CompileError),
             "LQL2001" => Ok(Self::MissingAggregateArgument),
             "LQL2002" => Ok(Self::UnsupportedFunction),
+            "LQL2003" => Ok(Self::MissingRawSchemaExpression),
+            "LQL2004" => Ok(Self::InvalidBindIndex),
             _ => Err(format!("unknown diagnostic code '{s}'")),
         }
     }

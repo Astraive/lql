@@ -79,6 +79,12 @@ jobs:
         run: cargo build --lib --bins --tests
       - name: Test
         run: cargo test --all-features
+      - name: Test doctests
+        run: cargo test --doc
+      - name: Check documentation
+        run: python3 scripts/check_docs.py
+      - name: Test documentation check
+        run: python3 -m unittest scripts/test_check_docs.py
       - name: Test client crate
         run: cargo test --manifest-path clients/rust/Cargo.toml
       - name: Test publish version-check logic

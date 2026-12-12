@@ -519,14 +519,20 @@ fn parameter_literal(
     })
 }
 
-/// Compile with an explicit policy, scope and parameters.
+/// Compile with an explicit policy, scope and parameters, then inline bind
+/// values into a SQL string.
 ///
 /// This is the policy-aware counterpart of the compatibility `compile_to_*`
-/// wrappers. It shares the full `render_query_with_options` pipeline
-/// (parameter binding, scope filtering, and policy-aware analysis) and returns
-/// a SQL string with bind values inlined. Use this for untrusted input:
-/// `allowed_sources`, `allowed_fields`, `sensitive_fields`, `max_result_rows`,
-/// `max_parameters` and the supplied scope are all enforced before rendering.
+/// wrappers. It shares the full [`render_query_with_options`] pipeline
+/// (parameter binding, scope filtering, and policy-aware analysis) before
+/// inlining parameter values into the returned SQL text.
+///
+/// # Security
+/// Because this helper inlines values directly into the SQL string, it is
+/// intended for **trusted tooling and static queries only**. For untrusted
+/// input, use [`render_query_with_options`] with an explicit [`QueryPolicy`]
+/// and scope, and pass the returned bind parameters to your database driver
+/// instead of inlining them.
 pub fn compile_with_policy(
     input: &str,
     target: Target,
@@ -609,48 +615,45 @@ fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
     Ok(compiler::inline_parameters(&plan))
 }
 
-/// Compile a query using the compatibility SQL-only wrapper.
+/// Compile a query using the legacy compatibility SQL-only wrapper for DuckDB.
 ///
-/// Uses [`QueryPolicy::default()`], which is permissive. For untrusted input,
-/// use [`compile_with_policy`] with an explicit policy and scope.
-/// Compile a query using the legacy compatibility SQL-only wrapper.
+/// Uses [`QueryPolicy::default()`], which is permissive.
 ///
 /// # Security
 /// This wrapper inlines values directly into the SQL string. It escapes string
 /// literals for the target dialect, but it is intended for **trusted tooling
-/// and static queries only**. For untrusted input, use [`render_query`] (or
+/// and static queries only**. For untrusted input, use
+/// [`render_query_with_options`] (or [`render_query`] /
 /// [`render_query_with_parameters`]) and pass the returned bind parameters to
 /// your driver instead of inlining them.
 pub fn compile_to_duckdb(input: &str) -> Result<String, LqlError> {
     compile_compat(input, Target::DuckDB)
 }
 
-/// Compile a query using the compatibility SQL-only wrapper.
+/// Compile a query using the legacy compatibility SQL-only wrapper for ClickHouse.
 ///
-/// Uses [`QueryPolicy::default()`], which is permissive. For untrusted input,
-/// use [`compile_with_policy`] with an explicit policy and scope.
-/// Compile a query using the legacy compatibility SQL-only wrapper.
+/// Uses [`QueryPolicy::default()`], which is permissive.
 ///
 /// # Security
 /// This wrapper inlines values directly into the SQL string. It escapes string
 /// literals for the target dialect (including ClickHouse backslash escaping),
 /// but it is intended for **trusted tooling and static queries only**. For
-/// untrusted input, use [`render_query`] (or [`render_query_with_parameters`])
-/// and pass the returned bind parameters to your driver instead of inlining.
+/// untrusted input, use [`render_query_with_options`] (or [`render_query`] /
+/// [`render_query_with_parameters`]) and pass the returned bind parameters to
+/// your driver instead of inlining them.
 pub fn compile_to_clickhouse(input: &str) -> Result<String, LqlError> {
     compile_compat(input, Target::ClickHouse)
 }
 
-/// Compile a query using the compatibility SQL-only wrapper.
+/// Compile a query using the legacy compatibility SQL-only wrapper for PostgreSQL.
 ///
-/// Uses [`QueryPolicy::default()`], which is permissive. For untrusted input,
-/// use [`compile_with_policy`] with an explicit policy and scope.
-/// Compile a query using the legacy compatibility SQL-only wrapper.
+/// Uses [`QueryPolicy::default()`], which is permissive.
 ///
 /// # Security
 /// This wrapper inlines values directly into the SQL string. It escapes string
 /// literals for the target dialect, but it is intended for **trusted tooling
-/// and static queries only**. For untrusted input, use [`render_query`] (or
+/// and static queries only**. For untrusted input, use
+/// [`render_query_with_options`] (or [`render_query`] /
 /// [`render_query_with_parameters`]) and pass the returned bind parameters to
 /// your driver instead of inlining them.
 pub fn compile_to_postgres(input: &str) -> Result<String, LqlError> {
@@ -692,10 +695,13 @@ pub fn validate_query(input: &str) -> Result<(), LqlError> {
     })
 }
 
-/// Compatibility compile entry point using [`QueryPolicy::default()`].
+/// Compatibility SQL-only compile entry point using [`QueryPolicy::default()`].
 ///
-/// For untrusted input, use [`compile_with_policy`] with an explicit policy
-/// and scope instead.
+/// # Security
+/// This helper inlines values directly into the SQL string and is intended for
+/// **trusted tooling and static queries only**. For untrusted input, use
+/// [`render_query_with_options`] with an explicit [`QueryPolicy`] and scope,
+/// and bind the returned parameters through your database driver instead.
 pub fn compile(input: &str, target: Target) -> Result<String, LqlError> {
     compile_compat(input, target)
 }

@@ -459,25 +459,17 @@ fn analyze_internal(
     node_spans: Option<&NodeSpans>,
     synthetic_statement_index: Option<usize>,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
-    let mut source_spans = node_spans.map_or_else(
-        || SourceSpanCursor::new(source, token_spans),
-        |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
-    );
-    let mut source_policy_spans = node_spans.map_or_else(
-        || SourceSpanCursor::new(source, token_spans),
-        |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
-    );
     let first_statement_span = node_spans
         .and_then(|nodes| nodes.statements.first())
         .map_or_else(|| Span::empty(0), |statement| statement.span);
-    let Some(Statement::From(source)) = pipeline.statements.first() else {
+    let Some(Statement::From(source_kind)) = pipeline.statements.first() else {
         return Err(DiagnosticBundle::one(Diagnostic::error(
             "LQL100",
             "query must start with a source",
             Some(first_statement_span),
         )));
     };
-    let source_name = match source {
+    let source_name = match source_kind {
         Source::Events => "events",
         Source::Traces => "traces",
         Source::Incidents => "incidents",
@@ -500,6 +492,24 @@ fn analyze_internal(
             Some(source_span),
         )));
     }
+    if let Some(max_complexity) = options.policy.max_complexity {
+        if pipeline.statements.len() > max_complexity {
+            return Err(type_error_at(
+                "query complexity exceeds policy limit",
+                node_spans
+                    .and_then(|nodes| nodes.statements.get(max_complexity))
+                    .map_or_else(|| Span::empty(0), |statement| statement.span),
+            ));
+        }
+    }
+    let mut source_spans = node_spans.map_or_else(
+        || SourceSpanCursor::new(source, token_spans),
+        |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
+    );
+    let mut source_policy_spans = node_spans.map_or_else(
+        || SourceSpanCursor::new(source, token_spans),
+        |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
+    );
     let mut columns = schema_columns(&options.schema);
     let physical_columns = columns
         .iter()
@@ -788,16 +798,6 @@ fn analyze_internal(
             | Statement::Limit(_)
             | Statement::Offset(_)
             | Statement::From(_) => {}
-        }
-    }
-    if let Some(max_complexity) = options.policy.max_complexity {
-        if pipeline.statements.len() > max_complexity {
-            return Err(type_error_at(
-                "query complexity exceeds policy limit",
-                node_spans
-                    .and_then(|nodes| nodes.statements.get(max_complexity))
-                    .map_or_else(|| Span::empty(0), |statement| statement.span),
-            ));
         }
     }
     if let Some(max_rows) = options.policy.max_result_rows {
@@ -1483,6 +1483,30 @@ mod policy_tests {
         let options = AnalysisOptions::duckdb();
         crate::analyze_source("from events | project *", &options)
             .expect("wildcard projection is allowed when no field policy is configured");
+    }
+
+    #[test]
+    fn max_complexity_rejects_pipeline_before_lowering_stages() {
+        let mut statements = Vec::with_capacity(5001);
+        statements.push(Statement::From(Source::Events));
+        // Include an invalid stage that would fail type-checking if IR lowering ran.
+        statements.push(Statement::Where(Expr::Column(
+            "nonexistent_column_should_not_be_checked".to_string(),
+        )));
+        for _ in 0..4999 {
+            statements.push(Statement::Limit(10));
+        }
+        let pipeline = Pipeline { statements };
+        let mut options = AnalysisOptions::duckdb();
+        options.policy.max_complexity = Some(64);
+        let error = analyze(&pipeline, &options)
+            .expect_err("over-limit pipeline must be rejected before IR lowering");
+        assert!(
+            error
+                .to_string()
+                .contains("query complexity exceeds policy limit"),
+            "unexpected diagnostic: {error}"
+        );
     }
 
     #[test]

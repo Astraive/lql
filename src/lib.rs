@@ -31,6 +31,8 @@ pub use schema::Schema;
 
 /// Default maximum expression nesting depth (see [`parser::DEFAULT_MAX_DEPTH`]).
 pub use parser::DEFAULT_MAX_DEPTH;
+/// Default maximum number of pipeline stages (see [`parser::DEFAULT_MAX_STAGES`]).
+pub use parser::DEFAULT_MAX_STAGES;
 
 /// Parse LQL input into an AST pipeline using the default expression nesting
 /// budget of [`DEFAULT_MAX_DEPTH`].

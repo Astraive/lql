@@ -505,7 +505,7 @@ fn render_expr(
                         format!("substring({}, {}, {})", values[0], values[1], values[2])
                     }
                     Target::PostgreSQL => {
-                        format!("SUBSTRING({}, {}, {})", values[0], values[1], values[2])
+                        format!("SUBSTR({}, {}, {})", values[0], values[1], values[2])
                     }
                 },
                 "typeof" => match ctx.target {

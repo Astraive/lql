@@ -94,7 +94,10 @@ default.
 
 ```bash
 cargo test --all-features
+cargo bench --bench lql_bench -- --test
 cargo run --bin lql -- --help
 ```
+
+See [`benches/README.md`](benches/README.md) for instructions on running the three-engine (DuckDB, ClickHouse, PostgreSQL) semantic equivalence suite and wide-event SQL execution benchmarks.
 
 The enhancement roadmap and acceptance criteria are in [`PLAN.md`](PLAN.md).

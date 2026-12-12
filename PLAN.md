@@ -389,18 +389,21 @@ Every milestone expands, never replaces, this matrix:
 | Lexer/parser | unit, malformed-input recovery, corpus AST snapshots, `cargo fuzz`/property tests with no panic |
 | Analyzer | type, scope, alias, null, aggregate/window, schema revision, and policy boundary tests |
 | Compiler | golden prepared plans plus identifier/parameter injection tests for each target |
-| Semantics | DuckDB execution fixtures; ClickHouse container differential fixtures for every portable feature |
+| Semantics | DuckDB execution fixtures; ClickHouse and PostgreSQL container differential fixtures for every portable feature (`harness/`) |
 | Compatibility | 0.1 query corpus and stable diagnostic/JSON protocol snapshots |
 | CLI/WASM | JSON schema tests, stdin/stdout behavior, formatting idempotence, browser/WASM smoke |
 | Adapter | JSON-RPC framing, version/schema negotiation, process restart, timeout, and malformed-request tests |
 | Collector | authenticated endpoint, prepared binding, policy refusal, raw-SQL refusal, row cap, timeout, and redaction integration tests |
-| Release | `cargo fmt --check`, Clippy with warnings denied, all tests/doctests, release build, WASM build, benchmark regression budget |
+| Release | `cargo fmt --check`, Clippy with warnings denied, all tests/doctests, release build, WASM build, compile & execution benchmark regression budget |
 
 Target parity is semantic, not textual SQL equality. Fixtures insert the same
-typed rows in DuckDB and ClickHouse, execute each supported LQL query, normalize
-ordering/types according to the declared query semantics, and compare values.
-Target-specific features are tested as explicit capability errors on the other
-target.
+typed rows in DuckDB, ClickHouse, and PostgreSQL (`Target::DuckDB`,
+`Target::ClickHouse`, and `Target::PostgreSQL`), execute each supported LQL
+query with bound parameters from `CompiledQuery`, normalize ordering/types
+according to the declared query semantics, and compare values. Target-specific
+features and policy violations are tested as explicit diagnostic errors across
+all three targets. See [`benches/README.md`](benches/README.md) for local
+equivalence test and benchmark instructions.
 
 ## Non-goals and guardrails
 

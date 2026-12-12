@@ -311,6 +311,36 @@ impl Schema {
             return quote_identifier(column, target);
         }
         let column = quote_identifier(column, target);
+        if field.contains('.') {
+            let segments: Vec<String> = field
+                .split('.')
+                .map(|seg| escape_string_literal(seg, target))
+                .collect();
+            return match target {
+                Target::DuckDB => {
+                    let escaped = escape_string_literal(field, target);
+                    format!("json_extract_string({column}, '$.{escaped}')")
+                }
+                Target::ClickHouse => {
+                    let args = segments
+                        .iter()
+                        .map(|s| format!("'{s}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("JSONExtractString({column}, {args})")
+                }
+                Target::PostgreSQL => {
+                    let (last, parents) = segments
+                        .split_last()
+                        .expect("non-empty split for dotted field");
+                    let chain = parents
+                        .iter()
+                        .map(|s| format!(" -> '{s}'"))
+                        .collect::<String>();
+                    format!("({column}::jsonb{chain} ->> '{last}')")
+                }
+            };
+        }
         let field = escape_string_literal(field, target);
         match target {
             Target::DuckDB => format!("json_extract_string({column}, '$.{field}')"),
@@ -609,6 +639,14 @@ mod sql_injection_regression_tests {
         assert_eq!(
             schema.column_expr("error.code", crate::compiler::Target::DuckDB),
             "json_extract_string(\"payload\", '$.error.code')"
+        );
+        assert_eq!(
+            schema.column_expr("error.code", crate::compiler::Target::ClickHouse),
+            "JSONExtractString(`payload`, 'error', 'code')"
+        );
+        assert_eq!(
+            schema.column_expr("error.code", crate::compiler::Target::PostgreSQL),
+            "(\"payload\"::jsonb -> 'error' ->> 'code')"
         );
     }
 }

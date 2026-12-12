@@ -259,10 +259,14 @@ fn policy_max_time_ms_triggers_structured_timeout_diagnostic() {
     assert_eq!(err.diagnostics[0].code, "LQL124");
     assert!(err.to_string().contains("time limit"));
 
-    // Also verify real wall-clock timeout (1ms) via JSON-parsed policy on a large adversarial query.
+    // Also verify real wall-clock timeout (1ms) via JSON-parsed policy on a large adversarial query
+    // that stays within DEFAULT_MAX_STAGES and DEFAULT_MAX_DEPTH.
     let mut big_query = String::from("from events");
-    for i in 0..400 {
-        big_query.push_str(&format!(" | where service = \"svc-{i}\""));
+    for stage in 0..50 {
+        big_query.push_str(" | where service = \"svc-0\"");
+        for clause in 1..20 {
+            big_query.push_str(&format!(" or service = \"svc-{stage}-{clause}\""));
+        }
     }
     let policy = QueryPolicy::from_value(&json!({ "max_time_ms": 1 })).expect("valid policy");
     let limits = lql::CompileLimits {
@@ -326,4 +330,53 @@ fn wasm_adapter_enforces_limits_uniform_json_errors_and_panic_recovery() {
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].code, "LQL900");
     assert!(diagnostics[0].message.contains("simulated wasm panic"));
+}
+
+#[test]
+fn canonical_schema_supports_nested_unions_parent_span_id_dropped_state_and_timestamps() {
+    let schema = Schema::loza_v1(Target::DuckDB);
+    assert_eq!(
+        schema.columns.get("timestamp").map(|f| &f.field_type),
+        Some(&lql::schema::FieldType::Timestamp)
+    );
+    assert_eq!(
+        schema.columns.get("started_at").map(|f| &f.field_type),
+        Some(&lql::schema::FieldType::Timestamp)
+    );
+    assert_eq!(
+        schema.columns.get("finished_at").map(|f| &f.field_type),
+        Some(&lql::schema::FieldType::Timestamp)
+    );
+    for field in [
+        "service.name",
+        "service.version",
+        "source.sdk.name",
+        "source.sdk.version",
+        "parent_span_id",
+        "event_state",
+    ] {
+        assert!(schema.has_field(field), "missing canonical field {field}");
+    }
+
+    for query in [
+        r#"from events | where service.name = "api""#,
+        r#"from events | where source.sdk.name = "loza-js""#,
+        r#"from events | where parent_span_id = "abc""#,
+        r#"from events | where event_state = "dropped""#,
+        r#"from events | where timestamp >= ago(1h) | summarize count() by bin(timestamp, 5m)"#,
+        r#"from events | project started_at, finished_at | summarize count() by bin(started_at, 1m)"#,
+    ] {
+        assert!(
+            compat_accepted(compile_to_duckdb(query)),
+            "DuckDB should compile canonical query: {query}"
+        );
+        assert!(
+            compat_accepted(compile_to_clickhouse(query)),
+            "ClickHouse should compile canonical query: {query}"
+        );
+        assert!(
+            compat_accepted(compile_to_postgres(query)),
+            "PostgreSQL should compile canonical query: {query}"
+        );
+    }
 }

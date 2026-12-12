@@ -822,6 +822,154 @@ fn strlen_returns_integer_and_supports_arithmetic_and_comparisons() {
 }
 
 #[test]
+fn clickhouse_split_guards_nullable_inputs_and_preserves_parameter_bindings() {
+    let ch_plan = render_query(
+        r#"from events | project split(error, "-")"#,
+        Target::ClickHouse,
+    )
+    .unwrap();
+    assert!(
+        ch_plan.sql.contains(
+            "if(isNull(q.`error`) OR isNull({p0:String}), emptyArrayString(), splitByString(ifNull({p1:String}, ''), ifNull(q.`error`, '')))"
+        ),
+        "unexpected ClickHouse split SQL: {}",
+        ch_plan.sql
+    );
+    assert_eq!(ch_plan.parameters.len(), 2);
+    assert_eq!(ch_plan.parameters[0].value, serde_json::json!("-"));
+    assert_eq!(ch_plan.parameters[1].value, serde_json::json!("-"));
+    assert_eq!(ch_plan.parameters[0].logical_type, ValueType::String);
+    assert_eq!(ch_plan.parameters[1].logical_type, ValueType::String);
+
+    let ch_inlined = compile_to_clickhouse(r#"from events | project split(error, "-")"#).unwrap();
+    assert!(
+        ch_inlined.contains(
+            "if(isNull(q.`error`) OR isNull('-'), emptyArrayString(), splitByString(ifNull('-', ''), ifNull(q.`error`, '')))"
+        ),
+        "unexpected inlined ClickHouse split SQL: {}",
+        ch_inlined
+    );
+
+    let duckdb = compile_to_duckdb(r#"from events | project split(error, "-")"#).unwrap();
+    assert!(duckdb.contains(r#"STRING_SPLIT(q."error", '-')"#));
+
+    let postgres = compile_to_postgres(r#"from events | project split(error, "-")"#).unwrap();
+    assert!(postgres.contains(r#"string_to_array(q."error", '-')"#));
+}
+
+#[test]
+fn split_array_length_log_and_sqrt_report_accurate_types_and_support_comparisons() {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let split_plan =
+            render_query(r#"from events | project split(service, "/")"#, target).unwrap();
+        assert_eq!(split_plan.output_schema[0].field_type, ValueType::Array);
+
+        let arr_len_plan =
+            render_query("from events | project array_length(attrs)", target).unwrap();
+        assert_eq!(arr_len_plan.output_schema[0].field_type, ValueType::Int);
+
+        let split_len_plan = render_query(
+            r#"from events | project array_length(split(service, "/"))"#,
+            target,
+        )
+        .unwrap();
+        assert_eq!(split_len_plan.output_schema[0].field_type, ValueType::Int);
+
+        render_query(
+            r#"from events | where array_length(split(service, "/")) > 1"#,
+            target,
+        )
+        .expect("array_length should be valid in numeric comparisons");
+
+        let arr_len_arith = render_query(
+            "from events | extend parts = array_length(attrs) + 1 | project parts",
+            target,
+        )
+        .unwrap();
+        assert_eq!(arr_len_arith.output_schema[0].field_type, ValueType::Int);
+
+        let log_plan = render_query("from events | project log(duration_ms)", target).unwrap();
+        assert_eq!(log_plan.output_schema[0].field_type, ValueType::Float);
+
+        let sqrt_plan = render_query("from events | project sqrt(duration_ms)", target).unwrap();
+        assert_eq!(sqrt_plan.output_schema[0].field_type, ValueType::Float);
+
+        render_query("from events | where log(duration_ms) > 1.5", target)
+            .expect("log should be valid in numeric comparisons");
+        render_query("from events | where sqrt(duration_ms) >= 2.0", target)
+            .expect("sqrt should be valid in numeric comparisons");
+
+        let sqrt_arith = render_query(
+            "from events | extend s = sqrt(duration_ms) + 1.0 | project s",
+            target,
+        )
+        .unwrap();
+        assert_eq!(sqrt_arith.output_schema[0].field_type, ValueType::Float);
+    }
+}
+
+#[test]
+fn typeof_normalizes_dialect_types_to_canonical_lql_names() {
+    let duckdb = render_query("from events | project typeof(service)", Target::DuckDB).unwrap();
+    assert_eq!(duckdb.output_schema[0].field_type, ValueType::String);
+    assert!(duckdb
+        .sql
+        .contains("CASE WHEN LOWER(TYPEOF(q.\"service\"))"));
+    assert!(duckdb.sql.contains("THEN 'array'"));
+    assert!(duckdb.sql.contains("THEN 'bool'"));
+    assert!(duckdb.sql.contains("THEN 'int'"));
+    assert!(duckdb.sql.contains("THEN 'float'"));
+    assert!(duckdb.sql.contains("THEN 'string'"));
+    assert!(duckdb.sql.contains("THEN 'timestamp'"));
+    assert!(duckdb.sql.contains("ELSE LOWER(TYPEOF(q.\"service\")) END"));
+
+    let clickhouse =
+        render_query("from events | project typeof(error)", Target::ClickHouse).unwrap();
+    assert_eq!(clickhouse.output_schema[0].field_type, ValueType::String);
+    assert!(clickhouse.sql.contains("toTypeName(q.`error`)"));
+    assert!(clickhouse.sql.contains("^Nullable\\\\((.*)\\\\)$"));
+    assert!(clickhouse.sql.contains("^LowCardinality\\\\((.*)\\\\)$"));
+    assert!(clickhouse.sql.contains("THEN 'array'"));
+    assert!(clickhouse.sql.contains("THEN 'bool'"));
+    assert!(clickhouse.sql.contains("THEN 'int'"));
+    assert!(clickhouse.sql.contains("THEN 'float'"));
+    assert!(clickhouse.sql.contains("THEN 'string'"));
+    assert!(clickhouse.sql.contains("THEN 'timestamp'"));
+    assert!(clickhouse.sql.contains("THEN 'unknown'"));
+    assert!(clickhouse.sql.contains("ELSE lower(replaceRegexpOne("));
+
+    let postgres =
+        render_query("from events | project typeof(service)", Target::PostgreSQL).unwrap();
+    assert_eq!(postgres.output_schema[0].field_type, ValueType::String);
+    assert!(postgres
+        .sql
+        .contains("LOWER(CAST(pg_typeof(q.\"service\") AS TEXT))"));
+    assert!(postgres.sql.contains("THEN 'array'"));
+    assert!(postgres.sql.contains("THEN 'bool'"));
+    assert!(postgres.sql.contains("THEN 'int'"));
+    assert!(postgres.sql.contains("THEN 'float'"));
+    assert!(postgres.sql.contains("THEN 'string'"));
+    assert!(postgres.sql.contains("THEN 'timestamp'"));
+    assert!(postgres
+        .sql
+        .contains("ELSE LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) END"));
+
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let lit_plan = render_query(r#"from events | project typeof("hello")"#, target).unwrap();
+        assert_eq!(lit_plan.output_schema[0].field_type, ValueType::String);
+        assert!(
+            !lit_plan.parameters.is_empty(),
+            "typeof with literal should bind parameters for {:?}",
+            target
+        );
+        assert!(lit_plan
+            .parameters
+            .iter()
+            .all(|p| p.value == serde_json::json!("hello")));
+    }
+}
+
+#[test]
 fn parameter_order_follows_generated_sql_text() {
     let plan = render_query(
         "from events | where timestamp >= ago(24h) | summarize p95(duration_ms) by service",

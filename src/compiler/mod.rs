@@ -312,12 +312,12 @@ fn render_aggregate(
         // dialect-appropriate aggregate functions instead.
         (AggFunction::First, Some(value)) => match ctx.target {
             Target::DuckDB => format!("FIRST({})", value),
-            Target::ClickHouse => format!("anyRespectNulls({})", value),
+            Target::ClickHouse => format!("any_respect_nulls({})", value),
             Target::PostgreSQL => format!("(array_agg({}))[1]", value),
         },
         (AggFunction::Last, Some(value)) => match ctx.target {
             Target::DuckDB => format!("LAST({})", value),
-            Target::ClickHouse => format!("anyLastRespectNulls({})", value),
+            Target::ClickHouse => format!("anyLast_respect_nulls({})", value),
             Target::PostgreSQL => {
                 format!(
                     "(array_agg({}))[array_length(array_agg({}), 1)]",

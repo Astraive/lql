@@ -1092,13 +1092,13 @@ fn first_and_last_aggregates_render_as_dialect_aggregates() {
 
     let clickhouse_first = compile_to_clickhouse("from events | summarize first(service)").unwrap();
     assert!(
-        clickhouse_first.contains("anyRespectNulls(q.`service`)"),
+        clickhouse_first.contains("any_respect_nulls(q.`service`)"),
         "{clickhouse_first}"
     );
 
     let clickhouse_last = compile_to_clickhouse("from events | summarize last(service)").unwrap();
     assert!(
-        clickhouse_last.contains("anyLastRespectNulls(q.`service`)"),
+        clickhouse_last.contains("anyLast_respect_nulls(q.`service`)"),
         "{clickhouse_last}"
     );
 
@@ -1940,11 +1940,11 @@ fn ordered_first_last_over_nullable_column_parity_across_all_targets() {
         "{clickhouse}"
     );
     assert!(
-        clickhouse.contains("anyRespectNulls(q.`duration_ms`) AS `f`"),
+        clickhouse.contains("any_respect_nulls(q.`duration_ms`) AS `f`"),
         "{clickhouse}"
     );
     assert!(
-        clickhouse.contains("anyLastRespectNulls(q.`duration_ms`) AS `l`"),
+        clickhouse.contains("anyLast_respect_nulls(q.`duration_ms`) AS `l`"),
         "{clickhouse}"
     );
 

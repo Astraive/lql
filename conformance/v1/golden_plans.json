@@ -71,7 +71,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT anyRespectNulls(q.`event_id`) AS `f`, anyLastRespectNulls(q.`event_id`) AS `l` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`service` = {p0:String})) AS q",
+        "sql": "SELECT any_respect_nulls(q.`event_id`) AS `f`, anyLast_respect_nulls(q.`event_id`) AS `l` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`service` = {p0:String})) AS q",
         "parameters": [
           {
             "logical_type": "string",

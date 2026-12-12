@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::compiler::Target;
-use crate::error::{Diagnostic, DiagnosticBundle, Span};
+use crate::error::{Diagnostic, DiagnosticBundle, DiagnosticCode, Severity, Span};
 use crate::schema::{FieldType, Schema};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -454,28 +454,38 @@ pub(crate) fn analyze_with_node_spans(
 fn analyze_internal(
     pipeline: &Pipeline,
     options: &AnalysisOptions,
-    source: &str,
+    source_text: &str,
     token_spans: &[Span],
     node_spans: Option<&NodeSpans>,
     synthetic_statement_index: Option<usize>,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
+    let mut diagnostics = Vec::new();
+    let finalize_errors = |diags: Vec<Diagnostic>| -> DiagnosticBundle {
+        let mut bundle = DiagnosticBundle::new(diags);
+        if !source_text.is_empty() {
+            bundle.populate_locations(source_text);
+        }
+        bundle
+    };
+
     let mut source_spans = node_spans.map_or_else(
-        || SourceSpanCursor::new(source, token_spans),
-        |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
+        || SourceSpanCursor::new(source_text, token_spans),
+        |nodes| SourceSpanCursor::from_node_spans(source_text, token_spans, &nodes.statements),
     );
     let mut source_policy_spans = node_spans.map_or_else(
-        || SourceSpanCursor::new(source, token_spans),
-        |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
+        || SourceSpanCursor::new(source_text, token_spans),
+        |nodes| SourceSpanCursor::from_node_spans(source_text, token_spans, &nodes.statements),
     );
     let first_statement_span = node_spans
         .and_then(|nodes| nodes.statements.first())
         .map_or_else(|| Span::empty(0), |statement| statement.span);
     let Some(Statement::From(source)) = pipeline.statements.first() else {
-        return Err(DiagnosticBundle::one(Diagnostic::error(
-            "LQL100",
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::MissingSource,
             "query must start with a source",
             Some(first_statement_span),
-        )));
+        ));
+        return Err(finalize_errors(diagnostics));
     };
     let source_name = match source {
         Source::Events => "events",
@@ -487,18 +497,21 @@ fn analyze_internal(
         .and_then(|nodes| nodes.statements.first())
         .and_then(|statement| statement.source)
         .unwrap_or(first_statement_span);
-    if !options
+    let source_allowed = options
         .policy
         .allowed_sources
         .iter()
-        .any(|allowed| allowed == source_name)
-        || options.schema.source != source_name
-    {
-        return Err(DiagnosticBundle::one(Diagnostic::error(
-            "LQL110",
+        .any(|allowed| allowed == source_name);
+    let schema_matches = options.schema.source == source_name;
+    if !source_allowed || !schema_matches {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::DisallowedSource,
             format!("source '{source_name}' is not declared or allowed"),
             Some(source_span),
-        )));
+        ));
+        if !schema_matches {
+            return Err(finalize_errors(diagnostics));
+        }
     }
     let mut columns = schema_columns(&options.schema);
     let physical_columns = columns
@@ -537,12 +550,23 @@ fn analyze_internal(
         } else {
             (&mut source_spans, &mut source_policy_spans)
         };
-        validate_policy_fields(statement, &derived_fields, &options.policy, policy_spans)?;
+        validate_policy_fields(
+            statement,
+            &derived_fields,
+            &options.policy,
+            policy_spans,
+            &mut diagnostics,
+        );
         root = match statement {
             Statement::Where(expr) => {
-                let typed = type_expr(expr, &columns, options.target, spans)?;
-                if typed.field_type != ValueType::Bool {
-                    return Err(type_error_at("where predicate must be bool", typed.span));
+                let (typed, errored) =
+                    type_expr(expr, &columns, options.target, spans, &mut diagnostics);
+                if !errored && typed.field_type != ValueType::Bool {
+                    diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::TypeMismatch,
+                        "where predicate must be bool",
+                        Some(typed.span),
+                    ));
                 }
                 RelationNode::Filter {
                     input: Box::new(root),
@@ -563,15 +587,16 @@ fn analyze_internal(
                     && root.preserves_wildcard_output();
                 if let Some(duplicate) = duplicate_column_name(&columns) {
                     if !can_pass_wildcard {
-                        return Err(type_error_at(
-                            &format!(
+                        diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::DuplicateOutputColumn,
+                            format!(
                                 "EXTEND cannot safely reproject duplicate output column '{duplicate}'; disambiguate the projection first"
                             ),
-                            name_span,
+                            Some(name_span),
                         ));
                     }
                 }
-                let typed = type_expr(expr, &columns, options.target, spans)?;
+                let (typed, _) = type_expr(expr, &columns, options.target, spans, &mut diagnostics);
                 columns.retain(|c| c.name != *name);
                 columns.push(TypedColumn {
                     name: name.clone(),
@@ -589,8 +614,10 @@ fn analyze_internal(
             Statement::Project(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|expr| type_expr(expr, &columns, options.target, spans))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|expr| {
+                        type_expr(expr, &columns, options.target, spans, &mut diagnostics).0
+                    })
+                    .collect::<Vec<_>>();
                 let projected = projection_columns(&typed, &columns, "project");
                 columns = projected.clone();
                 RelationNode::Project {
@@ -602,8 +629,8 @@ fn analyze_internal(
             Statement::Distinct(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|e| type_expr(e, &columns, options.target, spans, &mut diagnostics).0)
+                    .collect::<Vec<_>>();
                 let output = projection_columns(&typed, &columns, "distinct");
                 columns = output.clone();
                 RelationNode::Distinct {
@@ -616,17 +643,15 @@ fn analyze_internal(
                 let typed_args = aggregations
                     .iter()
                     .map(|aggregation| {
-                        aggregation
-                            .arg
-                            .as_ref()
-                            .map(|expr| type_expr(expr, &columns, options.target, spans))
-                            .transpose()
+                        aggregation.arg.as_ref().map(|expr| {
+                            type_expr(expr, &columns, options.target, spans, &mut diagnostics)
+                        })
                     })
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Vec<_>>();
                 let groups = by
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|e| type_expr(e, &columns, options.target, spans, &mut diagnostics).0)
+                    .collect::<Vec<_>>();
                 let mut output = groups
                     .iter()
                     .map(|e| TypedColumn {
@@ -637,12 +662,18 @@ fn analyze_internal(
                     })
                     .collect::<Vec<_>>();
                 let mut typed_aggs = Vec::new();
-                let mut seen = output
+                let mut seen: HashMap<String, Option<Span>> = output
                     .iter()
-                    .map(|column| (column.name.clone(), ()))
-                    .collect::<HashMap<_, _>>();
-                for (aggregate_index, (agg, arg)) in aggregations.iter().zip(typed_args).enumerate()
+                    .zip(groups.iter())
+                    .map(|(column, group)| (column.name.clone(), Some(group.span)))
+                    .collect();
+                for (aggregate_index, (agg, arg_result)) in
+                    aggregations.iter().zip(typed_args).enumerate()
                 {
+                    let (arg, arg_errored) = match arg_result {
+                        Some((typed, errored)) => (Some(typed), errored),
+                        None => (None, false),
+                    };
                     let aggregate_spans = node_spans
                         .and_then(|nodes| nodes.statements.get(statement_index))
                         .and_then(|statement| statement.aggregations.get(aggregate_index));
@@ -650,26 +681,41 @@ fn analyze_internal(
                         || Span::empty(0),
                         |spans| arg.as_ref().map_or(spans.function, |arg| arg.span),
                     );
-                    let (ty, nullable) =
-                        aggregate_type(&agg.function, arg.as_ref(), options.target).map_err(
-                            |mut error| {
+                    let (ty, nullable) = if arg_errored {
+                        (ValueType::Unknown, true)
+                    } else {
+                        match aggregate_type(&agg.function, arg.as_ref(), options.target) {
+                            Ok(result) => result,
+                            Err(mut error) => {
                                 for diagnostic in &mut error.diagnostics {
                                     diagnostic.primary_span = Some(diagnostic_span);
                                 }
-                                error
-                            },
-                        )?;
+                                diagnostics.extend(error.diagnostics);
+                                (ValueType::Unknown, true)
+                            }
+                        }
+                    };
                     let alias = agg
                         .alias
                         .clone()
                         .unwrap_or_else(|| aggregate_name(&agg.function, arg.as_ref()));
-                    if seen.insert(alias.clone(), ()).is_some() {
-                        let span = aggregate_spans
-                            .and_then(|spans| spans.alias)
-                            .unwrap_or_else(|| {
-                                aggregate_spans.map_or(Span::empty(0), |spans| spans.span)
-                            });
-                        return Err(type_error_at("duplicate aggregate output name", span));
+                    let alias_span = aggregate_spans
+                        .and_then(|spans| spans.alias)
+                        .unwrap_or_else(|| {
+                            aggregate_spans.map_or(Span::empty(0), |spans| spans.span)
+                        });
+                    if let Some(prev_span) = seen.insert(alias.clone(), Some(alias_span)) {
+                        let mut diag = Diagnostic::error(
+                            DiagnosticCode::DuplicateOutputColumn,
+                            "duplicate aggregate output name",
+                            Some(alias_span),
+                        )
+                        .with_note("aggregate output names must be unique within a summarize stage")
+                        .with_fix("rename one of the aggregate aliases");
+                        if let Some(prev) = prev_span {
+                            diag = diag.with_label(prev, "previously defined here");
+                        }
+                        diagnostics.push(diag);
                     }
                     output.push(TypedColumn {
                         name: alias.clone(),
@@ -695,7 +741,8 @@ fn analyze_internal(
                 }
             }
             Statement::Sort { field, order } => {
-                let typed = type_expr(field, &columns, options.target, spans)?;
+                let (typed, _) =
+                    type_expr(field, &columns, options.target, spans, &mut diagnostics);
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: vec![(typed, *order)],
@@ -706,10 +753,11 @@ fn analyze_internal(
                 let typed = keys
                     .iter()
                     .map(|(field, order)| {
-                        type_expr(field, &columns, options.target, spans)
-                            .map(|typed| (typed, *order))
+                        let (typed, _) =
+                            type_expr(field, &columns, options.target, spans, &mut diagnostics);
+                        (typed, *order)
                     })
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Vec<_>>();
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: typed,
@@ -719,8 +767,12 @@ fn analyze_internal(
             Statement::Top { count, by, order } => {
                 let keys = by
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans).map(|t| (t, *order)))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|e| {
+                        let (typed, _) =
+                            type_expr(e, &columns, options.target, spans, &mut diagnostics);
+                        (typed, *order)
+                    })
+                    .collect::<Vec<_>>();
                 let sorted = RelationNode::Sort {
                     input: Box::new(root),
                     keys,
@@ -768,7 +820,12 @@ fn analyze_internal(
                 let span = node_spans
                     .and_then(|nodes| nodes.statements.get(statement_index))
                     .map_or_else(|| Span::empty(0), |statement| statement.span);
-                return Err(type_error_at("source must be the first stage", span));
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::MissingSource,
+                    "source must be the first stage",
+                    Some(span),
+                ));
+                root
             }
         };
         match statement {
@@ -792,13 +849,19 @@ fn analyze_internal(
     }
     if let Some(max_complexity) = options.policy.max_complexity {
         if pipeline.statements.len() > max_complexity {
-            return Err(type_error_at(
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::ComplexityLimitExceeded,
                 "query complexity exceeds policy limit",
-                node_spans
-                    .and_then(|nodes| nodes.statements.get(max_complexity))
-                    .map_or_else(|| Span::empty(0), |statement| statement.span),
+                Some(
+                    node_spans
+                        .and_then(|nodes| nodes.statements.get(max_complexity))
+                        .map_or_else(|| Span::empty(0), |statement| statement.span),
+                ),
             ));
         }
+    }
+    if diagnostics.iter().any(|d| d.severity == Severity::Error) {
+        return Err(finalize_errors(diagnostics));
     }
     if let Some(max_rows) = options.policy.max_result_rows {
         root = RelationNode::Limit {
@@ -819,7 +882,8 @@ fn validate_policy_fields(
     derived_fields: &HashSet<String>,
     policy: &QueryPolicy,
     spans: &mut SourceSpanCursor<'_>,
-) -> Result<(), DiagnosticBundle> {
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let expressions: Vec<&Expr> = match statement {
         Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
         Statement::SortBy { keys } => keys.iter().map(|(expr, _)| expr).collect(),
@@ -837,9 +901,8 @@ fn validate_policy_fields(
         | Statement::Timeseries { .. } => Vec::new(),
     };
     for expression in expressions {
-        validate_policy_expr(expression, policy, derived_fields, spans)?;
+        validate_policy_expr(expression, policy, derived_fields, spans, diagnostics);
     }
-    Ok(())
 }
 
 fn validate_policy_expr(
@@ -847,7 +910,8 @@ fn validate_policy_expr(
     policy: &QueryPolicy,
     derived_fields: &HashSet<String>,
     spans: &mut SourceSpanCursor<'_>,
-) -> Result<(), DiagnosticBundle> {
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let node = spans.expression();
     if let Expr::Column(name) = expression {
         let span = node.map_or_else(
@@ -855,14 +919,15 @@ fn validate_policy_expr(
             |node| node.name.unwrap_or(node.span),
         );
         if derived_fields.contains(name) {
-            return Ok(());
+            return;
         }
         if policy.sensitive_fields.iter().any(|field| field == name) {
-            return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL120",
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::SensitiveField,
                 format!("field '{name}' is sensitive and unavailable"),
                 Some(span),
-            )));
+            ));
+            return;
         }
         if !policy.allowed_fields.is_empty()
             && !policy
@@ -870,60 +935,61 @@ fn validate_policy_expr(
                 .iter()
                 .any(|field| name == field || name.starts_with(&format!("{field}.")))
         {
-            return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL121",
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::DisallowedField,
                 format!("field '{name}' is not allowed by policy"),
                 Some(span),
-            )));
+            ));
         }
-        return Ok(());
+        return;
     }
     match expression {
         Expr::Alias { name, expr } => {
             if node.is_none() {
                 let _ = spans.identifier(name);
             }
-            validate_policy_expr(expr, policy, derived_fields, spans)?
+            validate_policy_expr(expr, policy, derived_fields, spans, diagnostics);
         }
-        Expr::UnaryOp { expr, .. } => validate_policy_expr(expr, policy, derived_fields, spans)?,
+        Expr::UnaryOp { expr, .. } => {
+            validate_policy_expr(expr, policy, derived_fields, spans, diagnostics);
+        }
         Expr::BinaryOp { left, right, .. } => {
-            validate_policy_expr(left, policy, derived_fields, spans)?;
-            validate_policy_expr(right, policy, derived_fields, spans)?;
+            validate_policy_expr(left, policy, derived_fields, spans, diagnostics);
+            validate_policy_expr(right, policy, derived_fields, spans, diagnostics);
         }
         Expr::Function { name, args } => {
             if node.is_none() {
                 let _ = spans.identifier(name);
             }
             for argument in args {
-                validate_policy_expr(argument, policy, derived_fields, spans)?;
+                validate_policy_expr(argument, policy, derived_fields, spans, diagnostics);
             }
         }
         Expr::InList { expr, values, .. } => {
-            validate_policy_expr(expr, policy, derived_fields, spans)?;
+            validate_policy_expr(expr, policy, derived_fields, spans, diagnostics);
             for value in values {
-                validate_policy_expr(value, policy, derived_fields, spans)?;
+                validate_policy_expr(value, policy, derived_fields, spans, diagnostics);
             }
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_policy_expr(expr, policy, derived_fields, spans)?;
-            validate_policy_expr(low, policy, derived_fields, spans)?;
-            validate_policy_expr(high, policy, derived_fields, spans)?;
+            validate_policy_expr(expr, policy, derived_fields, spans, diagnostics);
+            validate_policy_expr(low, policy, derived_fields, spans, diagnostics);
+            validate_policy_expr(high, policy, derived_fields, spans, diagnostics);
         }
         Expr::Wildcard => {
             if !policy.allowed_fields.is_empty() || !policy.sensitive_fields.is_empty() {
                 let span = node.map_or_else(|| spans.identifier("*"), |node| node.span);
-                return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL123",
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::WildcardDisallowed,
                     "wildcard projection is not allowed when a field policy is configured",
                     Some(span),
-                )));
+                ));
             }
         }
         Expr::Column(_) | Expr::Parameter(_) | Expr::Literal(_) => {}
     }
-    Ok(())
 }
 
 fn schema_columns(schema: &Schema) -> Vec<TypedColumn> {
@@ -979,7 +1045,8 @@ fn type_expr(
     columns: &[TypedColumn],
     target: Target,
     spans: &mut SourceSpanCursor<'_>,
-) -> Result<TypedExpr, DiagnosticBundle> {
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (TypedExpr, bool) {
     let structural = spans.structural();
     let node = spans.expression();
     let mut span = if structural {
@@ -994,59 +1061,83 @@ fn type_expr(
             _ => Span::empty(0),
         }
     };
-    let fail = |message: String| {
-        Err(DiagnosticBundle::one(Diagnostic::error(
-            "LQL102",
-            message,
-            Some(span),
-        )))
+    let error_expr = |expr: &Expr, span: Span| {
+        (
+            TypedExpr {
+                expr: expr.clone(),
+                field_type: ValueType::Unknown,
+                nullable: true,
+                symbol: None,
+                span,
+            },
+            true,
+        )
     };
     match expr {
         Expr::Alias { name, expr } => {
-            let mut typed = type_expr(expr, columns, target, spans)?;
+            let (mut typed, errored) = type_expr(expr, columns, target, spans, diagnostics);
             typed.span = span;
             typed.symbol = Some(name.clone());
-            Ok(typed)
+            (typed, errored)
         }
         Expr::Column(name) => {
             let mut matching_columns = columns.iter().filter(|column| column.name == *name);
             if let Some(column) = matching_columns.next() {
                 if matching_columns.next().is_some() {
-                    return fail(format!(
-                        "ambiguous field '{name}' appears more than once in the current projection"
+                    diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::AmbiguousField,
+                        format!(
+                            "ambiguous field '{name}' appears more than once in the current projection"
+                        ),
+                        Some(span),
                     ));
+                    return error_expr(expr, span);
                 }
-                return Ok(TypedExpr {
-                    expr: expr.clone(),
-                    field_type: column.field_type.clone(),
-                    nullable: column.nullable,
-                    symbol: Some(column.name.clone()),
-                    span,
-                });
+                return (
+                    TypedExpr {
+                        expr: expr.clone(),
+                        field_type: column.field_type.clone(),
+                        nullable: column.nullable,
+                        symbol: Some(column.name.clone()),
+                        span,
+                    },
+                    false,
+                );
             }
             if let Some(root) = name.split('.').next() {
                 if root == "attrs" {
-                    return Ok(TypedExpr {
-                        expr: expr.clone(),
-                        field_type: ValueType::Dynamic,
-                        nullable: true,
-                        symbol: Some(name.clone()),
-                        span,
-                    });
+                    return (
+                        TypedExpr {
+                            expr: expr.clone(),
+                            field_type: ValueType::Dynamic,
+                            nullable: true,
+                            symbol: Some(name.clone()),
+                            span,
+                        },
+                        false,
+                    );
                 }
             }
-            fail(format!(
-                "unknown field '{}'; fields are resolved only from the current stage",
-                name
-            ))
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::UnknownField,
+                format!(
+                    "unknown field '{}'; fields are resolved only from the current stage",
+                    name
+                ),
+                Some(span),
+            ));
+            error_expr(expr, span)
         }
-        Expr::Parameter(_) => Ok(TypedExpr {
-            expr: expr.clone(),
-            field_type: ValueType::Dynamic,
-            nullable: true,
-            symbol: None,
-            span,
-        }),
+        Expr::Parameter(_) => (
+            TypedExpr {
+                expr: expr.clone(),
+                field_type: ValueType::Dynamic,
+                nullable: true,
+                symbol: None,
+                span,
+            },
+            false,
+        ),
         Expr::Literal(lit) => {
             let ty = match lit {
                 Literal::String(_) => ValueType::String,
@@ -1058,26 +1149,32 @@ fn type_expr(
                 Literal::Null => ValueType::Unknown,
                 Literal::Duration(_) => ValueType::Duration,
             };
-            Ok(TypedExpr {
-                expr: expr.clone(),
-                field_type: ty,
-                nullable: matches!(lit, Literal::Null),
-                symbol: None,
-                span,
-            })
+            (
+                TypedExpr {
+                    expr: expr.clone(),
+                    field_type: ty,
+                    nullable: matches!(lit, Literal::Null),
+                    symbol: None,
+                    span,
+                },
+                false,
+            )
         }
-        Expr::Wildcard => Ok(TypedExpr {
-            expr: expr.clone(),
-            field_type: ValueType::Unknown,
-            nullable: true,
-            symbol: Some("*".to_string()),
-            span,
-        }),
+        Expr::Wildcard => (
+            TypedExpr {
+                expr: expr.clone(),
+                field_type: ValueType::Unknown,
+                nullable: true,
+                symbol: Some("*".to_string()),
+                span,
+            },
+            false,
+        ),
         whole @ Expr::UnaryOp {
             op,
             expr: inner_expr,
         } => {
-            let inner = type_expr(inner_expr, columns, target, spans)?;
+            let (inner, inner_errored) = type_expr(inner_expr, columns, target, spans, diagnostics);
             if !spans.structural() {
                 let operator = spans.preceding_operator(
                     inner.span.start,
@@ -1089,118 +1186,155 @@ fn type_expr(
                 );
                 span = Span::new(operator.start, inner.span.end);
             }
-            if matches!(op, UnaryOp::Neg) && !inner.field_type.is_numeric() {
-                return Err(type_error_at(
-                    "unary minus requires a numeric operand",
+            let mut errored = inner_errored;
+            if !inner_errored {
+                if matches!(op, UnaryOp::Neg) && !inner.field_type.is_numeric() {
+                    diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::TypeMismatch,
+                        "unary minus requires a numeric operand",
+                        Some(span),
+                    ));
+                    errored = true;
+                }
+                if matches!(op, UnaryOp::Not) && inner.field_type != ValueType::Bool {
+                    diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::TypeMismatch,
+                        "not requires a bool operand",
+                        Some(span),
+                    ));
+                    errored = true;
+                }
+            }
+            (
+                TypedExpr {
+                    expr: whole.clone(),
+                    field_type: if matches!(op, UnaryOp::Not) {
+                        ValueType::Bool
+                    } else {
+                        inner.field_type
+                    },
+                    nullable: inner.nullable,
+                    symbol: None,
                     span,
-                ));
-            }
-            if matches!(op, UnaryOp::Not) && inner.field_type != ValueType::Bool {
-                return Err(type_error_at("not requires a bool operand", span));
-            }
-            Ok(TypedExpr {
-                expr: whole.clone(),
-                field_type: if matches!(op, UnaryOp::Not) {
-                    ValueType::Bool
-                } else {
-                    inner.field_type
                 },
-                nullable: inner.nullable,
-                symbol: None,
-                span,
-            })
+                errored,
+            )
         }
         Expr::BinaryOp { left, op, right } => {
-            let l = type_expr(left, columns, target, spans)?;
-            let r = type_expr(right, columns, target, spans)?;
+            let (l, l_errored) = type_expr(left, columns, target, spans, diagnostics);
+            let (r, r_errored) = type_expr(right, columns, target, spans, diagnostics);
             if !spans.structural() {
                 span = Span::new(l.span.start, r.span.end);
             }
-            let result_type = match op {
-                BinOp::Add
-                    if (l.field_type == ValueType::Timestamp
-                        && r.field_type == ValueType::Duration)
-                        || (l.field_type == ValueType::Duration
-                            && r.field_type == ValueType::Timestamp) =>
-                {
-                    ValueType::Timestamp
+            let mut errored = l_errored || r_errored;
+            let result_type = if errored {
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        ValueType::Unknown
+                    }
+                    _ => ValueType::Bool,
                 }
-                BinOp::Sub
-                    if l.field_type == ValueType::Timestamp
-                        && r.field_type == ValueType::Duration =>
-                {
-                    ValueType::Timestamp
+            } else {
+                match op {
+                    BinOp::Add
+                        if (l.field_type == ValueType::Timestamp
+                            && r.field_type == ValueType::Duration)
+                            || (l.field_type == ValueType::Duration
+                                && r.field_type == ValueType::Timestamp) =>
+                    {
+                        ValueType::Timestamp
+                    }
+                    BinOp::Sub
+                        if l.field_type == ValueType::Timestamp
+                            && r.field_type == ValueType::Duration =>
+                    {
+                        ValueType::Timestamp
+                    }
+                    BinOp::Sub
+                        if l.field_type == ValueType::Timestamp
+                            && r.field_type == ValueType::Timestamp =>
+                    {
+                        ValueType::Duration
+                    }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                        if l.field_type.is_numeric() && r.field_type.is_numeric() =>
+                    {
+                        numeric_binary_type(op, &l.field_type, &r.field_type, target)
+                    }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::TypeMismatch,
+                            "arithmetic requires numeric operands or timestamp-duration operands",
+                            Some(span),
+                        ));
+                        errored = true;
+                        ValueType::Unknown
+                    }
+                    BinOp::And | BinOp::Or
+                        if l.field_type != ValueType::Bool || r.field_type != ValueType::Bool =>
+                    {
+                        diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::TypeMismatch,
+                            "logical operators require bool operands",
+                            Some(span),
+                        ));
+                        errored = true;
+                        ValueType::Bool
+                    }
+                    BinOp::And
+                    | BinOp::Or
+                    | BinOp::Eq
+                    | BinOp::Neq
+                    | BinOp::Gt
+                    | BinOp::Lt
+                    | BinOp::Gte
+                    | BinOp::Lte
+                    | BinOp::Like
+                    | BinOp::NotLike
+                    | BinOp::Contains
+                    | BinOp::Has
+                    | BinOp::StartsWith
+                    | BinOp::EndsWith
+                    | BinOp::Matches
+                    | BinOp::NotMatches => ValueType::Bool,
                 }
-                BinOp::Sub
-                    if l.field_type == ValueType::Timestamp
-                        && r.field_type == ValueType::Timestamp =>
-                {
-                    ValueType::Duration
-                }
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
-                    if l.field_type.is_numeric() && r.field_type.is_numeric() =>
-                {
-                    numeric_binary_type(op, &l.field_type, &r.field_type, target)
-                }
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    return Err(type_error_at(
-                        "arithmetic requires numeric operands or timestamp-duration operands",
-                        span,
-                    ));
-                }
-                BinOp::And | BinOp::Or
-                    if l.field_type != ValueType::Bool || r.field_type != ValueType::Bool =>
-                {
-                    return Err(type_error_at(
-                        "logical operators require bool operands",
-                        span,
-                    ));
-                }
-                BinOp::And
-                | BinOp::Or
-                | BinOp::Eq
-                | BinOp::Neq
-                | BinOp::Gt
-                | BinOp::Lt
-                | BinOp::Gte
-                | BinOp::Lte
-                | BinOp::Like
-                | BinOp::NotLike
-                | BinOp::Contains
-                | BinOp::Has
-                | BinOp::StartsWith
-                | BinOp::EndsWith
-                | BinOp::Matches
-                | BinOp::NotMatches => ValueType::Bool,
             };
-            Ok(TypedExpr {
-                expr: expr.clone(),
-                field_type: result_type,
-                nullable: l.nullable || r.nullable,
-                symbol: None,
-                span,
-            })
+            (
+                TypedExpr {
+                    expr: expr.clone(),
+                    field_type: result_type,
+                    nullable: l.nullable || r.nullable,
+                    symbol: None,
+                    span,
+                },
+                errored,
+            )
         }
         whole @ Expr::InList {
             expr: value,
             values,
             ..
         } => {
-            let left = type_expr(value, columns, target, spans)?;
+            let (left, mut errored) = type_expr(value, columns, target, spans, diagnostics);
             let mut end = left.span.end;
             for item in values {
-                end = type_expr(item, columns, target, spans)?.span.end;
+                let (typed_item, item_err) = type_expr(item, columns, target, spans, diagnostics);
+                end = typed_item.span.end;
+                errored |= item_err;
             }
             if !spans.structural() {
                 span = Span::new(left.span.start, end);
             }
-            Ok(TypedExpr {
-                expr: whole.clone(),
-                field_type: ValueType::Bool,
-                nullable: left.nullable,
-                symbol: None,
-                span,
-            })
+            (
+                TypedExpr {
+                    expr: whole.clone(),
+                    field_type: ValueType::Bool,
+                    nullable: left.nullable,
+                    symbol: None,
+                    span,
+                },
+                errored,
+            )
         }
         whole @ Expr::Between {
             expr: value,
@@ -1208,40 +1342,49 @@ fn type_expr(
             high,
             ..
         } => {
-            let left = type_expr(value, columns, target, spans)?;
-            let _low = type_expr(low, columns, target, spans)?;
-            let high = type_expr(high, columns, target, spans)?;
+            let (left, left_err) = type_expr(value, columns, target, spans, diagnostics);
+            let (_low, low_err) = type_expr(low, columns, target, spans, diagnostics);
+            let (high, high_err) = type_expr(high, columns, target, spans, diagnostics);
             if !spans.structural() {
                 span = Span::new(left.span.start, high.span.end);
             }
-            Ok(TypedExpr {
-                expr: whole.clone(),
-                field_type: ValueType::Bool,
-                nullable: left.nullable,
-                symbol: None,
-                span,
-            })
+            (
+                TypedExpr {
+                    expr: whole.clone(),
+                    field_type: ValueType::Bool,
+                    nullable: left.nullable,
+                    symbol: None,
+                    span,
+                },
+                left_err || low_err || high_err,
+            )
         }
         Expr::Function { name, args } => {
             let lower = name.to_ascii_lowercase();
-            if !crate::functions::is_builtin_function(&lower) {
-                return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL101",
+            let name_span = node.and_then(|node| node.name).unwrap_or(span);
+            let mut errored = false;
+            let known = crate::functions::is_builtin_function(&lower);
+            if !known {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::UnknownFunction,
                     format!("unknown function '{}'", name),
-                    Some(node.and_then(|node| node.name).unwrap_or(span)),
-                )));
-            }
-            if crate::functions::validate_function_arity(&lower, args).is_err() {
-                return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL104",
+                    Some(name_span),
+                ));
+                errored = true;
+            } else if crate::functions::validate_function_arity(&lower, args).is_err() {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::InvalidArity,
                     format!("invalid argument count for {}()", name),
-                    Some(node.and_then(|node| node.name).unwrap_or(span)),
-                )));
+                    Some(name_span),
+                ));
+                errored = true;
             }
-            let typed_args = args
-                .iter()
-                .map(|a| type_expr(a, columns, target, spans))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut typed_args = Vec::with_capacity(args.len());
+            for a in args {
+                let (typed_arg, arg_err) = type_expr(a, columns, target, spans, diagnostics);
+                errored |= arg_err;
+                typed_args.push(typed_arg);
+            }
             if !spans.structural() {
                 if let Some(last_argument) = typed_args.last() {
                     span.end = last_argument.span.end;
@@ -1249,6 +1392,18 @@ fn type_expr(
                 if let Some(close_paren) = spans.closing_paren() {
                     span.end = close_paren.end;
                 }
+            }
+            if !known {
+                return (
+                    TypedExpr {
+                        expr: expr.clone(),
+                        field_type: ValueType::Unknown,
+                        nullable: true,
+                        symbol: None,
+                        span,
+                    },
+                    true,
+                );
             }
             let signature = crate::functions::function_signature(&lower)
                 .expect("is_builtin_function and the catalog must agree");
@@ -1259,13 +1414,16 @@ fn type_expr(
                     .map(|a| a.field_type.clone())
                     .unwrap_or(ValueType::Unknown),
             };
-            Ok(TypedExpr {
-                expr: expr.clone(),
-                field_type: ty,
-                nullable: typed_args.iter().any(|a| a.nullable),
-                symbol: None,
-                span,
-            })
+            (
+                TypedExpr {
+                    expr: expr.clone(),
+                    field_type: ty,
+                    nullable: typed_args.iter().any(|a| a.nullable),
+                    symbol: None,
+                    span,
+                },
+                errored,
+            )
         }
     }
 }
@@ -1275,7 +1433,11 @@ fn type_error(message: &str) -> DiagnosticBundle {
 }
 
 fn type_error_at(message: &str, span: Span) -> DiagnosticBundle {
-    DiagnosticBundle::one(Diagnostic::error("LQL103", message, Some(span)))
+    DiagnosticBundle::one(Diagnostic::error(
+        DiagnosticCode::TypeMismatch,
+        message,
+        Some(span),
+    ))
 }
 
 fn duplicate_column_name(columns: &[TypedColumn]) -> Option<&str> {

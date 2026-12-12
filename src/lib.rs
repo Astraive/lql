@@ -20,7 +20,9 @@ use std::collections::HashSet;
 
 pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline, Statement};
 pub use compiler::{BoundValue, CompiledQuery, Target};
-pub use error::{Diagnostic, DiagnosticBundle, LqlError, Severity, Span};
+pub use error::{
+    Diagnostic, DiagnosticBundle, DiagnosticCode, LineIndex, LqlError, Severity, Span,
+};
 pub use ir::{
     analyze, AnalysisOptions, QueryPolicy, RelationNode, TypedColumn, TypedExpr, TypedPipeline,
     ValueType,
@@ -40,8 +42,10 @@ pub fn parse(input: &str) -> Result<Pipeline, LqlError> {
 /// budget. Exceeding `max_depth` returns [`LqlError::RecursionLimitExceeded`]
 /// instead of overflowing the stack.
 pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Pipeline, LqlError> {
-    let tokens = lexer::Lexer::new(input).tokenize()?;
-    parser::Parser::with_max_depth(tokens, max_depth).parse()
+    let tokens = lexer::Lexer::new(input).tokenize_spanned()?;
+    parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth)
+        .with_source_len(input.len())
+        .parse()
 }
 
 /// Parse LQL input and retain token and statement byte ranges.
@@ -72,7 +76,39 @@ pub fn parse_with_node_spans_and_max_depth(
     max_depth: usize,
 ) -> Result<ast::SpannedParsedPipeline, LqlError> {
     let tokens = lexer::Lexer::new(input).tokenize_spanned()?;
-    parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth).parse_spanned()
+    parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth)
+        .with_source_len(input.len())
+        .parse_spanned()
+}
+
+fn parse_recovering_with_max_depth(
+    input: &str,
+    max_depth: usize,
+) -> (ast::SpannedParsedPipeline, DiagnosticBundle) {
+    let lexed = lexer::Lexer::new(input).tokenize_recovering();
+    let lex_had_errors = !lexed.diagnostics.is_empty();
+    let lex_tokens_empty = lexed.tokens.is_empty();
+    let mut parser = parser::Parser::from_spanned_tokens_with_max_depth(lexed.tokens, max_depth)
+        .with_source_len(input.len());
+    let parsed = if lex_tokens_empty && lex_had_errors {
+        parser::RecoveringParseResult {
+            parsed: ast::SpannedParsedPipeline {
+                pipeline: Pipeline {
+                    statements: Vec::new(),
+                },
+                token_spans: Vec::new(),
+                statement_spans: Vec::new(),
+                node_spans: ast::NodeSpans::default(),
+            },
+            diagnostics: Vec::new(),
+        }
+    } else {
+        parser.parse_recovering()
+    };
+    let mut diagnostics = lexed.diagnostics;
+    diagnostics.extend(parsed.diagnostics);
+    let bundle = DiagnosticBundle::new(diagnostics).with_locations(input);
+    (parsed.parsed, bundle)
 }
 
 /// Parse and return structured diagnostics with source-relative byte spans,
@@ -86,7 +122,12 @@ pub fn parse_diagnostics_with_max_depth(
     input: &str,
     max_depth: usize,
 ) -> Result<Pipeline, DiagnosticBundle> {
-    parse_with_max_depth(input, max_depth).map_err(|error| structured_error(input, error))
+    let (parsed, bundle) = parse_recovering_with_max_depth(input, max_depth);
+    if bundle.has_errors() {
+        Err(bundle)
+    } else {
+        Ok(parsed.pipeline)
+    }
 }
 
 /// Analyze an AST against explicit schema, target and policy options.
@@ -102,15 +143,32 @@ pub fn analyze_source(
     input: &str,
     options: &AnalysisOptions,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
-    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
-    ir::analyze_with_node_spans(
+    let (parsed, mut parse_bundle) = parse_recovering_with_max_depth(input, DEFAULT_MAX_DEPTH);
+    let has_from = matches!(parsed.pipeline.statements.first(), Some(Statement::From(_)));
+    if !has_from && parse_bundle.has_errors() {
+        return Err(parse_bundle);
+    }
+    match ir::analyze_with_node_spans(
         &parsed.pipeline,
         options,
         input,
         &parsed.token_spans,
         &parsed.node_spans,
         None,
-    )
+    ) {
+        Ok(typed) => {
+            if parse_bundle.has_errors() {
+                Err(parse_bundle)
+            } else {
+                Ok(typed)
+            }
+        }
+        Err(analysis_bundle) => {
+            parse_bundle.diagnostics.extend(analysis_bundle.diagnostics);
+            parse_bundle.populate_locations(input);
+            Err(parse_bundle)
+        }
+    }
 }
 
 /// Parse, analyze and render a parameterized query plan.
@@ -156,9 +214,31 @@ pub fn render_query_with_options(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    let (parsed, mut parse_bundle) = parse_recovering_with_max_depth(input, DEFAULT_MAX_DEPTH);
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
+    let options = AnalysisOptions {
+        schema,
+        target,
+        policy: policy.clone(),
+        language_version: "0.1".to_string(),
+    };
+    if parse_bundle.has_errors() {
+        if matches!(pipeline.statements.first(), Some(Statement::From(_))) {
+            if let Err(analysis_bundle) = ir::analyze_with_node_spans(
+                &pipeline,
+                &options,
+                input,
+                &parsed.token_spans,
+                &node_spans,
+                None,
+            ) {
+                parse_bundle.diagnostics.extend(analysis_bundle.diagnostics);
+                parse_bundle.populate_locations(input);
+            }
+        }
+        return Err(parse_bundle);
+    }
     let synthetic_statement_index = prepare_pipeline(
         &mut pipeline,
         parameters,
@@ -166,18 +246,13 @@ pub fn render_query_with_options(
         &policy,
         input,
         &parsed.token_spans,
-    )?;
+    )
+    .map_err(|bundle| bundle.with_locations(input))?;
     if let Some(index) = synthetic_statement_index {
         node_spans
             .statements
             .insert(index, ast::StatementNodeSpans::default());
     }
-    let options = AnalysisOptions {
-        schema,
-        target,
-        policy,
-        language_version: "0.1".to_string(),
-    };
     let typed = ir::analyze_with_node_spans(
         &pipeline,
         &options,
@@ -186,7 +261,7 @@ pub fn render_query_with_options(
         &node_spans,
         synthetic_statement_index,
     )?;
-    compiler::render(&typed, target)
+    compiler::render(&typed, target).map_err(|bundle| bundle.with_locations(input))
 }
 fn prepare_pipeline(
     pipeline: &mut Pipeline,
@@ -203,7 +278,7 @@ fn prepare_pipeline(
             .unwrap_or(0);
         if count > max_parameters {
             return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL122",
+                DiagnosticCode::ParameterLimitExceeded,
                 "parameter count exceeds policy limit",
                 Some(Span::empty(0)),
             )));
@@ -315,7 +390,7 @@ fn bind_pipeline(
                 .find(|span| input.get(span.start..span.end) == Some(unknown_parameter.as_str()))
                 .unwrap_or_else(|| Span::empty(0));
             return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL104",
+                DiagnosticCode::UnknownParameter,
                 format!("unknown parameter '${unknown}'"),
                 Some(span),
             )));
@@ -442,7 +517,7 @@ fn bind_expr(
             let span = spans.next_parameter(name);
             let Some(value) = parameters.get(name.as_str()) else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL103",
+                    DiagnosticCode::MissingParameter,
                     format!("missing parameter '${name}'"),
                     Some(span),
                 )));
@@ -512,7 +587,7 @@ fn parameter_literal(
     };
     literal.map(Expr::Literal).ok_or_else(|| {
         DiagnosticBundle::one(Diagnostic::error(
-            "LQL103",
+            DiagnosticCode::InvalidParameterValue,
             format!("parameter '${name}' has an invalid or incompatible value"),
             Some(span),
         ))
@@ -535,57 +610,14 @@ pub fn compile_with_policy(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<String, LqlError> {
-    let parsed = parse_with_node_spans(input)?;
-    let mut pipeline = parsed.pipeline;
-    let mut node_spans = parsed.node_spans;
-    let synthetic_statement_index = prepare_pipeline(
-        &mut pipeline,
-        parameters,
-        scope,
-        &policy,
-        input,
-        &parsed.token_spans,
-    )
-    .map_err(|bundle| LqlError::Compile {
-        message: bundle.to_string(),
-        span: bundle
-            .diagnostics
-            .first()
-            .and_then(|diagnostic| diagnostic.primary_span),
-    })?;
-    if let Some(index) = synthetic_statement_index {
-        node_spans
-            .statements
-            .insert(index, ast::StatementNodeSpans::default());
-    }
-    let options = AnalysisOptions {
-        schema,
-        target,
-        policy,
-        language_version: "0.1".to_string(),
-    };
-    let typed = ir::analyze_with_node_spans(
-        &pipeline,
-        &options,
-        input,
-        &parsed.token_spans,
-        &node_spans,
-        synthetic_statement_index,
-    )
-    .map_err(|bundle| LqlError::Compile {
-        message: bundle.to_string(),
-        span: bundle
-            .diagnostics
-            .first()
-            .and_then(|diagnostic| diagnostic.primary_span),
-    })?;
-    let plan = compiler::render(&typed, target).map_err(|bundle| LqlError::Compile {
-        message: bundle.to_string(),
-        span: bundle
-            .diagnostics
-            .first()
-            .and_then(|diagnostic| diagnostic.primary_span),
-    })?;
+    let plan = render_query_with_options(input, target, parameters, scope, schema, policy)
+        .map_err(|bundle| LqlError::Compile {
+            message: bundle.to_string(),
+            span: bundle
+                .diagnostics
+                .first()
+                .and_then(|diagnostic| diagnostic.primary_span),
+        })?;
     Ok(compiler::inline_parameters(&plan))
 }
 
@@ -706,19 +738,9 @@ pub fn known_fields() -> Vec<String> {
     schema.columns.keys().cloned().collect()
 }
 
+#[allow(dead_code)]
 fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
-    let mut diagnostic = error.diagnostic();
-    let needle = match &error {
-        LqlError::UnknownField { name, .. } => Some(name.as_str()),
-        LqlError::UnknownFunction { name, .. } => Some(name.as_str()),
-        _ => None,
-    };
-    if let Some(needle) = needle {
-        if let Some(start) = input.find(needle) {
-            diagnostic.primary_span = Some(Span::new(start, start + needle.len()));
-        }
-    }
-    DiagnosticBundle::one(diagnostic)
+    DiagnosticBundle::one(error.diagnostic()).with_locations(input)
 }
 
 // ── WASM bindings ──────────────────────────────────────────────────────────
@@ -1037,5 +1059,85 @@ mod tests {
         let error = analyze_source(input, &options).unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "limit 1");
+    }
+
+    #[test]
+    fn multi_error_query_collects_syntax_and_semantic_diagnostics() {
+        let input = "from events\n| where unknown_a = 1\n| bogus_stage 42\n| where unknown_b = 2";
+        let bundle = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        assert_eq!(bundle.diagnostics.len(), 3);
+        assert_eq!(bundle.diagnostics[0].code, DiagnosticCode::UnexpectedToken);
+        assert_eq!(bundle.diagnostics[0].line, Some(3));
+        assert_eq!(bundle.diagnostics[1].code, DiagnosticCode::UnknownField);
+        assert_eq!(bundle.diagnostics[1].line, Some(2));
+        assert_eq!(bundle.diagnostics[2].code, DiagnosticCode::UnknownField);
+        assert_eq!(bundle.diagnostics[2].line, Some(4));
+    }
+
+    #[test]
+    fn unknown_field_and_function_highlight_exact_offending_occurrence() {
+        let field_query = "# ghost\nfrom events | where message = \"ghost\" | where ghost = 1";
+        let err = analyze_source(field_query, &AnalysisOptions::duckdb()).unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1);
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::UnknownField);
+        let span = err.diagnostics[0].primary_span.unwrap();
+        assert_eq!(span.start, field_query.rfind("ghost").unwrap());
+        assert_eq!(&field_query[span.start..span.end], "ghost");
+        assert_eq!(err.diagnostics[0].line, Some(2));
+
+        let fn_query =
+            "# magic\nfrom events | where message = \"magic\" | where magic(service) = 1";
+        let err = analyze_source(fn_query, &AnalysisOptions::duckdb()).unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1);
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::UnknownFunction);
+        let span = err.diagnostics[0].primary_span.unwrap();
+        assert_eq!(span.start, fn_query.rfind("magic").unwrap());
+        assert_eq!(&fn_query[span.start..span.end], "magic");
+        assert_eq!(err.diagnostics[0].line, Some(2));
+    }
+
+    #[test]
+    fn strict_compilation_fails_closed_on_recovery_errors() {
+        let input = "from events | bogus_stage 1 | where missing_field = 1 | take 5";
+        let render_err = render_query(input, Target::DuckDB).unwrap_err();
+        assert!(render_err.has_errors());
+        assert_eq!(render_err.diagnostics.len(), 2);
+
+        let policy_err = compile_with_policy(
+            input,
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::default_for(Target::DuckDB),
+            QueryPolicy::default(),
+        );
+        assert!(policy_err.is_err());
+    }
+
+    #[test]
+    fn rpc_and_rust_expose_consistent_enriched_diagnostic_schema() {
+        let input = "from events\n| where unknown_field = 1";
+        let rust_bundle = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let rust_diag = serde_json::to_value(&rust_bundle.diagnostics[0]).unwrap();
+
+        let request = serde_json::json!({
+            "id": 1,
+            "protocol_version": protocol::PROTOCOL_VERSION,
+            "language_version": protocol::LANGUAGE_VERSION,
+            "method": "check",
+            "params": {
+                "query": input,
+                "target": "duckdb"
+            }
+        });
+        let req_line = format!("{request}\n");
+        let mut output = Vec::new();
+        protocol::serve_stdio(std::io::Cursor::new(req_line.as_bytes()), &mut output).unwrap();
+        let rpc_response: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let rpc_diag = &rpc_response["error"]["diagnostics"][0];
+        assert_eq!(rpc_diag, &rust_diag);
+        assert_eq!(rpc_diag["code"], "LQL1002");
+        assert_eq!(rpc_diag["line"], 2);
+        assert_eq!(rpc_diag["column"], 9);
     }
 }

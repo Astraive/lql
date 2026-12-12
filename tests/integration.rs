@@ -1580,7 +1580,7 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     // Structured diagnostics carry a dedicated, actionable code.
     let bundle = lql::parse_diagnostics(&input).unwrap_err();
     assert_eq!(bundle.diagnostics.len(), 1);
-    assert_eq!(bundle.diagnostics[0].code, "LQL004");
+    assert_eq!(bundle.diagnostics[0].code, "LQL0004");
     assert!(bundle.diagnostics[0].message.contains("nesting depth"));
 
     // The nesting budget is configurable through the public API.

@@ -2,7 +2,7 @@ pub mod clickhouse;
 pub mod duckdb;
 
 use crate::ast::{AggFunction, BinOp, Expr, Literal, UnaryOp};
-use crate::error::{Diagnostic, DiagnosticBundle, Span};
+use crate::error::{Diagnostic, DiagnosticBundle, DiagnosticCode, Span};
 use crate::escape::quote_identifier;
 use crate::functions::{is_builtin_function, validate_function_arity};
 use crate::ir::{RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline, ValueType};
@@ -331,9 +331,9 @@ fn render_aggregate(
         }
         (_, None) => {
             return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL201",
+                DiagnosticCode::MissingAggregateArgument,
                 "aggregate requires an argument",
-                Some(Span::empty(0)),
+                Some(agg.span),
             )))
         }
     };
@@ -471,14 +471,14 @@ fn render_expr(
             let lower = name.to_ascii_lowercase();
             if !is_builtin_function(&lower) {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL101",
+                    DiagnosticCode::UnknownFunction,
                     format!("unknown function '{}'", name),
                     Some(expr.span),
                 )));
             }
             if let Err(error) = validate_function_arity(&lower, args) {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL104",
+                    DiagnosticCode::InvalidArity,
                     error.to_string(),
                     Some(expr.span),
                 )));
@@ -574,7 +574,7 @@ fn render_expr(
                 },
                 _ => {
                     return Err(DiagnosticBundle::one(Diagnostic::error(
-                        "LQL101",
+                        DiagnosticCode::UnsupportedFunction,
                         format!("function '{}' cannot be rendered for this target", name),
                         Some(expr.span),
                     )));

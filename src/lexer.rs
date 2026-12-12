@@ -1,5 +1,5 @@
 use crate::ast::{Duration, DurationUnit};
-use crate::error::{LqlError, Span};
+use crate::error::{Diagnostic, DiagnosticCode, LqlError, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -87,6 +87,13 @@ pub struct SpannedToken {
     pub span: Span,
 }
 
+/// Output of error-collecting tokenization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LexResult {
+    pub tokens: Vec<SpannedToken>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
 impl std::fmt::Display for Token {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -120,11 +127,15 @@ impl Lexer {
         }
     }
 
-    fn byte_pos(&self) -> usize {
+    fn byte_offset_at(&self, char_index: usize) -> usize {
         self.byte_offsets
-            .get(self.pos)
+            .get(char_index)
             .copied()
             .unwrap_or(self.input_byte_len)
+    }
+
+    fn byte_pos(&self) -> usize {
+        self.byte_offset_at(self.pos)
     }
 
     pub fn tokenize(&mut self) -> Result<Vec<Token>, LqlError> {
@@ -139,6 +150,258 @@ impl Lexer {
             .zip(spans.unwrap_or_default())
             .map(|(token, span)| SpannedToken { token, span })
             .collect())
+    }
+
+    /// Tokenize input to the end, recording diagnostics for invalid characters,
+    /// invalid numbers, and unterminated strings instead of aborting early.
+    pub fn tokenize_recovering(&mut self) -> LexResult {
+        let mut tokens = Vec::new();
+        let mut diagnostics = Vec::new();
+        while self.pos < self.input.len() {
+            self.skip_whitespace();
+            if self.pos >= self.input.len() {
+                break;
+            }
+            let start_char = self.pos;
+            let token_start = self.byte_offset_at(start_char);
+            let ch = self.input[self.pos];
+            match ch {
+                '$' => {
+                    self.pos += 1;
+                    let start = self.pos;
+                    while self.pos < self.input.len()
+                        && (self.input[self.pos].is_ascii_alphanumeric()
+                            || self.input[self.pos] == '_')
+                    {
+                        self.pos += 1;
+                    }
+                    if start == self.pos {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                DiagnosticCode::UnexpectedChar,
+                                "unexpected character '$'",
+                                Some(Span::new(token_start, self.byte_pos())),
+                            )
+                            .with_note("named parameters must start with '$' followed by a name"),
+                        );
+                    } else {
+                        let name: String = self.input[start..self.pos].iter().collect();
+                        tokens.push(SpannedToken {
+                            token: Token::Parameter(name),
+                            span: Span::new(token_start, self.byte_pos()),
+                        });
+                    }
+                }
+                '|' => {
+                    let token = if self.peek_ahead(1) == Some('|') {
+                        self.pos += 2;
+                        Token::Or
+                    } else {
+                        self.pos += 1;
+                        Token::Pipe
+                    };
+                    tokens.push(SpannedToken {
+                        token,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '(' => {
+                    self.pos += 1;
+                    tokens.push(SpannedToken {
+                        token: Token::LParen,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                ')' => {
+                    self.pos += 1;
+                    tokens.push(SpannedToken {
+                        token: Token::RParen,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                ',' => {
+                    self.pos += 1;
+                    tokens.push(SpannedToken {
+                        token: Token::Comma,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '.' => {
+                    self.pos += 1;
+                    tokens.push(SpannedToken {
+                        token: Token::Dot,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '+' => {
+                    self.pos += 1;
+                    tokens.push(SpannedToken {
+                        token: Token::Plus,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '-' => {
+                    self.pos += 1;
+                    tokens.push(SpannedToken {
+                        token: Token::Minus,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '*' => {
+                    self.pos += 1;
+                    tokens.push(SpannedToken {
+                        token: Token::Star,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '/' => {
+                    self.pos += 1;
+                    tokens.push(SpannedToken {
+                        token: Token::Slash,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '%' => {
+                    self.pos += 1;
+                    tokens.push(SpannedToken {
+                        token: Token::Percent,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '=' => {
+                    let token = if self.peek_ahead(1) == Some('~') {
+                        self.pos += 2;
+                        Token::Like
+                    } else {
+                        self.pos += 1;
+                        Token::Eq
+                    };
+                    tokens.push(SpannedToken {
+                        token,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '!' => {
+                    if self.peek_ahead(1) == Some('=') {
+                        self.pos += 2;
+                        tokens.push(SpannedToken {
+                            token: Token::Neq,
+                            span: Span::new(token_start, self.byte_pos()),
+                        });
+                    } else if self.peek_ahead(1) == Some('~') {
+                        self.pos += 2;
+                        tokens.push(SpannedToken {
+                            token: Token::NotLike,
+                            span: Span::new(token_start, self.byte_pos()),
+                        });
+                    } else {
+                        self.pos += 1;
+                        diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::UnexpectedChar,
+                            "unexpected character '!'",
+                            Some(Span::new(token_start, self.byte_pos())),
+                        ));
+                    }
+                }
+                '>' => {
+                    let token = if self.peek_ahead(1) == Some('=') {
+                        self.pos += 2;
+                        Token::Gte
+                    } else {
+                        self.pos += 1;
+                        Token::Gt
+                    };
+                    tokens.push(SpannedToken {
+                        token,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '<' => {
+                    let token = if self.peek_ahead(1) == Some('=') {
+                        self.pos += 2;
+                        Token::Lte
+                    } else {
+                        self.pos += 1;
+                        Token::Lt
+                    };
+                    tokens.push(SpannedToken {
+                        token,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '"' | '\'' => match self.read_string() {
+                    Ok(value) => tokens.push(SpannedToken {
+                        token: Token::StringLit(value),
+                        span: Span::new(token_start, self.byte_pos()),
+                    }),
+                    Err(_) => {
+                        let opening_end = self.byte_offset_at(start_char + 1);
+                        diagnostics.push(
+                            Diagnostic::error(
+                                DiagnosticCode::UnterminatedString,
+                                "unterminated string literal",
+                                Some(Span::new(token_start, opening_end)),
+                            )
+                            .with_note("string literal was not closed before end of input"),
+                        );
+                    }
+                },
+                '&' if self.peek_ahead(1) == Some('&') => {
+                    self.pos += 2;
+                    tokens.push(SpannedToken {
+                        token: Token::And,
+                        span: Span::new(token_start, self.byte_pos()),
+                    });
+                }
+                '#' => {
+                    while self.pos < self.input.len() && self.input[self.pos] != '\n' {
+                        self.pos += 1;
+                    }
+                }
+                _ if ch.is_ascii_digit() => match self.read_number() {
+                    Ok(token) => tokens.push(SpannedToken {
+                        token,
+                        span: Span::new(token_start, self.byte_pos()),
+                    }),
+                    Err(_) => {
+                        diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::InvalidNumber,
+                            "invalid numeric literal",
+                            Some(Span::new(token_start, self.byte_pos())),
+                        ));
+                    }
+                },
+                _ if ch.is_ascii_alphabetic() || ch == '_' => match self.read_ident_or_keyword() {
+                    Ok(token) => tokens.push(SpannedToken {
+                        token,
+                        span: Span::new(token_start, self.byte_pos()),
+                    }),
+                    Err(err) => {
+                        diagnostics.push(Diagnostic::error(
+                            err.code(),
+                            err.to_string(),
+                            Some(Span::new(token_start, self.byte_pos())),
+                        ));
+                    }
+                },
+                _ => {
+                    self.pos += 1;
+                    diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::UnexpectedChar,
+                        format!("unexpected character '{ch}'"),
+                        Some(Span::new(token_start, self.byte_pos())),
+                    ));
+                }
+            }
+            debug_assert!(
+                self.pos > start_char,
+                "lexer must make forward progress on every iteration"
+            );
+        }
+        LexResult {
+            tokens,
+            diagnostics,
+        }
     }
 
     /// Compatibility API returning tokens and a parallel span vector.
@@ -174,7 +437,7 @@ impl Lexer {
                     if start == self.pos {
                         return Err(LqlError::UnexpectedChar {
                             char: '$',
-                            pos: self.byte_pos().saturating_sub(1),
+                            pos: token_start,
                         });
                     }
                     let name: String = self.input[start..self.pos].iter().collect();
@@ -346,6 +609,7 @@ impl Lexer {
 
     fn read_number(&mut self) -> Result<Token, LqlError> {
         let start = self.pos;
+        let start_byte = self.byte_offset_at(start);
         while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
@@ -372,7 +636,7 @@ impl Lexer {
                         return text.parse::<i64>().map(Token::IntegerLit).map_err(|_| {
                             LqlError::UnexpectedChar {
                                 char: '0',
-                                pos: start,
+                                pos: start_byte,
                             }
                         });
                     }
@@ -393,7 +657,7 @@ impl Lexer {
             return text.parse::<f64>().map(Token::FloatLit).map_err(|_| {
                 LqlError::UnexpectedChar {
                     char: '.',
-                    pos: start,
+                    pos: start_byte,
                 }
             });
         }
@@ -402,7 +666,7 @@ impl Lexer {
             .map(Token::IntegerLit)
             .map_err(|_| LqlError::UnexpectedChar {
                 char: '0',
-                pos: start,
+                pos: start_byte,
             })
     }
 
@@ -589,5 +853,69 @@ mod tests {
             spans,
             spanned.iter().map(|token| token.span).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn read_number_errors_report_utf8_byte_offsets_after_multibyte_chars() {
+        let overflow = "99999999999999999999999999999";
+        let input = format!("from events # café 日 💡\n| take {overflow}");
+        let expected_start = input.find(overflow).unwrap();
+        let expected_end = expected_start + overflow.len();
+
+        // Fail-fast tokenize() must report the exact UTF-8 byte offset, not char index.
+        let err = Lexer::new(&input).tokenize().unwrap_err();
+        match err {
+            LqlError::UnexpectedChar { pos, .. } => {
+                assert_eq!(pos, expected_start);
+                assert!(input.is_char_boundary(pos));
+            }
+            other => panic!("expected UnexpectedChar, got {other:?}"),
+        }
+
+        // Recovering mode must report the full offending number span.
+        let lexed = Lexer::new(&input).tokenize_recovering();
+        assert_eq!(lexed.diagnostics.len(), 1);
+        let span = lexed.diagnostics[0].primary_span.unwrap();
+        assert_eq!(span, Span::new(expected_start, expected_end));
+        assert_eq!(&input[span.start..span.end], overflow);
+    }
+
+    #[test]
+    fn tokenize_recovering_collects_multiple_errors_and_continues_to_eof() {
+        let input =
+            "from events | @ where service = \"ok\" | ~ take 5 | where msg = \"unterminated";
+        let lexed = Lexer::new(input).tokenize_recovering();
+        assert_eq!(lexed.diagnostics.len(), 3);
+
+        // 1. Invalid '@'
+        let at_pos = input.find('@').unwrap();
+        assert_eq!(lexed.diagnostics[0].code, DiagnosticCode::UnexpectedChar);
+        assert_eq!(
+            lexed.diagnostics[0].primary_span,
+            Some(Span::new(at_pos, at_pos + 1))
+        );
+
+        // 2. Invalid '~'
+        let tilde_pos = input.find('~').unwrap();
+        assert_eq!(lexed.diagnostics[1].code, DiagnosticCode::UnexpectedChar);
+        assert_eq!(
+            lexed.diagnostics[1].primary_span,
+            Some(Span::new(tilde_pos, tilde_pos + 1))
+        );
+
+        // 3. Unterminated string with opening quote span
+        let quote_pos = input.rfind('"').unwrap();
+        assert_eq!(
+            lexed.diagnostics[2].code,
+            DiagnosticCode::UnterminatedString
+        );
+        assert_eq!(
+            lexed.diagnostics[2].primary_span,
+            Some(Span::new(quote_pos, quote_pos + 1))
+        );
+
+        // Valid tokens between and after errors are still produced.
+        assert!(lexed.tokens.iter().any(|t| t.token == Token::Limit));
+        assert!(lexed.tokens.iter().any(|t| t.token == Token::IntegerLit(5)));
     }
 }

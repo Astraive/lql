@@ -1,6 +1,13 @@
 use crate::ast::*;
-use crate::error::{LqlError, Span};
+use crate::error::{Diagnostic, DiagnosticCode, LqlError, Span};
 use crate::lexer::{SpannedToken, Token};
+
+/// Result of recovery parsing, containing all valid parsed stages alongside any diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveringParseResult {
+    pub parsed: SpannedParsedPipeline,
+    pub diagnostics: Vec<Diagnostic>,
+}
 
 /// Default maximum nesting depth for expressions (parentheses and function calls).
 ///
@@ -12,6 +19,7 @@ pub const DEFAULT_MAX_DEPTH: usize = 128;
 pub struct Parser {
     tokens: Vec<Token>,
     token_spans: Option<Vec<Span>>,
+    source_len: Option<usize>,
     statement_spans: Vec<Span>,
     node_spans: Vec<StatementNodeSpans>,
     expression_spans: Vec<ExprNodeSpans>,
@@ -37,6 +45,7 @@ impl Parser {
         Self {
             tokens,
             token_spans: None,
+            source_len: None,
             node_spans: Vec::new(),
             expression_spans: Vec::new(),
             aggregate_spans: Vec::new(),
@@ -45,6 +54,13 @@ impl Parser {
             depth: 0,
             max_depth,
         }
+    }
+
+    /// Attach the exact byte length of the original source so EOF diagnostics
+    /// point to the end of input even when trailing whitespace or comments exist.
+    pub fn with_source_len(mut self, source_len: usize) -> Self {
+        self.source_len = Some(source_len);
+        self
     }
 
     /// Create a parser that retains the original UTF-8 token ranges.
@@ -80,6 +96,155 @@ impl Parser {
                 statements: std::mem::take(&mut self.node_spans),
             },
         })
+    }
+
+    /// Parse with pipeline-boundary recovery, recording diagnostics for broken
+    /// stages and continuing at the next `|` pipe token.
+    pub fn parse_recovering(&mut self) -> RecoveringParseResult {
+        self.statement_spans.clear();
+        self.node_spans.clear();
+        self.expression_spans.clear();
+        self.aggregate_spans.clear();
+        let mut statements = Vec::new();
+        let mut diagnostics = Vec::new();
+
+        if self.tokens.is_empty() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::UnexpectedEof,
+                "unexpected end of input",
+                Some(self.eof_span()),
+            ));
+            return RecoveringParseResult {
+                parsed: SpannedParsedPipeline {
+                    pipeline: Pipeline { statements },
+                    token_spans: self.token_spans.take().unwrap_or_default(),
+                    statement_spans: std::mem::take(&mut self.statement_spans),
+                    node_spans: NodeSpans {
+                        statements: std::mem::take(&mut self.node_spans),
+                    },
+                },
+                diagnostics,
+            };
+        }
+
+        // First stage must be 'from'
+        let stage_start = self.pos;
+        let expr_start = self.expression_spans.len();
+        let agg_start = self.aggregate_spans.len();
+        match self.parse_from() {
+            Ok(statement) => {
+                self.push_statement_span(stage_start, self.pos, &statement, expr_start, agg_start);
+                statements.push(statement);
+            }
+            Err(err) => {
+                self.expression_spans.truncate(expr_start);
+                self.aggregate_spans.truncate(agg_start);
+                diagnostics.push(self.diagnostic_for_error(err));
+                self.recover_to_next_pipe(stage_start);
+            }
+        }
+
+        while self.pos < self.tokens.len() {
+            let loop_start = self.pos;
+            if !self.check(&Token::Pipe) {
+                let err = self.unexpected("'|'");
+                diagnostics.push(self.diagnostic_for_error(err));
+                self.recover_to_next_pipe(loop_start);
+                if self.pos <= loop_start {
+                    self.advance();
+                }
+                continue;
+            }
+            self.advance(); // consume '|'
+            if self.pos >= self.tokens.len() {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::UnexpectedEof,
+                    "unexpected end of input after '|'",
+                    Some(self.eof_span()),
+                ));
+                break;
+            }
+            let stage_start = self.pos;
+            let expr_start = self.expression_spans.len();
+            let agg_start = self.aggregate_spans.len();
+            let parsed_stage = if self.check(&Token::Sort) {
+                self.parse_sort()
+            } else {
+                self.parse_statement()
+            };
+            match parsed_stage {
+                Ok(statement) => {
+                    self.push_statement_span(
+                        stage_start,
+                        self.pos,
+                        &statement,
+                        expr_start,
+                        agg_start,
+                    );
+                    statements.push(statement);
+                }
+                Err(err) => {
+                    self.expression_spans.truncate(expr_start);
+                    self.aggregate_spans.truncate(agg_start);
+                    diagnostics.push(self.diagnostic_for_error(err));
+                    self.recover_to_next_pipe(stage_start);
+                }
+            }
+            if self.pos <= loop_start {
+                self.advance();
+            }
+        }
+
+        RecoveringParseResult {
+            parsed: SpannedParsedPipeline {
+                pipeline: Pipeline { statements },
+                token_spans: self.token_spans.take().unwrap_or_default(),
+                statement_spans: std::mem::take(&mut self.statement_spans),
+                node_spans: NodeSpans {
+                    statements: std::mem::take(&mut self.node_spans),
+                },
+            },
+            diagnostics,
+        }
+    }
+
+    fn recover_to_next_pipe(&mut self, start_pos: usize) {
+        if self.pos <= start_pos && self.pos < self.tokens.len() && !self.check(&Token::Pipe) {
+            self.advance();
+        }
+        while self.pos < self.tokens.len() && !self.check(&Token::Pipe) {
+            self.advance();
+        }
+    }
+
+    fn eof_span(&self) -> Span {
+        let eof = self.source_len.unwrap_or_else(|| {
+            self.token_spans
+                .as_ref()
+                .and_then(|spans| spans.last())
+                .map_or(0, |span| span.end)
+        });
+        Span::empty(eof)
+    }
+
+    fn current_span(&self) -> Span {
+        if self.pos < self.tokens.len() {
+            self.token_span(self.pos)
+        } else {
+            self.eof_span()
+        }
+    }
+
+    fn diagnostic_for_error(&self, error: LqlError) -> Diagnostic {
+        let span = match &error {
+            LqlError::UnexpectedEof => Some(self.eof_span()),
+            LqlError::UnexpectedToken { .. } | LqlError::RecursionLimitExceeded { .. } => {
+                Some(self.current_span())
+            }
+            LqlError::Compile { span, .. } => span.or_else(|| Some(self.current_span())),
+            _ => error.span().or_else(|| Some(self.current_span())),
+        };
+        Diagnostic::error(error.code(), error.to_string(), span)
     }
 
     pub fn parse(&mut self) -> Result<Pipeline, LqlError> {
@@ -214,7 +379,7 @@ impl Parser {
     fn parse_from(&mut self) -> Result<Statement, LqlError> {
         self.expect_keyword(&Token::From)?;
         let source = match self.current() {
-            Token::Ident(name) => {
+            Some(Token::Ident(name)) => {
                 let name = name.clone();
                 self.advance();
                 match name.to_lowercase().as_str() {
@@ -230,13 +395,13 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Statement, LqlError> {
-        match self.current().clone() {
-            Token::Where => {
+        match self.current().cloned() {
+            Some(Token::Where) => {
                 self.advance();
                 let expr = self.parse_or_expr()?;
                 Ok(Statement::Where(expr))
             }
-            Token::Summarize => {
+            Some(Token::Summarize) => {
                 self.advance();
                 let aggregations = self.parse_agg_list()?;
                 let mut by = Vec::new();
@@ -246,26 +411,36 @@ impl Parser {
                 }
                 Ok(Statement::Summarize { aggregations, by })
             }
-            Token::Limit => {
+            Some(Token::Limit) => {
                 self.advance();
+                let count_span = self.current_span();
                 let n = self.expect_integer()?;
-                Ok(Statement::Limit(Self::checked_count(n, "limit")?))
+                Ok(Statement::Limit(Self::checked_count(
+                    n,
+                    "limit",
+                    Some(count_span),
+                )?))
             }
-            Token::Offset => {
+            Some(Token::Offset) => {
                 self.advance();
+                let count_span = self.current_span();
                 let n = self.expect_integer()?;
-                Ok(Statement::Offset(Self::checked_count(n, "offset")?))
+                Ok(Statement::Offset(Self::checked_count(
+                    n,
+                    "offset",
+                    Some(count_span),
+                )?))
             }
-            Token::Distinct => {
+            Some(Token::Distinct) => {
                 self.advance();
                 Ok(Statement::Distinct(self.parse_expr_list()?))
             }
-            Token::Project => {
+            Some(Token::Project) => {
                 self.advance();
                 let fields = self.parse_project_list()?;
                 Ok(Statement::Project(fields))
             }
-            Token::Extend => {
+            Some(Token::Extend) => {
                 self.advance();
                 let alias_pos = self.pos;
                 let name = self.expect_ident()?;
@@ -277,10 +452,11 @@ impl Parser {
                 }
                 Ok(Statement::Extend { name, expr })
             }
-            Token::Top => {
+            Some(Token::Top) => {
                 self.advance();
+                let count_span = self.current_span();
                 let n = self.expect_integer()?;
-                let count = Self::checked_count(n, "top count")?;
+                let count = Self::checked_count(n, "top count", Some(count_span))?;
                 let order = if self.check(&Token::Asc) {
                     self.advance();
                     Order::Asc
@@ -294,7 +470,7 @@ impl Parser {
                 let by = self.parse_expr_list()?;
                 Ok(Statement::Top { count, by, order })
             }
-            Token::Timeseries => {
+            Some(Token::Timeseries) => {
                 self.advance();
                 let interval = self.expect_duration()?;
                 Ok(Statement::Timeseries { interval })
@@ -317,7 +493,7 @@ impl Parser {
 
     fn parse_agg(&mut self) -> Result<AggExpr, LqlError> {
         // Support both `count() as cnt` and `cnt = count()` syntax
-        let leading_alias_start = if matches!(self.current(), Token::Ident(_))
+        let leading_alias_start = if matches!(self.current(), Some(Token::Ident(_)))
             && self.tokens.get(self.pos + 1) == Some(&Token::Eq)
         {
             Some(self.pos)
@@ -325,8 +501,8 @@ impl Parser {
             None
         };
         let leading_alias = if leading_alias_start.is_some() {
-            let name = match self.current().clone() {
-                Token::Ident(name) => name,
+            let name = match self.current().cloned() {
+                Some(Token::Ident(name)) => name,
                 _ => unreachable!(),
             };
             self.advance();
@@ -338,8 +514,8 @@ impl Parser {
         let function_start = self.pos;
         let expr_start = self.expression_spans.len();
 
-        let (function, arg) = match self.current().clone() {
-            Token::Count => {
+        let (function, arg) = match self.current().cloned() {
+            Some(Token::Count) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = if !self.check(&Token::RParen) {
@@ -350,94 +526,95 @@ impl Parser {
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::Count, arg)
             }
-            Token::Sum => {
+            Some(Token::Sum) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::Sum, Some(arg))
             }
-            Token::Avg => {
+            Some(Token::Avg) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::Avg, Some(arg))
             }
-            Token::Min => {
+            Some(Token::Min) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::Min, Some(arg))
             }
-            Token::Max => {
+            Some(Token::Max) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::Max, Some(arg))
             }
-            Token::P50 => {
+            Some(Token::P50) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::P50, Some(arg))
             }
-            Token::P95 => {
+            Some(Token::P95) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::P95, Some(arg))
             }
-            Token::P99 => {
+            Some(Token::P99) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::P99, Some(arg))
             }
-            Token::Percentile => {
+            Some(Token::Percentile) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::Comma)?;
+                let pct_start = self.pos;
                 let percentile = match self.parse_expr()? {
                     Expr::Literal(Literal::Float(value)) => value,
                     Expr::Literal(Literal::Integer(value)) => value as f64,
                     _ => {
                         return Err(LqlError::Compile {
                             message: "percentile() requires a numeric percentile".to_string(),
-                            span: None,
+                            span: Some(self.range_span(pct_start, self.pos)),
                         })
                     }
                 };
                 if !(0.0..=100.0).contains(&percentile) {
                     return Err(LqlError::Compile {
                         message: "percentile() must be between 0 and 100".to_string(),
-                        span: None,
+                        span: Some(self.range_span(pct_start, self.pos)),
                     });
                 }
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::Percentile(percentile), Some(arg))
             }
-            Token::DCount => {
+            Some(Token::DCount) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::DCount, Some(arg))
             }
-            Token::First => {
+            Some(Token::First) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
                 self.expect_token(&Token::RParen)?;
                 (AggFunction::First, Some(arg))
             }
-            Token::Last => {
+            Some(Token::Last) => {
                 self.advance();
                 self.expect_token(&Token::LParen)?;
                 let arg = self.parse_expr()?;
@@ -502,8 +679,8 @@ impl Parser {
     fn parse_project_list(&mut self) -> Result<Vec<Expr>, LqlError> {
         let mut exprs = Vec::new();
         loop {
-            let alias = match (self.current().clone(), self.tokens.get(self.pos + 1)) {
-                (Token::Ident(name), Some(Token::Eq)) => Some((name, self.pos)),
+            let alias = match (self.current().cloned(), self.tokens.get(self.pos + 1)) {
+                (Some(Token::Ident(name)), Some(Token::Eq)) => Some((name, self.pos)),
                 _ => None,
             };
             if let Some((name, alias_pos)) = alias {
@@ -589,15 +766,15 @@ impl Parser {
         if self.check(&Token::Not) {
             self.advance();
             return match self.current() {
-                Token::In => {
+                Some(Token::In) => {
                     self.advance();
                     self.parse_in_list(left, true)
                 }
-                Token::Between => {
+                Some(Token::Between) => {
                     self.advance();
                     self.parse_between(left, true)
                 }
-                Token::Matches => {
+                Some(Token::Matches) => {
                     self.advance();
                     let right = self.parse_additive()?;
                     self.compose_children(None, 2);
@@ -612,24 +789,24 @@ impl Parser {
         }
 
         match self.current() {
-            Token::Eq => self.parse_binary_comparison(left, BinOp::Eq),
-            Token::Neq => self.parse_binary_comparison(left, BinOp::Neq),
-            Token::Gt => self.parse_binary_comparison(left, BinOp::Gt),
-            Token::Lt => self.parse_binary_comparison(left, BinOp::Lt),
-            Token::Gte => self.parse_binary_comparison(left, BinOp::Gte),
-            Token::Lte => self.parse_binary_comparison(left, BinOp::Lte),
-            Token::Like => self.parse_binary_comparison(left, BinOp::Like),
-            Token::NotLike => self.parse_binary_comparison(left, BinOp::NotLike),
-            Token::Contains => self.parse_binary_comparison(left, BinOp::Contains),
-            Token::Has => self.parse_binary_comparison(left, BinOp::Has),
-            Token::StartsWith => self.parse_binary_comparison(left, BinOp::StartsWith),
-            Token::EndsWith => self.parse_binary_comparison(left, BinOp::EndsWith),
-            Token::Matches => self.parse_binary_comparison(left, BinOp::Matches),
-            Token::Between => {
+            Some(Token::Eq) => self.parse_binary_comparison(left, BinOp::Eq),
+            Some(Token::Neq) => self.parse_binary_comparison(left, BinOp::Neq),
+            Some(Token::Gt) => self.parse_binary_comparison(left, BinOp::Gt),
+            Some(Token::Lt) => self.parse_binary_comparison(left, BinOp::Lt),
+            Some(Token::Gte) => self.parse_binary_comparison(left, BinOp::Gte),
+            Some(Token::Lte) => self.parse_binary_comparison(left, BinOp::Lte),
+            Some(Token::Like) => self.parse_binary_comparison(left, BinOp::Like),
+            Some(Token::NotLike) => self.parse_binary_comparison(left, BinOp::NotLike),
+            Some(Token::Contains) => self.parse_binary_comparison(left, BinOp::Contains),
+            Some(Token::Has) => self.parse_binary_comparison(left, BinOp::Has),
+            Some(Token::StartsWith) => self.parse_binary_comparison(left, BinOp::StartsWith),
+            Some(Token::EndsWith) => self.parse_binary_comparison(left, BinOp::EndsWith),
+            Some(Token::Matches) => self.parse_binary_comparison(left, BinOp::Matches),
+            Some(Token::Between) => {
                 self.advance();
                 self.parse_between(left, false)
             }
-            Token::In => {
+            Some(Token::In) => {
                 self.advance();
                 self.parse_in_list(left, false)
             }
@@ -677,8 +854,8 @@ impl Parser {
         let mut left = self.parse_multiplicative()?;
         loop {
             let op = match self.current() {
-                Token::Plus => BinOp::Add,
-                Token::Minus => BinOp::Sub,
+                Some(Token::Plus) => BinOp::Add,
+                Some(Token::Minus) => BinOp::Sub,
                 _ => break,
             };
             self.advance();
@@ -697,9 +874,9 @@ impl Parser {
         let mut left = self.parse_unary()?;
         loop {
             let op = match self.current() {
-                Token::Star => BinOp::Mul,
-                Token::Slash => BinOp::Div,
-                Token::Percent => BinOp::Mod,
+                Some(Token::Star) => BinOp::Mul,
+                Some(Token::Slash) => BinOp::Div,
+                Some(Token::Percent) => BinOp::Mod,
                 _ => break,
             };
             self.advance();
@@ -716,7 +893,7 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, LqlError> {
         match self.current() {
-            Token::Minus => {
+            Some(Token::Minus) => {
                 let start = self.pos;
                 self.advance();
                 let expr = self.parse_primary()?;
@@ -749,12 +926,12 @@ impl Parser {
     }
 
     fn parse_primary_inner(&mut self) -> Result<Expr, LqlError> {
-        if self.pos >= self.tokens.len() {
+        let Some(token) = self.current().cloned() else {
             return Err(LqlError::UnexpectedEof);
-        }
+        };
         let start = self.pos;
         let expr_start = self.expression_spans.len();
-        let expr = match self.current().clone() {
+        let expr = match token {
             Token::StringLit(s) => {
                 self.advance();
                 Expr::Literal(Literal::String(s))
@@ -852,7 +1029,7 @@ impl Parser {
                 return Ok(expr);
             }
             Token::Count | Token::Sum | Token::Avg | Token::Min | Token::Max => {
-                let name = format!("{:?}", self.current()).to_lowercase();
+                let name = format!("{:?}", token).to_lowercase();
                 self.advance();
                 if self.check(&Token::LParen) {
                     self.advance();
@@ -885,8 +1062,8 @@ impl Parser {
     }
 
     // Helpers
-    fn current(&self) -> &Token {
-        self.tokens.get(self.pos).unwrap_or(&Token::NullLit)
+    fn current(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
     }
 
     fn advance(&mut self) {
@@ -896,11 +1073,11 @@ impl Parser {
     }
 
     fn check(&self, token: &Token) -> bool {
-        self.current() == token
+        self.current() == Some(token)
     }
 
     fn expect_token(&mut self, expected: &Token) -> Result<(), LqlError> {
-        if self.current() == expected {
+        if self.check(expected) {
             self.advance();
             Ok(())
         } else {
@@ -913,29 +1090,29 @@ impl Parser {
     }
 
     fn expect_ident(&mut self) -> Result<String, LqlError> {
-        match self.current().clone() {
-            Token::Ident(name) => {
+        match self.current().cloned() {
+            Some(Token::Ident(name)) => {
                 self.advance();
                 Ok(name)
             }
             // Aggregate names are valid output aliases (notably `as count`).
-            Token::Count => {
+            Some(Token::Count) => {
                 self.advance();
                 Ok("count".to_string())
             }
-            Token::Sum => {
+            Some(Token::Sum) => {
                 self.advance();
                 Ok("sum".to_string())
             }
-            Token::Avg => {
+            Some(Token::Avg) => {
                 self.advance();
                 Ok("avg".to_string())
             }
-            Token::Min => {
+            Some(Token::Min) => {
                 self.advance();
                 Ok("min".to_string())
             }
-            Token::Max => {
+            Some(Token::Max) => {
                 self.advance();
                 Ok("max".to_string())
             }
@@ -945,7 +1122,7 @@ impl Parser {
 
     fn expect_integer(&mut self) -> Result<i64, LqlError> {
         match self.current() {
-            Token::IntegerLit(n) => {
+            Some(Token::IntegerLit(n)) => {
                 let n = *n;
                 self.advance();
                 Ok(n)
@@ -956,22 +1133,22 @@ impl Parser {
 
     /// Convert a parsed `i64` count to `usize` without truncating on 32-bit
     /// targets. The old `as usize` cast silently wrapped large values there.
-    fn checked_count(value: i64, label: &str) -> Result<usize, LqlError> {
+    fn checked_count(value: i64, label: &str, span: Option<Span>) -> Result<usize, LqlError> {
         if value < 0 {
             return Err(LqlError::Compile {
                 message: format!("{label} must be non-negative"),
-                span: None,
+                span,
             });
         }
         usize::try_from(value).map_err(|_| LqlError::Compile {
             message: format!("{label} is out of range for this platform"),
-            span: None,
+            span,
         })
     }
 
     fn expect_duration(&mut self) -> Result<Duration, LqlError> {
-        match self.current().clone() {
-            Token::DurationLit(d) => {
+        match self.current().cloned() {
+            Some(Token::DurationLit(d)) => {
                 self.advance();
                 Ok(d)
             }
@@ -980,15 +1157,14 @@ impl Parser {
     }
 
     fn unexpected(&self, expected: &str) -> LqlError {
-        if self.pos >= self.tokens.len() {
+        let Some(token) = self.current() else {
             return LqlError::UnexpectedEof;
-        }
-        let token = self.current().clone();
-        let pos = self.pos;
+        };
+        let span = self.token_span(self.pos);
         LqlError::UnexpectedToken {
             token: format!("{}", token),
             expected: expected.to_string(),
-            pos,
+            pos: span.start,
         }
     }
 }
@@ -1251,17 +1427,118 @@ mod tests {
 
     #[test]
     fn checked_count_rejects_negative_and_overflow() {
-        assert_eq!(Parser::checked_count(0, "limit").unwrap(), 0);
-        assert!(Parser::checked_count(-1, "limit")
+        assert_eq!(Parser::checked_count(0, "limit", None).unwrap(), 0);
+        assert!(Parser::checked_count(-1, "limit", None)
             .unwrap_err()
             .to_string()
             .contains("non-negative"));
 
-        let largest = Parser::checked_count(i64::MAX, "limit");
+        let largest = Parser::checked_count(i64::MAX, "limit", None);
         if cfg!(target_pointer_width = "64") {
             assert_eq!(largest.unwrap(), i64::MAX as usize);
         } else {
             assert!(largest.is_err());
+        }
+    }
+
+    #[test]
+    fn current_returns_none_at_eof_without_synthetic_null() {
+        let input = "from events | where service =";
+        let spanned = Lexer::new(input).tokenize_spanned().unwrap();
+        let mut parser = Parser::from_spanned_tokens(spanned).with_source_len(input.len());
+        while parser.current().is_some() {
+            parser.advance();
+        }
+        assert_eq!(parser.current(), None);
+        assert_eq!(parser.current_span(), Span::empty(input.len()));
+
+        let spanned = Lexer::new(input).tokenize_spanned().unwrap();
+        let mut parser = Parser::from_spanned_tokens(spanned).with_source_len(input.len());
+        let recovered = parser.parse_recovering();
+        assert_eq!(recovered.diagnostics.len(), 1);
+        assert_eq!(recovered.diagnostics[0].code, DiagnosticCode::UnexpectedEof);
+        assert_eq!(
+            recovered.diagnostics[0].primary_span,
+            Some(Span::empty(input.len()))
+        );
+    }
+
+    #[test]
+    fn unexpected_emits_exact_utf8_byte_span_after_multibyte_chars() {
+        let input = "from events # café 日 💡\n| where service = \"é日💡\" | bogus_stage 123";
+        let expected_start = input.find("bogus_stage").unwrap();
+        let expected_end = expected_start + "bogus_stage".len();
+
+        let spanned = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(spanned.clone())
+            .with_source_len(input.len())
+            .parse()
+            .unwrap_err();
+        match err {
+            LqlError::UnexpectedToken { pos, .. } => {
+                assert_eq!(pos, expected_start);
+                assert!(input.is_char_boundary(pos));
+            }
+            other => panic!("expected UnexpectedToken, got {other:?}"),
+        }
+
+        let recovered = Parser::from_spanned_tokens(spanned)
+            .with_source_len(input.len())
+            .parse_recovering();
+        assert_eq!(recovered.diagnostics.len(), 1);
+        let span = recovered.diagnostics[0].primary_span.unwrap();
+        assert_eq!(span, Span::new(expected_start, expected_end));
+        assert_eq!(&input[span.start..span.end], "bogus_stage");
+    }
+
+    #[test]
+    fn parse_recovering_collects_errors_across_multiple_pipe_stages() {
+        let input =
+            "from events | where = 1 | take 10 | bogus_stage x | limit -5 | sort timestamp desc";
+        let spanned = Lexer::new(input).tokenize_spanned().unwrap();
+        let recovered = Parser::from_spanned_tokens(spanned)
+            .with_source_len(input.len())
+            .parse_recovering();
+
+        assert_eq!(recovered.diagnostics.len(), 3);
+        // Valid stages (`from events`, `take 10`, `sort timestamp desc`) were still parsed.
+        assert_eq!(recovered.parsed.pipeline.statements.len(), 3);
+        assert!(matches!(
+            recovered.parsed.pipeline.statements[0],
+            Statement::From(_)
+        ));
+        assert!(matches!(
+            recovered.parsed.pipeline.statements[1],
+            Statement::Limit(10)
+        ));
+        assert!(matches!(
+            recovered.parsed.pipeline.statements[2],
+            Statement::Sort { .. }
+        ));
+    }
+
+    #[test]
+    fn parse_recovering_terminates_linearly_on_adversarial_inputs() {
+        let cases = [
+            "|".repeat(1_000),
+            format!("from events {}", "| | ".repeat(500)),
+            format!(
+                "from events | where {}1{}",
+                "(".repeat(2_000),
+                ")".repeat(2_000)
+            ),
+            format!("from events {}", "| ??? ??? ".repeat(200)),
+            "from | | where | | project | |".to_string(),
+        ];
+        for input in cases {
+            let lexed = Lexer::new(&input).tokenize_recovering();
+            let recovered = Parser::from_spanned_tokens(lexed.tokens)
+                .with_source_len(input.len())
+                .parse_recovering();
+            assert!(
+                !lexed.diagnostics.is_empty() || !recovered.diagnostics.is_empty(),
+                "expected at least one diagnostic for malformed input"
+            );
         }
     }
 }

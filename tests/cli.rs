@@ -155,7 +155,7 @@ fn invalid_json_query_returns_structured_diagnostics() {
         .as_str()
         .unwrap()
         .contains("unknown field"));
-    assert_eq!(body["diagnostics"][0]["code"], "LQL102");
+    assert_eq!(body["diagnostics"][0]["code"], "LQL1002");
 }
 
 #[test]
@@ -414,4 +414,35 @@ fn command_option_value_matching_action_flag_does_not_intercept_dispatch() {
             .contains("x-loza-service: --version"),
         "{request}"
     );
+}
+
+#[test]
+fn check_json_returns_multiple_enriched_diagnostics_with_four_digit_codes() {
+    let query = "from events\n| where missing_a = 1\n| bogus_stage x\n| where missing_b = 2";
+    let output = run(&["check", "--json", query]);
+    assert!(!output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    let diags = body["diagnostics"].as_array().unwrap();
+    assert_eq!(diags.len(), 3);
+    for diag in diags {
+        let obj = diag.as_object().unwrap();
+        for key in [
+            "code",
+            "severity",
+            "message",
+            "primary_span",
+            "line",
+            "column",
+            "labels",
+            "note",
+            "fix",
+        ] {
+            assert!(obj.contains_key(key), "missing key '{key}' in {diag}");
+        }
+        let code = diag["code"].as_str().unwrap();
+        assert!(code.starts_with("LQL") && code.len() == 7, "code={code}");
+        assert!(diag["line"].as_u64().unwrap() >= 2);
+        assert!(diag["column"].as_u64().unwrap() >= 1);
+    }
 }

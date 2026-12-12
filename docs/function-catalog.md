@@ -24,8 +24,8 @@ All scalar function names are matched case-insensitively during validation and S
 | `trim` | Exact(1) | `string` | `TRIM(s)` | `TRIM(s)` | `TRIM(s)` |
 | `substring` | Exact(3) | `string` | `SUBSTRING(s, start, len)` | `substring(s, start, len)` | `SUBSTRING(s, start, len)` |
 | `replace` | Exact(3) | `string` | `REPLACE(s, old, new)` | `replaceAll(s, old, new)` | `REPLACE(s, old, new)` |
-| `split` | Exact(2) | `Arg(0)` | `STRING_SPLIT(s, delim)` | `splitByString(delim, s)` | `string_to_array(s, delim)` |
-| `array_length` | Exact(1) | `Arg(0)` | `ARRAY_LENGTH(a)` | `length(a)` | `CARDINALITY(a)` |
+| `split` | Exact(2) | `array` | `STRING_SPLIT(s, delim)` | `splitByString(delim, s)` | `string_to_array(s, delim)` |
+| `array_length` | Exact(1) | `int` | `ARRAY_LENGTH(a)` | `length(a)` | `CARDINALITY(a)` |
 | `typeof` | Exact(1) | `string` | `TYPEOF(x)` | `toTypeName(x)` | `pg_typeof(x)` |
 | `to_string` | Exact(1) | `string` | `CAST(x AS VARCHAR)` | `toString(x)` | `CAST(x AS TEXT)` |
 | `to_int` | Exact(1) | `int` | `CAST(x AS BIGINT)` | `toInt64(x)` | `CAST(x AS BIGINT)` |
@@ -34,8 +34,8 @@ All scalar function names are matched case-insensitively during validation and S
 | `round` | Range(1, 2) | `Arg(0)` | `ROUND(x[, n])` | `ROUND(x[, n])` | `ROUND(x[, n])` |
 | `floor` | Exact(1) | `Arg(0)` | `FLOOR(x)` | `FLOOR(x)` | `FLOOR(x)` |
 | `ceil` | Exact(1) | `Arg(0)` | `CEIL(x)` | `CEIL(x)` | `CEIL(x)` |
-| `log` | Exact(1) | `Arg(0)` | `LN(x)` | `log(x)` | `LN(x)` |
-| `sqrt` | Exact(1) | `Arg(0)` | `SQRT(x)` | `SQRT(x)` | `SQRT(x)` |
+| `log` | Exact(1) | `float` | `LN(x)` | `log(x)` | `LN(x)` |
+| `sqrt` | Exact(1) | `float` | `SQRT(x)` | `SQRT(x)` | `SQRT(x)` |
 <!-- END FUNCTION_CATALOG -->
 
 ### Arity and Return Type Conventions

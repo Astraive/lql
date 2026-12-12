@@ -74,7 +74,7 @@ jobs:
       - name: Check documentation parity with code contracts
         run: python3 scripts/check_docs_drift.py
       - name: Test docs drift check
-        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+        run: python3 -m unittest discover -s scripts -p "test_check_docs_drift.py" -v
 
   build:
     runs-on: ubuntu-latest

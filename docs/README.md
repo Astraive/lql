@@ -28,6 +28,7 @@ The `lql` binary (`src/bin/lql.rs`) provides both offline compiler commands and 
 | `lql compile-ch` | `[--param name=value] [--param-string name=value] [--schema <json\|file>] [--policy <json\|file>] [--scope <json\|file>] [--json] <query>` | Compile a query to a ClickHouse parameterized plan (alias for `compile --target clickhouse`) |
 | `lql check` | `[--target duckdb\|clickhouse\|postgres] [--param name=value] [--param-string name=value] [--schema <json\|file>] [--policy <json\|file>] [--scope <json\|file>] [--json] <query>` | Parse, bind parameters/scope, and analyze a query using `CompileOptions` |
 | `lql fields` | `[--json]` | Print known field names from the default `loza-v1` schema |
+| `lql catalog` | _(none)_ | Print the structured LQL language catalog JSON |
 | `lql serve --stdio` | `--stdio` (required) | Run the persistent line-delimited JSON-RPC compiler service over stdin/stdout |
 | `lql query` | `--dsn <loza://...>` \| `--endpoint <url>`, `--query <source>`, `[--database-connection NAME]`, `[--param name=value]`, `[--param-string name=value]`, `[--limit N]`, `[--format table\|json\|csv]`, `[--json]` | Execute a query through a Collector endpoint |
 | `lql connect` | `[<dsn>] [--database-connection NAME]` | Start an interactive LQL shell connected to a Collector DSN |
@@ -39,7 +40,7 @@ Additional connection flags for `query`, `connect`, and `shell`: `--collector`, 
 
 ## WASM Exports Summary
 
-When compiled for `wasm32`, `lql` exports seven `wasm_bindgen` functions (`src/lib.rs`). See [`protocol.md`](protocol.md#4-wasm-exports) for full return and error formats:
+When compiled for `wasm32`, `lql` exports eight `wasm_bindgen` functions (`src/lib.rs`). See [`protocol.md`](protocol.md#4-wasm-exports) for full return and error formats:
 
 - `compile(input: &str, options: JsValue) -> Result<JsValue, JsValue>`
 - `check(input: &str, options: JsValue) -> Result<JsValue, JsValue>`
@@ -48,6 +49,7 @@ When compiled for `wasm32`, `lql` exports seven `wasm_bindgen` functions (`src/l
 - `compile_to_postgres(input: &str) -> Result<String, JsValue>`
 - `validate(input: &str) -> Result<JsValue, JsValue>`
 - `known_fields() -> JsValue`
+- `language_catalog() -> String`
 
 ## Automated Drift Verification
 

@@ -160,7 +160,7 @@ Returns known field names from `lql::known_fields()`:
 
 ## 4. WASM Exports
 
-When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports seven `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`):
+When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports eight `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`):
 
 | Export | Signature | Success Return | Error Return (`JsValue`) |
 | --- | --- | --- | --- |
@@ -171,3 +171,4 @@ When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target w
 | `compile_to_postgres` | `(input: &str) -> Result<String, JsValue>` | PostgreSQL SQL string (parameters inlined; trusted-tooling-only) | Structured JS array of `Diagnostic` objects |
 | `validate` | `(input: &str) -> Result<JsValue, JsValue>` | Structured `CheckResult` JS object | Structured JS array of `Diagnostic` objects |
 | `known_fields` | `() -> JsValue` | JS array of known field names from `Schema::default_for(Target::DuckDB)` | N/A |
+| `language_catalog` | `() -> String` | Structured LQL language catalog JSON string (`language_catalog_json()`) | N/A |

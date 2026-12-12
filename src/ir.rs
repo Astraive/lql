@@ -995,10 +995,8 @@ fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
                             }
                         }
                         *columns = kept;
-                        let needs_extended = set.remove(name.as_str());
-                        if needs_extended {
-                            collect_expr_columns(&expr.expr, &mut set);
-                        }
+                        set.remove(name.as_str());
+                        collect_expr_columns(&expr.expr, &mut set);
                         NeededColumns::Subset(set)
                     }
                 }

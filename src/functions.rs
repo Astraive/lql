@@ -146,12 +146,12 @@ pub static FUNCTION_CATALOG: &[FunctionSignature] = &[
     FunctionSignature {
         name: "split",
         arity: Arity::Exact(2),
-        returns: ReturnType::Arg(0),
+        returns: ReturnType::Fixed(ValueType::Array),
     },
     FunctionSignature {
         name: "array_length",
         arity: Arity::Exact(1),
-        returns: ReturnType::Arg(0),
+        returns: ReturnType::Fixed(ValueType::Int),
     },
     FunctionSignature {
         name: "typeof",
@@ -196,12 +196,12 @@ pub static FUNCTION_CATALOG: &[FunctionSignature] = &[
     FunctionSignature {
         name: "log",
         arity: Arity::Exact(1),
-        returns: ReturnType::Arg(0),
+        returns: ReturnType::Fixed(ValueType::Float),
     },
     FunctionSignature {
         name: "sqrt",
         arity: Arity::Exact(1),
-        returns: ReturnType::Arg(0),
+        returns: ReturnType::Fixed(ValueType::Float),
     },
 ];
 

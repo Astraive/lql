@@ -139,6 +139,21 @@ impl RelationNode {
             | Self::TimeSeries { columns, .. } => columns,
         }
     }
+
+    pub(crate) fn columns_arc(&self) -> Arc<[TypedColumn]> {
+        match self {
+            Self::Scan { columns, .. }
+            | Self::Filter { columns, .. }
+            | Self::Extend { columns, .. }
+            | Self::Project { columns, .. }
+            | Self::Aggregate { columns, .. }
+            | Self::Distinct { columns, .. }
+            | Self::Sort { columns, .. }
+            | Self::Limit { columns, .. }
+            | Self::Offset { columns, .. }
+            | Self::TimeSeries { columns, .. } => Arc::clone(columns),
+        }
+    }
     pub(crate) fn preserves_wildcard_output(&self) -> bool {
         match self {
             Self::Project { expressions, .. } | Self::Distinct { expressions, .. } => expressions
@@ -992,18 +1007,12 @@ fn numeric_binary_type(
     op: &BinOp,
     left: &ValueType,
     right: &ValueType,
-    target: Target,
+    _target: Target,
 ) -> ValueType {
-    if left == &ValueType::Float || right == &ValueType::Float {
+    if matches!(op, BinOp::Div) || left == &ValueType::Float || right == &ValueType::Float {
         ValueType::Float
     } else if left == &ValueType::Decimal || right == &ValueType::Decimal {
-        if matches!(op, BinOp::Div) && target != Target::PostgreSQL {
-            ValueType::Float
-        } else {
-            ValueType::Decimal
-        }
-    } else if matches!(op, BinOp::Div) && target != Target::PostgreSQL {
-        ValueType::Float
+        ValueType::Decimal
     } else {
         ValueType::Int
     }
@@ -1609,32 +1618,15 @@ mod policy_tests {
                 .expect("mixed numeric arithmetic should analyze");
             assert_eq!(typed.output_schema[0].field_type, ValueType::Float);
         }
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Int,
-                &ValueType::Int,
-                Target::DuckDB
-            ),
-            ValueType::Float
-        );
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Decimal,
-                &ValueType::Int,
-                Target::PostgreSQL
-            ),
-            ValueType::Decimal
-        );
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Decimal,
-                &ValueType::Int,
-                Target::DuckDB
-            ),
-            ValueType::Float
-        );
+        for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+            assert_eq!(
+                numeric_binary_type(&BinOp::Div, &ValueType::Int, &ValueType::Int, target),
+                ValueType::Float
+            );
+            assert_eq!(
+                numeric_binary_type(&BinOp::Div, &ValueType::Decimal, &ValueType::Int, target),
+                ValueType::Float
+            );
+        }
     }
 }

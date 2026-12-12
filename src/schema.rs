@@ -55,6 +55,17 @@ impl Schema {
             .map(|(_, storage)| storage.as_str())
     }
 
+    /// Whether this schema reads any fields from a raw JSON column
+    /// (either via explicit `storage: "raw"` mappings or by default when no
+    /// explicit physical column mappings are present).
+    pub(crate) fn uses_raw_storage(&self) -> bool {
+        self.physical_columns.is_empty()
+            || self
+                .physical_columns
+                .values()
+                .any(|(_, storage)| storage == "raw")
+    }
+
     /// Create the default DuckDB schema (used by the collector).
     pub fn duckdb_default() -> Self {
         let mut columns = HashMap::new();
@@ -118,7 +129,7 @@ impl Schema {
             physical_columns: HashMap::new(),
             columns,
             raw_column: "raw".to_string(),
-            ts_column: "ts".to_string(),
+            ts_column: "timestamp".to_string(),
         }
     }
 
@@ -160,6 +171,8 @@ impl Schema {
         let mut sensitivity = HashSet::new();
         let mut physical_columns = HashMap::new();
         let mut raw_column = "raw".to_string();
+        let mut has_timestamp_field = false;
+        let mut first_timestamp_field = None;
         for field in fields {
             let name = field
                 .get("name")
@@ -209,6 +222,12 @@ impl Schema {
             if storage == "raw" {
                 raw_column = physical_column.to_string();
             }
+            if name == "timestamp" {
+                has_timestamp_field = true;
+            }
+            if field_type == FieldType::Timestamp && first_timestamp_field.is_none() {
+                first_timestamp_field = Some(name.to_string());
+            }
             let nullable = field
                 .get("nullable")
                 .and_then(Value::as_bool)
@@ -242,12 +261,17 @@ impl Schema {
                 },
             );
         }
+        let ts_column = if has_timestamp_field {
+            "timestamp".to_string()
+        } else {
+            first_timestamp_field.unwrap_or_default()
+        };
         Ok(Self {
             source: source.to_string(),
             table: table.to_string(),
             columns,
             raw_column,
-            ts_column: "ts".to_string(),
+            ts_column,
             nullability,
             sensitivity,
             physical_columns,
@@ -279,7 +303,7 @@ impl Schema {
     pub fn clickhouse_default() -> Self {
         let mut schema = Self::duckdb_default();
         schema.table = "loza_events".to_string();
-        schema.ts_column = "ts".to_string();
+        schema.ts_column = "timestamp".to_string();
         schema.raw_column = "raw".to_string();
         schema
     }
@@ -432,6 +456,101 @@ mod tests {
             schema.column_expr("service", crate::compiler::Target::ClickHouse),
             "`svc_name`"
         );
+    }
+
+    #[test]
+    fn default_schemas_set_ts_column_to_declared_timestamp() {
+        let duckdb = Schema::duckdb_default();
+        assert_eq!(duckdb.ts_column, "timestamp");
+        assert!(duckdb.uses_raw_storage());
+
+        let clickhouse = Schema::clickhouse_default();
+        assert_eq!(clickhouse.ts_column, "timestamp");
+        assert!(clickhouse.uses_raw_storage());
+
+        let loza = Schema::loza_v1(crate::compiler::Target::DuckDB);
+        assert_eq!(loza.ts_column, "timestamp");
+        assert!(loza.uses_raw_storage());
+        assert!(!loza.has_field("ts"));
+    }
+
+    #[test]
+    fn from_document_derives_ts_column_from_declared_fields() {
+        // Prefers an explicit `timestamp` field even if another Timestamp-typed field comes first.
+        let with_timestamp = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "started_at",
+                            "field_type": "timestamp",
+                            "physical": { "column": "started_at", "storage": "projection" }
+                        },
+                        {
+                            "name": "timestamp",
+                            "field_type": "string",
+                            "physical": { "column": "timestamp", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&with_timestamp, "events").unwrap();
+        assert_eq!(schema.ts_column, "timestamp");
+        assert!(!schema.uses_raw_storage());
+
+        // Falls back to the first FieldType::Timestamp field when `timestamp` is absent.
+        let with_custom_ts = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        },
+                        {
+                            "name": "ts",
+                            "field_type": "timestamp",
+                            "physical": { "column": "ts", "storage": "projection" }
+                        },
+                        {
+                            "name": "ended_at",
+                            "field_type": "timestamp",
+                            "physical": { "column": "ended_at", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&with_custom_ts, "events").unwrap();
+        assert_eq!(schema.ts_column, "ts");
+        assert!(schema.has_field("ts"));
+        assert!(!schema.uses_raw_storage());
+
+        // Empty string when neither `timestamp` nor any Timestamp-typed field is declared.
+        let without_ts = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&without_ts, "events").unwrap();
+        assert_eq!(schema.ts_column, "");
+        assert!(!schema.uses_raw_storage());
     }
 }
 

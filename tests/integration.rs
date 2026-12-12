@@ -1588,3 +1588,125 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     assert!(lql::parse_with_max_depth(shallow, 3).is_err());
     assert!(lql::parse_with_max_depth(shallow, 10).is_ok());
 }
+
+#[test]
+fn canonical_loza_v1_scan_and_extend_then_where_omit_synthetic_ts() {
+    let queries = [
+        "from events | limit 5",
+        "from events | extend slow = duration_ms > 100 | where slow = true",
+    ];
+    for query in queries {
+        let duckdb = compile_to_duckdb(query).unwrap();
+        assert!(!duckdb.contains("\"ts\""), "DuckDB ({query}): {duckdb}");
+
+        let clickhouse = compile_to_clickhouse(query).unwrap();
+        assert!(
+            !clickhouse.contains("`ts`"),
+            "ClickHouse ({query}): {clickhouse}"
+        );
+
+        let postgres = compile_to_postgres(query).unwrap();
+        assert!(
+            !postgres.contains("\"ts\""),
+            "PostgreSQL ({query}): {postgres}"
+        );
+    }
+}
+
+#[test]
+fn projection_only_schema_rejects_undeclared_ts_and_raw() {
+    let document = serde_json::json!({
+        "schema_version": "v1",
+        "sources": {
+            "events": {
+                "physical": "metrics_rows",
+                "fields": [
+                    {
+                        "name": "service",
+                        "field_type": "string",
+                        "physical": { "column": "svc", "storage": "projection" }
+                    },
+                    {
+                        "name": "duration_ms",
+                        "field_type": "float",
+                        "physical": { "column": "duration_ms", "storage": "projection" }
+                    }
+                ]
+            }
+        }
+    });
+    let schema = Schema::from_document(&document, "events").unwrap();
+    let policy = QueryPolicy {
+        allowed_sources: vec!["events".to_string()],
+        ..QueryPolicy::default()
+    };
+
+    let sql = compile_with_policy(
+        "from events | extend slow = duration_ms > 50 | where slow = true",
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema.clone(),
+        policy.clone(),
+    )
+    .unwrap();
+    assert!(!sql.contains("\"ts\""), "{sql}");
+    assert!(!sql.contains("\"raw\""), "{sql}");
+
+    for undeclared in ["ts", "raw"] {
+        let err = compile_with_policy(
+            &format!("from events | project {undeclared}"),
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            schema.clone(),
+            policy.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{undeclared}: {err}"
+        );
+    }
+}
+
+#[test]
+fn custom_schema_with_declared_ts_compiles_cleanly() {
+    let document = serde_json::json!({
+        "schema_version": "v1",
+        "sources": {
+            "events": {
+                "physical": "events",
+                "fields": [
+                    {
+                        "name": "ts",
+                        "field_type": "timestamp",
+                        "physical": { "column": "ts", "storage": "projection" }
+                    },
+                    {
+                        "name": "service",
+                        "field_type": "string",
+                        "physical": { "column": "service", "storage": "projection" }
+                    }
+                ]
+            }
+        }
+    });
+    let schema = Schema::from_document(&document, "events").unwrap();
+    let policy = QueryPolicy {
+        allowed_sources: vec!["events".to_string()],
+        ..QueryPolicy::default()
+    };
+
+    let sql = compile_with_policy(
+        "from events | extend svc = service | where svc = \"api\" | project ts, svc",
+        Target::PostgreSQL,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema,
+        policy,
+    )
+    .unwrap();
+    assert!(sql.contains("\"ts\""), "{sql}");
+    assert!(!sql.contains("\"raw\""), "{sql}");
+}

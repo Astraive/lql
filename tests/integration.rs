@@ -525,6 +525,143 @@ fn clickhouse_grouping_uses_expressions_not_ordinals() {
 }
 
 #[test]
+fn summarize_bin_sort_aliases_group_column_across_dialects() {
+    let query =
+        "from events | summarize event_count = count() by bin(timestamp, 5m) | sort bin asc";
+
+    let duckdb = compile_to_duckdb(query).unwrap();
+    assert!(
+        duckdb.contains(
+            "SELECT time_bucket((5 * INTERVAL '1 minute'), q.\"timestamp\") AS \"bin\", COUNT(*) AS \"event_count\""
+        ),
+        "DuckDB SQL: {duckdb}"
+    );
+    assert!(duckdb.contains("GROUP BY 1"), "DuckDB SQL: {duckdb}");
+    assert!(
+        duckdb.contains("ORDER BY q.\"bin\" ASC"),
+        "DuckDB SQL: {duckdb}"
+    );
+
+    let postgres = compile_to_postgres(query).unwrap();
+    assert!(
+        postgres.contains(
+            "SELECT date_bin((5 * INTERVAL '1 minute'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"bin\", COUNT(*) AS \"event_count\""
+        ),
+        "PostgreSQL SQL: {postgres}"
+    );
+    assert!(
+        postgres.contains("GROUP BY 1"),
+        "PostgreSQL SQL: {postgres}"
+    );
+    assert!(
+        postgres.contains("ORDER BY q.\"bin\" ASC"),
+        "PostgreSQL SQL: {postgres}"
+    );
+
+    let clickhouse = compile_to_clickhouse(query).unwrap();
+    assert!(
+        clickhouse.contains(
+            "SELECT toStartOfInterval(q.`timestamp`, toIntervalMinute(5)) AS `bin`, COUNT(*) AS `event_count`"
+        ),
+        "ClickHouse SQL: {clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute(5)))"),
+        "ClickHouse GROUP BY must use unaliased expression: {clickhouse}"
+    );
+    assert!(
+        !clickhouse.contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute(5)) AS"),
+        "ClickHouse GROUP BY must not contain AS alias: {clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("ORDER BY q.`bin` ASC"),
+        "ClickHouse SQL: {clickhouse}"
+    );
+}
+
+#[test]
+fn summarize_multi_group_aliases_all_group_columns_across_dialects() {
+    let query =
+        "from events | summarize total = count() by bin(timestamp, 5m), service | sort bin asc";
+
+    for target in [Target::DuckDB, Target::PostgreSQL] {
+        let rendered = render_query(query, target).unwrap();
+        assert!(
+            rendered
+                .sql
+                .contains("AS \"bin\", q.\"service\" AS \"service\", COUNT(*) AS \"total\""),
+            "{target:?}: {}",
+            rendered.sql
+        );
+        assert!(
+            rendered.sql.contains("GROUP BY 1, 2"),
+            "{target:?}: {}",
+            rendered.sql
+        );
+        assert!(
+            rendered.sql.contains("ORDER BY q.\"bin\" ASC"),
+            "{target:?}: {}",
+            rendered.sql
+        );
+        assert_eq!(rendered.parameters.len(), 1, "{target:?}");
+    }
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse
+            .sql
+            .contains("AS `bin`, q.`service` AS `service`, COUNT(*) AS `total`"),
+        "ClickHouse SQL: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse
+            .sql
+            .contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute("),
+        "ClickHouse SQL: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse
+            .sql
+            .contains(", q.`service`) AS q ORDER BY q.`bin` ASC"),
+        "ClickHouse GROUP BY must keep unaliased expressions: {}",
+        clickhouse.sql
+    );
+    assert!(
+        !clickhouse.sql.contains("GROUP BY 1"),
+        "ClickHouse SQL: {}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 2);
+}
+
+#[test]
+fn summarize_function_group_expression_aliases_column() {
+    let query = "from events | summarize count() by tolower(service) | sort tolower asc";
+
+    let duckdb = compile_to_duckdb(query).unwrap();
+    assert!(
+        duckdb.contains("SELECT LOWER(q.\"service\") AS \"tolower\", COUNT(*) AS \"count\""),
+        "DuckDB SQL: {duckdb}"
+    );
+    assert!(
+        duckdb.contains("ORDER BY q.\"tolower\" ASC"),
+        "DuckDB SQL: {duckdb}"
+    );
+
+    let clickhouse = compile_to_clickhouse(query).unwrap();
+    assert!(
+        clickhouse.contains("SELECT LOWER(q.`service`) AS `tolower`, COUNT(*) AS `count`"),
+        "ClickHouse SQL: {clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("GROUP BY LOWER(q.`service`)) AS q ORDER BY q.`tolower` ASC"),
+        "ClickHouse SQL: {clickhouse}"
+    );
+}
+
+#[test]
 fn clickhouse_output() {
     let sql = compile_to_clickhouse(r#"from events | where level = "error" | limit 5"#).unwrap();
     assert!(sql.contains("LIMIT 5"));

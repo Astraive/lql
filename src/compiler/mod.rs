@@ -194,13 +194,28 @@ fn render_relation(
             input,
             aggregations,
             groups,
-            ..
+            columns,
         } => {
             let inner = render_relation(input, ctx)?;
-            let mut values = groups
+            let group_exprs = groups
                 .iter()
                 .map(|expr| render_expr(expr, ctx, "q"))
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut values = group_exprs
+                .iter()
+                .enumerate()
+                .map(|(index, rendered)| {
+                    if let Some(column) = columns.get(index) {
+                        format!(
+                            "{} AS {}",
+                            rendered,
+                            quote_identifier(&column.name, ctx.target)
+                        )
+                    } else {
+                        rendered.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
             values.extend(
                 aggregations
                     .iter()
@@ -210,7 +225,7 @@ fn render_relation(
             let mut sql = format!("SELECT {} FROM ({}) AS q", values.join(", "), inner);
             if !groups.is_empty() {
                 let group_values = match ctx.target {
-                    Target::ClickHouse => values[..groups.len()].to_vec(),
+                    Target::ClickHouse => group_exprs,
                     Target::DuckDB | Target::PostgreSQL => (1..=groups.len())
                         .map(|ordinal| ordinal.to_string())
                         .collect(),

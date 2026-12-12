@@ -69,6 +69,7 @@ pub fn validate(pipeline: &Pipeline, schema: &Schema) -> Result<(), LqlError> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 

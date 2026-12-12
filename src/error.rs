@@ -151,15 +151,19 @@ impl std::error::Error for DiagnosticBundle {}
 /// convert it to a serializable DiagnosticBundle.
 #[derive(Debug, Clone, Error)]
 pub enum LqlError {
-    #[error("unexpected character '{char}' at position {pos}")]
+    #[error("unexpected character '{char}'")]
     UnexpectedChar { char: char, pos: usize },
+    #[error("invalid numeric literal '{literal}'")]
+    InvalidNumber { literal: String, span: Span },
     #[error("unexpected end of input")]
-    UnexpectedEof,
-    #[error("unexpected token '{token}' at position {pos}, expected {expected}")]
+    UnexpectedEof { span: Option<Span> },
+    #[error("unclosed string literal")]
+    UnclosedString { span: Span },
+    #[error("unexpected token '{token}', expected {expected}")]
     UnexpectedToken {
         token: String,
         expected: String,
-        pos: usize,
+        span: Span,
     },
     #[error("expression nesting depth exceeds the configured limit of {max_depth}")]
     RecursionLimitExceeded { max_depth: usize },
@@ -180,8 +184,8 @@ pub enum LqlError {
 impl LqlError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::UnexpectedChar { .. } => "LQL001",
-            Self::UnexpectedEof => "LQL002",
+            Self::UnexpectedChar { .. } | Self::InvalidNumber { .. } => "LQL001",
+            Self::UnexpectedEof { .. } | Self::UnclosedString { .. } => "LQL002",
             Self::UnexpectedToken { .. } => "LQL003",
             Self::RecursionLimitExceeded { .. } => "LQL004",
             Self::UnknownFunction { .. } => "LQL101",
@@ -198,14 +202,16 @@ impl LqlError {
             Self::UnexpectedChar { char, pos } => {
                 Some(Span::new(*pos, pos.saturating_add(char.len_utf8())))
             }
-            Self::UnexpectedToken { pos, .. } => Some(Span::new(*pos, pos.saturating_add(1))),
-            Self::UnexpectedEof | Self::RecursionLimitExceeded { .. } => None,
-            Self::UnknownFunction { span, .. }
+            Self::UnexpectedEof { span } | Self::Compile { span, .. } => *span,
+            Self::RecursionLimitExceeded { .. } => None,
+            Self::InvalidNumber { span, .. }
+            | Self::UnclosedString { span }
+            | Self::UnexpectedToken { span, .. }
+            | Self::UnknownFunction { span, .. }
             | Self::UnknownField { span, .. }
             | Self::TypeMismatch { span, .. }
             | Self::InvalidDuration { span, .. }
             | Self::InvalidAggregation { span, .. } => Some(*span),
-            Self::Compile { span, .. } => *span,
         }
     }
 
@@ -358,12 +364,12 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_token_span_retains_single_byte_width() {
+    fn unexpected_token_span_returns_full_token_span() {
         let err = LqlError::UnexpectedToken {
             token: "limit".to_string(),
             expected: "from".to_string(),
-            pos: 12,
+            span: Span::new(12, 17),
         };
-        assert_eq!(err.span(), Some(Span::new(12, 13)));
+        assert_eq!(err.span(), Some(Span::new(12, 17)));
     }
 }

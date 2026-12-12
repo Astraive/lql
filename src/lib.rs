@@ -40,8 +40,8 @@ pub fn parse(input: &str) -> Result<Pipeline, LqlError> {
 /// budget. Exceeding `max_depth` returns [`LqlError::RecursionLimitExceeded`]
 /// instead of overflowing the stack.
 pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Pipeline, LqlError> {
-    let tokens = lexer::Lexer::new(input).tokenize()?;
-    parser::Parser::with_max_depth(tokens, max_depth).parse()
+    let tokens = lexer::Lexer::new(input).tokenize_spanned()?;
+    parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth).parse()
 }
 
 /// Parse LQL input and retain token and statement byte ranges.
@@ -593,7 +593,7 @@ pub fn compile_with_policy(
 /// used by `render_query*`, then inline the bind values for the legacy
 /// string-returning API. This is the single path behind the WASM and legacy
 /// compile wrappers, so neither can bypass policy or use a different schema.
-fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
+fn compile_compat_diagnostics(input: &str, target: Target) -> Result<String, DiagnosticBundle> {
     let plan = render_query_with_options(
         input,
         target,
@@ -601,12 +601,15 @@ fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
         &serde_json::Value::Null,
         Schema::default_for(target),
         QueryPolicy::default(),
-    )
-    .map_err(|bundle| LqlError::Compile {
+    )?;
+    Ok(compiler::inline_parameters(&plan))
+}
+
+fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
+    compile_compat_diagnostics(input, target).map_err(|bundle| LqlError::Compile {
         message: bundle.to_string(),
         span: bundle.diagnostics.first().and_then(|d| d.primary_span),
-    })?;
-    Ok(compiler::inline_parameters(&plan))
+    })
 }
 
 /// Compile a query using the compatibility SQL-only wrapper.
@@ -721,6 +724,30 @@ fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
     DiagnosticBundle::one(diagnostic)
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn serialize_diagnostics(bundle: &DiagnosticBundle) -> String {
+    serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| bundle.to_string())
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn wasm_compile_to_duckdb(input: &str) -> Result<String, String> {
+    compile_compat_diagnostics(input, Target::DuckDB)
+        .map_err(|bundle| serialize_diagnostics(&bundle))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn wasm_compile_to_clickhouse(input: &str) -> Result<String, String> {
+    compile_compat_diagnostics(input, Target::ClickHouse)
+        .map_err(|bundle| serialize_diagnostics(&bundle))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn wasm_validate(input: &str) -> Result<String, String> {
+    validate_query_diagnostics(input)
+        .map(|_| "{}".to_string())
+        .map_err(|bundle| serialize_diagnostics(&bundle))
+}
+
 // ── WASM bindings ──────────────────────────────────────────────────────────
 #[cfg(target_arch = "wasm32")]
 mod wasm {
@@ -728,21 +755,15 @@ mod wasm {
 
     #[wasm_bindgen]
     pub fn compile_to_duckdb(input: &str) -> Result<String, JsValue> {
-        super::compile_to_duckdb(input).map_err(|e| JsValue::from_str(&e.to_string()))
+        super::wasm_compile_to_duckdb(input).map_err(|message| JsValue::from_str(&message))
     }
     #[wasm_bindgen]
     pub fn compile_to_clickhouse(input: &str) -> Result<String, JsValue> {
-        super::compile_to_clickhouse(input).map_err(|e| JsValue::from_str(&e.to_string()))
+        super::wasm_compile_to_clickhouse(input).map_err(|message| JsValue::from_str(&message))
     }
     #[wasm_bindgen]
     pub fn validate(input: &str) -> Result<String, JsValue> {
-        super::validate_query_diagnostics(input)
-            .map(|_| "{}".to_string())
-            .map_err(|bundle| {
-                let message = serde_json::to_string(&bundle.diagnostics)
-                    .unwrap_or_else(|_| bundle.to_string());
-                JsValue::from_str(&message)
-            })
+        super::wasm_validate(input).map_err(|message| JsValue::from_str(&message))
     }
     #[wasm_bindgen]
     pub fn known_fields() -> String {
@@ -1037,5 +1058,50 @@ mod tests {
         let error = analyze_source(input, &options).unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "limit 1");
+    }
+
+    #[test]
+    fn wasm_compile_exports_serialize_structured_diagnostics_as_json() {
+        let semantic_query = "from events | summarize count() by servce";
+        let semantic_start = semantic_query.find("servce").unwrap();
+        let semantic_end = semantic_start + "servce".len();
+
+        for result in [
+            wasm_compile_to_duckdb(semantic_query),
+            wasm_compile_to_clickhouse(semantic_query),
+            wasm_validate(semantic_query),
+        ] {
+            let err_json = result.expect_err("unknown field should fail");
+            let diagnostics: Vec<Diagnostic> =
+                serde_json::from_str(&err_json).expect("WASM error must be valid Diagnostic JSON");
+            assert!(!diagnostics.is_empty());
+            assert_eq!(diagnostics[0].code, "LQL102");
+            assert_eq!(diagnostics[0].severity, Severity::Error);
+            assert_eq!(
+                diagnostics[0].primary_span,
+                Some(Span::new(semantic_start, semantic_end))
+            );
+        }
+
+        let syntax_query = "from events | where message = \"café\" | bogus_stage";
+        let syntax_start = syntax_query.find("bogus_stage").unwrap();
+        let syntax_end = syntax_start + "bogus_stage".len();
+
+        for result in [
+            wasm_compile_to_duckdb(syntax_query),
+            wasm_compile_to_clickhouse(syntax_query),
+            wasm_validate(syntax_query),
+        ] {
+            let err_json = result.expect_err("syntax error should fail");
+            let diagnostics: Vec<Diagnostic> =
+                serde_json::from_str(&err_json).expect("WASM error must be valid Diagnostic JSON");
+            assert!(!diagnostics.is_empty());
+            assert_eq!(diagnostics[0].code, "LQL003");
+            assert_eq!(
+                diagnostics[0].primary_span,
+                Some(Span::new(syntax_start, syntax_end))
+            );
+            assert_eq!(&syntax_query[syntax_start..syntax_end], "bogus_stage");
+        }
     }
 }

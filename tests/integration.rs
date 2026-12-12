@@ -403,6 +403,7 @@ fn extend_after_filtered_mixed_wildcard_preserves_duplicate_columns() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn extend_rejects_replacement_with_duplicate_output_columns() {
     let error = lql::render_query_with_options(
         r#"from events | project *, service | extend region = "west""#,
@@ -549,6 +550,7 @@ fn clickhouse_string_literals_escape_backslashes() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn clickhouse_compiler_literal_escapes_backslashes() {
     // Exercises compiler::clickhouse::compile directly (the location named in the
     // finding), alongside the public compile_to_clickhouse path above.
@@ -1938,7 +1940,7 @@ fn unprojected_queries_prune_sensitive_and_raw_columns_across_all_targets() {
 fn unprojected_queries_with_allowed_fields_render_explicit_select_across_all_targets() {
     for target in Target::ALL {
         let policy = QueryPolicy {
-            allowed_fields: vec!["service".to_string()],
+            allowed_fields: vec!["level".to_string()],
             ..QueryPolicy::default()
         };
         let plan = lql::render_query_with_options(
@@ -1952,13 +1954,13 @@ fn unprojected_queries_with_allowed_fields_render_explicit_select_across_all_tar
         .expect("allowlisted unprojected query should compile");
 
         let output_names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(output_names, vec!["service"], "{target:?}");
+        assert_eq!(output_names, vec!["level"], "{target:?}");
 
         let expected_scan = match target {
             Target::DuckDB | Target::PostgreSQL => {
-                r#"SELECT "events"."service" AS "service" FROM "events""#
+                r#"SELECT "events"."level" AS "level" FROM "events""#
             }
-            Target::ClickHouse => "SELECT `loza_events`.`service` AS `service` FROM `loza_events`",
+            Target::ClickHouse => "SELECT `loza_events`.`level` AS `level` FROM `loza_events`",
         };
         assert!(
             plan.sql.contains(expected_scan),
@@ -1996,7 +1998,11 @@ fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_ta
         .expect("scoped query with restrictive allowlist should compile");
 
         let output_names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(output_names, vec!["duration_ms", "service"], "{target:?}");
+        assert_eq!(
+            output_names,
+            vec!["duration_ms", "service", "service.name", "service.version"],
+            "{target:?}"
+        );
         assert!(plan.sql.contains("WHERE"), "{target:?}: {}", plan.sql);
         assert!(
             plan.parameters
@@ -2019,11 +2025,15 @@ fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_ta
         };
         assert!(
             plan.sql.contains(&format!(
-                "SELECT q.{} AS {}, q.{} AS {} FROM",
+                "SELECT q.{} AS {}, q.{} AS {}, q.{} AS {}, q.{} AS {} FROM",
                 quote("duration_ms"),
                 quote("duration_ms"),
                 quote("service"),
                 quote("service"),
+                quote("service.name"),
+                quote("service.name"),
+                quote("service.version"),
+                quote("service.version"),
             )),
             "{target:?}: outer projection should prune scope columns: {}",
             plan.sql

@@ -3,7 +3,7 @@ pub mod duckdb;
 
 use crate::ast::{AggFunction, BinOp, Expr, Literal, UnaryOp};
 use crate::error::{Diagnostic, DiagnosticBundle, Span};
-use crate::escape::quote_identifier;
+use crate::escape::{quote_identifier, quote_string_literal};
 use crate::functions::{is_builtin_function, validate_function_arity};
 use crate::ir::{RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline, ValueType};
 use serde::{Deserialize, Serialize};
@@ -749,43 +749,6 @@ fn clickhouse_type(ty: &ValueType) -> &'static str {
     }
 }
 
-/// Escape a string value for embedding in a single-quoted SQL literal of the
-/// given dialect. ClickHouse treats backslash as an escape character, so it
-/// requires backslashes (and control characters) to be escaped in addition to
-/// doubling/escaping the quote. DuckDB and PostgreSQL use standard SQL
-/// semantics where only the single quote is special.
-pub(crate) fn escape_string_literal(value: &str, target: Target) -> String {
-    match target {
-        Target::ClickHouse => escape_clickhouse(value, '\''),
-        Target::DuckDB | Target::PostgreSQL => value.replace('\'', "''"),
-    }
-}
-
-/// Compatibility wrapper using [`crate::ir::QueryPolicy::default()`].
-///
-/// The default policy is permissive (no field, row, or complexity limits) and
-/// this function performs no scope binding. Use
-/// [`crate::compile_with_policy`] for untrusted input. New callers should use
-/// parse -> analyze -> render.
-pub(crate) fn escape_clickhouse(value: &str, quote: char) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Compatibility wrapper. New callers should use parse -> analyze -> render.
 pub fn compile(
     pipeline: &crate::ast::Pipeline,
@@ -832,7 +795,7 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
                 // Use the shared, dialect-aware escaping helper so ClickHouse
                 // backslash/control-character escaping cannot drift from the
                 // renderer's own string-literal rules.
-                format!("'{}'", escape_string_literal(s, target))
+                quote_string_literal(s, target)
             }
             Value::Null => "NULL".to_string(),
             other => other.to_string(),
@@ -877,15 +840,44 @@ mod tests {
 
     #[test]
     fn string_literal_escaping_is_dialect_aware() {
-        assert_eq!(escape_string_literal("it's", Target::DuckDB), "it''s");
-        assert_eq!(escape_string_literal("it's", Target::PostgreSQL), "it''s");
-        assert_eq!(escape_string_literal("it's", Target::ClickHouse), "it\\'s");
-        assert_eq!(escape_string_literal("\\'", Target::ClickHouse), "\\\\\\'");
+        let inline_single = |target: Target, sql: &str, value: &str| {
+            let plan = CompiledQuery {
+                target,
+                sql: sql.to_string(),
+                parameters: vec![BoundValue {
+                    logical_type: ValueType::String,
+                    value: json!(value),
+                }],
+                output_schema: Vec::new(),
+                language_version: "0.1".to_string(),
+            };
+            inline_parameters(&plan)
+        };
+
         assert_eq!(
-            escape_string_literal("a\\nb", Target::ClickHouse),
-            "a\\\\nb"
+            inline_single(Target::DuckDB, "SELECT ?", "it's"),
+            "SELECT 'it''s'"
         );
-        assert_eq!(escape_string_literal("a\nb", Target::ClickHouse), "a\\nb");
+        assert_eq!(
+            inline_single(Target::PostgreSQL, "SELECT $1", "it's"),
+            "SELECT 'it''s'"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "it's"),
+            "SELECT 'it\\'s'"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "\\'"),
+            "SELECT '\\\\\\''"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "a\\nb"),
+            "SELECT 'a\\\\nb'"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "a\nb"),
+            "SELECT 'a\\nb'"
+        );
     }
 
     #[test]

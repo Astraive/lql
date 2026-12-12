@@ -1,0 +1,1341 @@
+{
+  "format_version": "1.0",
+  "description": "Versioned LQL cross-engine conformance corpus for DuckDB, ClickHouse, and PostgreSQL",
+  "schemas": {
+    "loza-v1": {
+      "kind": "bundled_loza_v1",
+      "schema_file": "schemas/loza-v1.json",
+      "source": "events"
+    }
+  },
+  "datasets": {
+    "loza_events_v1": {
+      "schema": "loza-v1",
+      "rows": [
+        {
+          "event_id": "evt-01",
+          "event_name": "order.created",
+          "timestamp": "2026-01-15T10:05:00.000Z",
+          "service": "checkout",
+          "level": "info",
+          "outcome": "success",
+          "duration_ms": 120,
+          "region": "us-east-1",
+          "host": "checkout-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/orders",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "req-01",
+          "trace_id": "trace-01",
+          "span_id": "span-01",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "message": "Order placed for O'Reilly",
+            "environment": "prod",
+            "collector": "col-a",
+            "release": "v1.2.0",
+            "error": { "code": null, "message": null },
+            "http": { "method": "POST", "path": "/api/v1/orders" },
+            "sdk": { "name": "loza-rust", "version": "0.5.0" }
+          }
+        },
+        {
+          "event_id": "evt-02",
+          "event_name": "order.failed",
+          "timestamp": "2026-01-15T10:15:00.000Z",
+          "service": "checkout",
+          "level": "error",
+          "outcome": "error",
+          "duration_ms": 1450,
+          "region": "us-east-1",
+          "host": "checkout-2.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/orders",
+          "http_status": 500,
+          "status_code": 500,
+          "incident_id": "inc-100",
+          "request_id": "req-02",
+          "trace_id": "trace-02",
+          "span_id": "span-02",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "message": "DB timeout: C:\\logs\\err.log",
+            "environment": "prod",
+            "collector": "col-a",
+            "release": "v1.2.0",
+            "error": { "code": "E_TIMEOUT", "message": "connection timed out" },
+            "http": { "method": "POST", "path": "/api/v1/orders" },
+            "sdk": { "name": "loza-rust", "version": "0.5.0" }
+          }
+        },
+        {
+          "event_id": "evt-03",
+          "event_name": "payment.throttled",
+          "timestamp": "2026-01-15T10:45:00.000Z",
+          "service": "payments",
+          "level": "warn",
+          "outcome": "partial",
+          "duration_ms": 350,
+          "region": "eu-west-1",
+          "host": "pay-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/charge",
+          "http_status": 429,
+          "status_code": 429,
+          "incident_id": null,
+          "request_id": "req-03",
+          "trace_id": "trace-03",
+          "span_id": "span-03",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "log",
+            "message": "  rate limit 50%_hit  ",
+            "environment": "prod",
+            "collector": "col-b",
+            "release": "v2.0.1",
+            "error": { "code": "E_RATE", "message": "too many requests" },
+            "http": { "method": "POST", "path": "/api/v1/charge" },
+            "sdk": { "name": "loza-go", "version": "0.4.0" }
+          }
+        },
+        {
+          "event_id": "evt-04",
+          "event_name": "payment.settled",
+          "timestamp": "2026-01-15T11:10:00.000Z",
+          "service": "payments",
+          "level": "info",
+          "outcome": "success",
+          "duration_ms": 80,
+          "region": "eu-west-1",
+          "host": "pay-2.internal",
+          "http_method": "GET",
+          "http_path": "/api/v1/balance",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "req-04",
+          "trace_id": "trace-04",
+          "span_id": "span-04",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "message": "charged café item",
+            "environment": "staging",
+            "collector": "col-b",
+            "release": "v2.0.1",
+            "http": { "method": "GET", "path": "/api/v1/balance" },
+            "sdk": { "name": "loza-go", "version": "0.4.0" }
+          }
+        },
+        {
+          "event_id": "evt-05",
+          "event_name": "session.deleted",
+          "timestamp": "2026-01-15T11:20:00.000Z",
+          "service": "auth",
+          "level": null,
+          "outcome": "success",
+          "duration_ms": null,
+          "region": null,
+          "host": "auth-1.internal",
+          "http_method": "DELETE",
+          "http_path": "/api/v1/session",
+          "http_status": 204,
+          "status_code": 204,
+          "incident_id": null,
+          "request_id": "req-05",
+          "trace_id": null,
+          "span_id": "span-05",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "span",
+            "message": "",
+            "environment": "prod",
+            "collector": "col-a",
+            "release": "v1.0.0",
+            "http": { "method": "DELETE", "path": "/api/v1/session" },
+            "sdk": { "name": "loza-ts", "version": "0.3.1" }
+          }
+        },
+        {
+          "event_id": "evt-06",
+          "event_name": "token.rejected",
+          "timestamp": "2026-01-15T11:50:00.000Z",
+          "service": "auth",
+          "level": "error",
+          "outcome": "timeout",
+          "duration_ms": 2000,
+          "region": "us-west-2",
+          "host": "auth-2.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/token",
+          "http_status": 504,
+          "status_code": 504,
+          "incident_id": "inc-101",
+          "request_id": "req-06",
+          "trace_id": "trace-06",
+          "span_id": "span-06",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "message": "token ' OR '1'='1 rejected",
+            "environment": "prod",
+            "collector": "col-a",
+            "release": "v1.0.0",
+            "error": { "code": "E_AUTH", "message": "invalid signature" },
+            "http": { "method": "POST", "path": "/api/v1/token" },
+            "sdk": { "name": "loza-ts", "version": "0.3.1" }
+          }
+        },
+        {
+          "event_id": "evt-07",
+          "event_name": "search.query",
+          "timestamp": "2026-01-15T12:00:00.000Z",
+          "service": "search",
+          "level": "debug",
+          "outcome": null,
+          "duration_ms": 0,
+          "region": "us-east-1",
+          "host": "search-1.internal",
+          "http_method": "GET",
+          "http_path": "/api/v1/search",
+          "http_status": null,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "req-07",
+          "trace_id": "trace-07",
+          "span_id": "span-07",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "metric",
+            "message": "regex a.b+c* match",
+            "environment": "staging",
+            "collector": "col-b",
+            "release": "v3.1.0",
+            "http": { "method": "GET", "path": "/api/v1/search" },
+            "sdk": { "name": "loza-py", "version": "0.2.0" }
+          }
+        },
+        {
+          "event_id": "evt-08",
+          "event_name": "search.query",
+          "timestamp": "2026-01-15T12:30:00.000Z",
+          "service": "search",
+          "level": "info",
+          "outcome": "success",
+          "duration_ms": 45,
+          "region": "ap-south-1",
+          "host": "search-2.internal",
+          "http_method": "GET",
+          "http_path": "/api/v1/search",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "req-08",
+          "trace_id": "trace-08",
+          "span_id": "span-08",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "message": "line1\nline2",
+            "environment": "prod",
+            "collector": "col-a",
+            "release": "v3.1.0",
+            "http": { "method": "GET", "path": "/api/v1/search" },
+            "sdk": { "name": "loza-py", "version": "0.2.0" }
+          }
+        },
+        {
+          "event_id": "evt-09",
+          "event_name": "order.failed",
+          "timestamp": "2026-01-15T12:45:00.000Z",
+          "service": "checkout",
+          "level": "error",
+          "outcome": "error",
+          "duration_ms": 600,
+          "region": "us-east-1",
+          "host": "checkout-3.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/orders",
+          "http_status": 502,
+          "status_code": 502,
+          "incident_id": "inc-100",
+          "request_id": "req-09",
+          "trace_id": "trace-09",
+          "span_id": "span-09",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "message": null,
+            "environment": "staging",
+            "collector": "col-b",
+            "release": "v1.2.1",
+            "error": { "code": "E_UPSTREAM", "message": "bad gateway" },
+            "http": { "method": "POST", "path": "/api/v1/orders" },
+            "sdk": { "name": "loza-rust", "version": "0.5.0" }
+          }
+        },
+        {
+          "event_id": "evt-10",
+          "event_name": "invoice.sent",
+          "timestamp": "2026-01-15T13:05:00.000Z",
+          "service": "billing",
+          "level": "info",
+          "outcome": "success",
+          "duration_ms": 250,
+          "region": "eu-west-1",
+          "host": "billing-1.internal",
+          "http_method": "GET",
+          "http_path": "/api/v1/invoices",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "req-10",
+          "trace_id": "trace-10",
+          "span_id": "span-10",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "message": "invoice-alpha,beta,gamma",
+            "environment": "prod",
+            "collector": "col-a",
+            "release": "v1.5.0",
+            "http": { "method": "GET", "path": "/api/v1/invoices" },
+            "sdk": { "name": "loza-rust", "version": "0.5.0" }
+          }
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "id": "pipeline_project_sort_limit",
+      "category": "pipeline",
+      "description": "Basic projection, sort ascending, and limit",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | project event_id, service | sort event_id asc | limit 3",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service"],
+        "rows": [
+          ["evt-01", "checkout"],
+          ["evt-02", "checkout"],
+          ["evt-03", "payments"]
+        ]
+      }
+    },
+    {
+      "id": "pipeline_sort_desc_limit_offset",
+      "category": "pipeline",
+      "description": "Sort descending with limit and offset",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | project event_id, service | sort event_id desc | offset 2 | limit 3",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service"],
+        "rows": [
+          ["evt-08", "search"],
+          ["evt-07", "search"],
+          ["evt-06", "auth"]
+        ]
+      }
+    },
+    {
+      "id": "pipeline_distinct_services",
+      "category": "pipeline",
+      "description": "Distinct services sorted alphabetically",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | distinct service | sort service asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["service"],
+        "rows": [
+          ["auth"],
+          ["billing"],
+          ["checkout"],
+          ["payments"],
+          ["search"]
+        ]
+      }
+    },
+    {
+      "id": "pipeline_extend_computed_column",
+      "category": "pipeline",
+      "description": "Extend adds a computed column and projects it",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms != null | extend doubled = duration_ms * 2 | project event_id, doubled | sort event_id asc | limit 3",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "doubled"],
+        "rows": [
+          ["evt-01", 240],
+          ["evt-02", 2900],
+          ["evt-03", 700]
+        ]
+      }
+    },
+    {
+      "id": "pipeline_extend_overwrite_column",
+      "category": "pipeline",
+      "description": "Extend overwrites an existing column name",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | extend service = toupper(service) | project event_id, service",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service"],
+        "rows": [
+          ["evt-01", "CHECKOUT"]
+        ]
+      }
+    },
+    {
+      "id": "pipeline_multi_stage_filter_after_summarize",
+      "category": "pipeline",
+      "description": "Filter on aggregated output after summarize",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | summarize total = count() by service | where total >= 2 | sort service asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["service", "total"],
+        "rows": [
+          ["auth", 2],
+          ["checkout", 3],
+          ["payments", 2],
+          ["search", 2]
+        ]
+      }
+    },
+    {
+      "id": "filter_string_eq",
+      "category": "filtering",
+      "description": "String equality predicate",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service = \"checkout\" | project event_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-01"], ["evt-02"], ["evt-09"]]
+      }
+    },
+    {
+      "id": "filter_string_neq",
+      "category": "filtering",
+      "description": "String inequality predicate",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service != \"checkout\" and service != \"payments\" | project event_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-05"], ["evt-06"], ["evt-07"], ["evt-08"], ["evt-10"]]
+      }
+    },
+    {
+      "id": "filter_numeric_comparisons",
+      "category": "filtering",
+      "description": "Numeric >, >=, <, <= comparisons",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms >= 120 and duration_ms <= 600 | project event_id, duration_ms | sort duration_ms asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "duration_ms"],
+        "rows": [
+          ["evt-01", 120],
+          ["evt-10", 250],
+          ["evt-03", 350],
+          ["evt-09", 600]
+        ]
+      }
+    },
+    {
+      "id": "filter_and_or_precedence",
+      "category": "filtering",
+      "description": "Boolean AND/OR precedence and unary NOT",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where (service = \"checkout\" and level = \"error\") or outcome = \"timeout\" | project event_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-02"], ["evt-06"], ["evt-09"]]
+      }
+    },
+    {
+      "id": "filter_unary_not",
+      "category": "filtering",
+      "description": "Unary NOT operator on equality",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where not (status_code = 200) | project event_id, status_code | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "status_code"],
+        "rows": [
+          ["evt-02", 500],
+          ["evt-03", 429],
+          ["evt-05", 204],
+          ["evt-06", 504],
+          ["evt-09", 502]
+        ]
+      }
+    },
+    {
+      "id": "filter_in_list",
+      "category": "filtering",
+      "description": "IN list predicate",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where status_code in (429, 500, 502) | project event_id, status_code | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "status_code"],
+        "rows": [
+          ["evt-02", 500],
+          ["evt-03", 429],
+          ["evt-09", 502]
+        ]
+      }
+    },
+    {
+      "id": "filter_not_in_list",
+      "category": "filtering",
+      "description": "NOT IN list predicate",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service not in (\"checkout\", \"payments\", \"search\") | project event_id, service | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service"],
+        "rows": [
+          ["evt-05", "auth"],
+          ["evt-06", "auth"],
+          ["evt-10", "billing"]
+        ]
+      }
+    },
+    {
+      "id": "filter_between",
+      "category": "filtering",
+      "description": "BETWEEN inclusive range predicate",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms between 45 and 250 | project event_id, duration_ms | sort duration_ms asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "duration_ms"],
+        "rows": [
+          ["evt-08", 45],
+          ["evt-04", 80],
+          ["evt-01", 120],
+          ["evt-10", 250]
+        ]
+      }
+    },
+    {
+      "id": "filter_not_between",
+      "category": "filtering",
+      "description": "NOT BETWEEN predicate",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms != null and duration_ms not between 50 and 1500 | project event_id, duration_ms | sort duration_ms asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "duration_ms"],
+        "rows": [
+          ["evt-07", 0],
+          ["evt-08", 45],
+          ["evt-06", 2000]
+        ]
+      }
+    },
+    {
+      "id": "filter_contains",
+      "category": "filtering",
+      "description": "Substring contains operator",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event contains \"order\" | project event_id, event | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "event"],
+        "rows": [
+          ["evt-01", "order.created"],
+          ["evt-02", "order.failed"],
+          ["evt-09", "order.failed"]
+        ]
+      }
+    },
+    {
+      "id": "filter_startswith",
+      "category": "filtering",
+      "description": "Prefix startswith operator",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where path startswith \"/api/v1/s\" | project event_id, path | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "path"],
+        "rows": [
+          ["evt-05", "/api/v1/session"],
+          ["evt-07", "/api/v1/search"],
+          ["evt-08", "/api/v1/search"]
+        ]
+      }
+    },
+    {
+      "id": "filter_endswith",
+      "category": "filtering",
+      "description": "Suffix endswith operator",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event endswith \".failed\" | project event_id, event | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "event"],
+        "rows": [
+          ["evt-02", "order.failed"],
+          ["evt-09", "order.failed"]
+        ]
+      }
+    },
+    {
+      "id": "filter_regex_matches",
+      "category": "filtering",
+      "description": "Regex matches operator",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service matches \"^(auth|billing)$\" | project event_id, service | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service"],
+        "rows": [
+          ["evt-05", "auth"],
+          ["evt-06", "auth"],
+          ["evt-10", "billing"]
+        ]
+      }
+    },
+    {
+      "id": "filter_regex_not_matches",
+      "category": "filtering",
+      "description": "Negated regex match using not (field matches pattern)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where not (service matches \"^(checkout|payments|search)$\") | project event_id, service | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service"],
+        "rows": [
+          ["evt-05", "auth"],
+          ["evt-06", "auth"],
+          ["evt-10", "billing"]
+        ]
+      }
+    },
+    {
+      "id": "params_bound_string_and_int",
+      "category": "parameters",
+      "description": "Named $service and $min_ms bound parameters",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service = $service and duration_ms >= $min_ms | project event_id, duration_ms | sort event_id asc",
+      "parameters": {
+        "service": { "type": "string", "value": "checkout" },
+        "min_ms": { "type": "int", "value": 500 }
+      },
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "duration_ms"],
+        "rows": [
+          ["evt-02", 1450],
+          ["evt-09", 600]
+        ]
+      }
+    },
+    {
+      "id": "params_bound_special_chars_sqli",
+      "category": "parameters",
+      "description": "Bound parameter containing single quotes and SQLi payload matches safely",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where message = $msg | project event_id",
+      "parameters": {
+        "msg": { "type": "string", "value": "token ' OR '1'='1 rejected" }
+      },
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-06"]]
+      }
+    },
+    {
+      "id": "params_trusted_scope_filter",
+      "category": "parameters",
+      "description": "Trusted collector and environment scope filter injected at source",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | summarize total = count() by service | sort service asc",
+      "scope": {
+        "collector": "col-a",
+        "environment": "prod"
+      },
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["service", "total"],
+        "rows": [
+          ["auth", 2],
+          ["billing", 1],
+          ["checkout", 2],
+          ["search", 1]
+        ]
+      }
+    },
+    {
+      "id": "escaping_single_quote_literal",
+      "category": "escaping",
+      "description": "Single quote inside LQL string literal",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where message contains \"O'Reilly\" | project event_id",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-01"]]
+      }
+    },
+    {
+      "id": "escaping_backslash_literal",
+      "category": "escaping",
+      "description": "Backslash path inside LQL string literal",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where message contains \"C:\\\\logs\\\\err.log\" | project event_id",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-02"]]
+      }
+    },
+    {
+      "id": "escaping_like_wildcards_in_startswith",
+      "category": "escaping",
+      "description": "Percent and underscore characters inside startswith should match literally",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where trim(message) startswith \"rate limit 50%_\" | project event_id",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-03"]]
+      }
+    },
+    {
+      "id": "escaping_like_underscore_non_wildcard",
+      "category": "escaping",
+      "description": "Underscore in startswith must not act as a SQL LIKE single-char wildcard",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service startswith \"ch_ck\" | project event_id",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": []
+      }
+    },
+    {
+      "id": "escaping_unicode_string",
+      "category": "escaping",
+      "description": "UTF-8 accented characters in filter and projection",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where message contains \"café\" | project event_id, message",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "message"],
+        "rows": [["evt-04", "charged café item"]]
+      }
+    },
+    {
+      "id": "escaping_sqli_literal_in_eq",
+      "category": "escaping",
+      "description": "SQL injection literal string is bound safely and returns zero rows when unmatched",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service = \"checkout' OR '1'='1\" | project event_id",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": []
+      }
+    },
+    {
+      "id": "nulls_eq_null",
+      "category": "nulls",
+      "description": "Equality comparison with null compiles to IS NULL",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where level = null | project event_id",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-05"]]
+      }
+    },
+    {
+      "id": "nulls_neq_null",
+      "category": "nulls",
+      "description": "Inequality comparison with null compiles to IS NOT NULL",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where incident_id != null | project event_id, incident_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "incident_id"],
+        "rows": [
+          ["evt-02", "inc-100"],
+          ["evt-06", "inc-101"],
+          ["evt-09", "inc-100"]
+        ]
+      }
+    },
+    {
+      "id": "nulls_coalesce_fallback",
+      "category": "nulls",
+      "description": "coalesce replaces NULL with fallback string",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id in (\"evt-05\", \"evt-07\") | project event_id, lvl = coalesce(level, \"none\"), out = coalesce(outcome, \"missing\") | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "lvl", "out"],
+        "rows": [
+          ["evt-05", "none", "success"],
+          ["evt-07", "debug", "missing"]
+        ]
+      }
+    },
+    {
+      "id": "nulls_isempty_and_isnotempty",
+      "category": "nulls",
+      "description": "isempty detects both NULL and empty string on projection column",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where isempty(level) or isnotempty(incident_id) | project event_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-02"], ["evt-05"], ["evt-06"], ["evt-09"]]
+      }
+    },
+    {
+      "id": "nulls_count_star_vs_count_col",
+      "category": "nulls",
+      "description": "count() includes NULL rows while count(col) excludes NULLs",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | summarize total = count(), non_null_dur = count(duration_ms), non_null_lvl = count(level)",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["total", "non_null_dur", "non_null_lvl"],
+        "rows": [[10, 9, 9]]
+      }
+    },
+    {
+      "id": "nulls_sort_order_default",
+      "category": "nulls",
+      "description": "Sorting nullable column ascending (intentional cross-engine NULLS FIRST/LAST dialect difference)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id in (\"evt-05\", \"evt-07\", \"evt-08\") | project event_id, duration_ms | sort duration_ms asc",
+      "ordering": "ordered",
+      "dialect_rule": "null_sort_order",
+      "expect": {
+        "kind": "cross_engine_parity"
+      }
+    },
+    {
+      "id": "agg_sum_min_max_avg",
+      "category": "aggregations",
+      "description": "Global sum, min, max, and avg on nullable integer column",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | summarize s = sum(duration_ms), mn = min(duration_ms), mx = max(duration_ms), av = avg(duration_ms)",
+      "ordering": "ordered",
+      "float_tolerance": 1e-4,
+      "expect": {
+        "kind": "rows",
+        "columns": ["s", "mn", "mx", "av"],
+        "rows": [[4895, 0, 2000, 543.8888888888889]]
+      }
+    },
+    {
+      "id": "agg_dcount_grouped",
+      "category": "aggregations",
+      "description": "Distinct count grouped by service",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | summarize distinct_events = dcount(event) by service | sort service asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["service", "distinct_events"],
+        "rows": [
+          ["auth", 2],
+          ["billing", 1],
+          ["checkout", 2],
+          ["payments", 2],
+          ["search", 1]
+        ]
+      }
+    },
+    {
+      "id": "agg_grouped_sum_and_count",
+      "category": "aggregations",
+      "description": "Grouped count and sum by service excluding null durations",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms != null | summarize cnt = count(), total_ms = sum(duration_ms) by service | sort service asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["service", "cnt", "total_ms"],
+        "rows": [
+          ["auth", 1, 2000],
+          ["billing", 1, 250],
+          ["checkout", 3, 2170],
+          ["payments", 2, 430],
+          ["search", 2, 45]
+        ]
+      }
+    },
+    {
+      "id": "agg_p50_median",
+      "category": "aggregations",
+      "description": "p50 percentile on odd-sized non-null integer set",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms != null | summarize med = p50(duration_ms)",
+      "ordering": "ordered",
+      "float_tolerance": 1e-3,
+      "expect": {
+        "kind": "rows",
+        "columns": ["med"],
+        "rows": [[250.0]]
+      }
+    },
+    {
+      "id": "agg_p95_and_p99",
+      "category": "aggregations",
+      "description": "p95 and p99 percentiles across durations",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms != null | summarize p95_ms = p95(duration_ms), p99_ms = p99(duration_ms)",
+      "ordering": "ordered",
+      "float_tolerance": 1e-2,
+      "expect": {
+        "kind": "rows",
+        "columns": ["p95_ms", "p99_ms"],
+        "rows": [[1780.0, 1956.0]]
+      }
+    },
+    {
+      "id": "agg_percentile_custom",
+      "category": "aggregations",
+      "description": "Custom percentile(duration_ms, 75)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms != null | summarize q75 = percentile(duration_ms, 75)",
+      "ordering": "ordered",
+      "float_tolerance": 1e-2,
+      "expect": {
+        "kind": "rows",
+        "columns": ["q75"],
+        "rows": [[600.0]]
+      }
+    },
+    {
+      "id": "agg_first_and_last_single_group",
+      "category": "aggregations",
+      "description": "first() and last() on a single-row group (deterministic)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service = \"billing\" | summarize f = first(event_id), l = last(event_id)",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["f", "l"],
+        "rows": [["evt-10", "evt-10"]]
+      }
+    },
+    {
+      "id": "arith_add_sub_mul_precedence",
+      "category": "arithmetic",
+      "description": "Arithmetic +, -, *, unary negation, and operator precedence",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | project a = duration_ms + 30 * 2, b = (duration_ms + 30) * 2, c = -duration_ms",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["a", "b", "c"],
+        "rows": [[180, 300, -120]]
+      }
+    },
+    {
+      "id": "arith_float_division",
+      "category": "arithmetic",
+      "description": "Explicit float division using to_float()",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-10\" | project sec = to_float(duration_ms) / 1000.0",
+      "ordering": "ordered",
+      "float_tolerance": 1e-6,
+      "expect": {
+        "kind": "rows",
+        "columns": ["sec"],
+        "rows": [[0.25]]
+      }
+    },
+    {
+      "id": "arith_integer_division_dialect",
+      "category": "arithmetic",
+      "description": "Integer / integer division (intentional cross-engine dialect difference: truncating in PG vs float in DuckDB/CH)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-10\" | project ratio = duration_ms / 100",
+      "ordering": "ordered",
+      "dialect_rule": "integer_division",
+      "expect": {
+        "kind": "cross_engine_parity"
+      }
+    },
+    {
+      "id": "ts_bin_one_hour",
+      "category": "timestamps",
+      "description": "bin(timestamp, 1h) bucketing with count",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | extend bucket = bin(timestamp, 1h) | summarize cnt = count() by bucket | sort bucket asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["bucket", "cnt"],
+        "rows": [
+          ["2026-01-15T10:00:00Z", 3],
+          ["2026-01-15T11:00:00Z", 3],
+          ["2026-01-15T12:00:00Z", 3],
+          ["2026-01-15T13:00:00Z", 1]
+        ]
+      }
+    },
+    {
+      "id": "ts_timeseries_1h",
+      "category": "timestamps",
+      "description": "timeseries 1h pipeline stage",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | timeseries 1h | sort timestamp asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["timestamp", "count"],
+        "rows": [
+          ["2026-01-15T10:00:00Z", 3],
+          ["2026-01-15T11:00:00Z", 3],
+          ["2026-01-15T12:00:00Z", 3],
+          ["2026-01-15T13:00:00Z", 1]
+        ]
+      }
+    },
+    {
+      "id": "ts_ago_filter_excludes_old_rows",
+      "category": "timestamps",
+      "description": "ago(1h) filters out historical 2026-01-15 rows",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where timestamp > ago(1h) | project event_id",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": []
+      }
+    },
+    {
+      "id": "ts_now_returns_non_null",
+      "category": "timestamps",
+      "description": "now() returns a valid timestamp greater than 2026-01-15",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | where timestamp < now() | project event_id",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-01"]]
+      }
+    },
+    {
+      "id": "builtin_if_conditional",
+      "category": "builtins",
+      "description": "if(cond, then, else) conditional expression",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id in (\"evt-01\", \"evt-02\") | project event_id, bucket = if(duration_ms > 500, \"slow\", \"fast\") | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "bucket"],
+        "rows": [
+          ["evt-01", "fast"],
+          ["evt-02", "slow"]
+        ]
+      }
+    },
+    {
+      "id": "builtin_string_case_len_trim",
+      "category": "builtins",
+      "description": "tolower, toupper, strlen, and trim scalar functions",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-03\" | project lo = tolower(service), up = toupper(service), tr = trim(message), ln = strlen(service)",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["lo", "up", "tr", "ln"],
+        "rows": [["payments", "PAYMENTS", "rate limit 50%_hit", 8]]
+      }
+    },
+    {
+      "id": "builtin_substring_and_replace",
+      "category": "builtins",
+      "description": "substring(s, 1, 4) and replace(s, old, new)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | project sub = substring(service, 1, 5), rep = replace(event, \".\", \"_\")",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["sub", "rep"],
+        "rows": [["check", "order_created"]]
+      }
+    },
+    {
+      "id": "builtin_type_casts",
+      "category": "builtins",
+      "description": "to_string, to_int, to_float conversions",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | project s = to_string(status_code), i = to_int(\"42\"), f = to_float(duration_ms)",
+      "ordering": "ordered",
+      "float_tolerance": 1e-6,
+      "expect": {
+        "kind": "rows",
+        "columns": ["s", "i", "f"],
+        "rows": [["200", 42, 120.0]]
+      }
+    },
+    {
+      "id": "builtin_math_functions",
+      "category": "builtins",
+      "description": "abs, round, floor, ceil, sqrt, and log math functions",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | project a = abs(-42), r = round(3.6), fl = floor(3.9), ce = ceil(3.1), sq = sqrt(16.0), lg = log(1.0)",
+      "ordering": "ordered",
+      "float_tolerance": 1e-6,
+      "expect": {
+        "kind": "rows",
+        "columns": ["a", "r", "fl", "ce", "sq", "lg"],
+        "rows": [[42, 4.0, 3.0, 4.0, 4.0, 0.0]]
+      }
+    },
+    {
+      "id": "builtin_split_and_array_length",
+      "category": "builtins",
+      "description": "split(message, \",\") composed with array_length()",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-10\" | project parts = array_length(split(message, \",\"))",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["parts"],
+        "rows": [[3]]
+      }
+    },
+    {
+      "id": "builtin_typeof_dialect",
+      "category": "builtins",
+      "description": "typeof() returns engine-native type names (intentional dialect difference)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | project t_str = typeof(service), t_int = typeof(duration_ms)",
+      "ordering": "ordered",
+      "dialect_rule": "typeof_labels",
+      "expect": {
+        "kind": "cross_engine_parity"
+      }
+    },
+    {
+      "id": "loza_v1_projection_and_raw_top_level",
+      "category": "loza_v1_raw",
+      "description": "LOZA v1 mixes projected columns (deployment.region, http.status_code) and top-level raw JSON fields (environment, release)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where environment = \"prod\" and deployment.region = \"us-east-1\" | project event_id, service, http.status_code, release | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service", "http.status_code", "release"],
+        "rows": [
+          ["evt-01", "checkout", 200, "v1.2.0"],
+          ["evt-02", "checkout", 500, "v1.2.0"]
+        ]
+      }
+    },
+    {
+      "id": "loza_v1_nested_raw_json_fields",
+      "category": "loza_v1_raw",
+      "description": "LOZA v1 nested raw JSON extraction (error.code, sdk.name, http.method)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id in (\"evt-02\", \"evt-06\") | project event_id, error.code, sdk.name, http.method | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "error.code", "sdk.name", "http.method"],
+        "rows": [
+          ["evt-02", "E_TIMEOUT", "loza-rust", "POST"],
+          ["evt-06", "E_AUTH", "loza-ts", "POST"]
+        ]
+      }
+    },
+    {
+      "id": "loza_v1_raw_null_message",
+      "category": "loza_v1_raw",
+      "description": "LOZA v1 raw JSON field that is JSON null (evt-09) vs empty string (evt-05)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id in (\"evt-05\", \"evt-09\") | project event_id, message | sort event_id asc",
+      "ordering": "ordered",
+      "dialect_rule": "clickhouse_json_extract_null_as_empty",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "message"],
+        "rows": [
+          ["evt-05", ""],
+          ["evt-09", null]
+        ]
+      }
+    },
+    {
+      "id": "error_unknown_function",
+      "category": "capability_error",
+      "description": "Unknown scalar function is rejected with LQL1001 on all targets",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | project pg_sleep(1)",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "compile_error",
+        "code": "LQL1001"
+      }
+    },
+    {
+      "id": "error_invalid_arity",
+      "category": "capability_error",
+      "description": "Invalid built-in function arity is rejected with LQL1006 on all targets",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | project tolower(service, \"extra\")",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "compile_error",
+        "code": "LQL1006"
+      }
+    },
+    {
+      "id": "error_unknown_column",
+      "category": "capability_error",
+      "description": "Unknown column reference is rejected at analysis time on all targets",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | project nonexistent_field",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "compile_error",
+        "code": "LQL1002"
+      }
+    },
+    {
+      "id": "error_unbound_parameter",
+      "category": "capability_error",
+      "description": "Missing named parameter binding is rejected before rendering",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service = $missing_param",
+      "parameters": {},
+      "ordering": "ordered",
+      "expect": {
+        "kind": "compile_error",
+        "code": "LQL1009"
+      }
+    }
+  ]
+}

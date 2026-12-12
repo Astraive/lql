@@ -24,7 +24,7 @@
     },
     {
       "id": "integer_division",
-      "summary": "The `/` operator on two integer operands performs floating-point division in DuckDB and ClickHouse (2.5) and truncating integer division in PostgreSQL (2). Portable queries should use to_float(a) / b.",
+      "summary": "The `/` operator on two integer operands performs floating-point division across DuckDB, ClickHouse, and PostgreSQL (2.5) via CAST(... AS DOUBLE PRECISION) on PostgreSQL.",
       "validation_mode": "per_engine_expected",
       "per_engine_expected": {
         "duckdb": {
@@ -37,7 +37,7 @@
         },
         "postgresql": {
           "columns": ["ratio"],
-          "rows": [[2]]
+          "rows": [[2.5]]
         }
       }
     },

@@ -42,21 +42,23 @@ Every intentional difference below is declared in `conformance/v1/dialect-contra
 ### 3.1 `typeof_labels` — `typeof(expr)` Type Names
 
 - **Rendering:**
-  - DuckDB: `TYPEOF(expr)`
-  - ClickHouse: `toTypeName(expr)`
-  - PostgreSQL: `pg_typeof(expr)`
-- **Behavior:** Each engine returns its native type label string (for example, `VARCHAR`/`BIGINT` on DuckDB, `String`/`Nullable(Int64)` on ClickHouse, `text`/`bigint` on PostgreSQL).
-- **Harness Rule:** `per_engine_expected` — asserts exact native type strings per engine.
+  - DuckDB: normalized `CASE` over `LOWER(TYPEOF(expr))`
+  - ClickHouse: normalized `CASE` over `toTypeName(expr)` (stripping `LowCardinality`/`Nullable`)
+  - PostgreSQL: normalized `CASE` over `LOWER(CAST(pg_typeof(expr) AS TEXT))`
+- **Behavior:** Each engine normalizes its native type label to canonical LQL type names (`string`, `int`, `float`, `bool`, `timestamp`, etc.).
+- **Harness Rule:** `per_engine_expected` — asserts canonical normalized type strings per engine (`["string", "int"]`).
 
 ### 3.2 `integer_division` — `/` on Integer Operands
 
-- **Rendering:** `left / right` on all three targets.
+- **Rendering:**
+  - DuckDB: `left / right`
+  - ClickHouse: `left / right`
+  - PostgreSQL: `CAST(left AS DOUBLE PRECISION) / right`
 - **Behavior:**
   - DuckDB: floating-point division (`250 / 100` -> `2.5`)
   - ClickHouse: floating-point division (`250 / 100` -> `2.5`)
-  - PostgreSQL: truncating integer division (`250 / 100` -> `2`)
-- **Portable Guidance:** Use `to_float(a) / b` when floating-point division is required across all targets.
-- **Harness Rule:** `per_engine_expected` — asserts `2.5` on DuckDB/ClickHouse and `2` on PostgreSQL.
+  - PostgreSQL: floating-point division via `DOUBLE PRECISION` cast (`250 / 100` -> `2.5`)
+- **Harness Rule:** `per_engine_expected` — asserts `2.5` on DuckDB, ClickHouse, and PostgreSQL.
 
 ### 3.3 `null_sort_order` — Default `NULL` Placement in `sort`
 

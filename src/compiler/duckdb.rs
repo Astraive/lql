@@ -15,6 +15,7 @@ pub fn compile(pipeline: &Pipeline, schema: &Schema) -> Result<String, LqlError>
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::lexer::Lexer;

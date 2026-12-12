@@ -4,6 +4,7 @@
 //! `parse` -> `analyze` -> `optimize` -> `compiler::render`.
 
 pub mod ast;
+pub mod catalog;
 pub mod compiler;
 pub mod error;
 pub mod escape;
@@ -23,6 +24,10 @@ pub use ast::{
     AggExpr, Expr, NullsOrder, Order, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline,
     Statement,
 };
+pub use catalog::{
+    language_catalog, language_catalog_json, AritySpec, FunctionCatalogEntry, LanguageCatalog,
+    ReturnTypeSpec, CONTRACT_VERSION,
+};
 pub use compiler::{BoundValue, CompiledQuery, Target};
 pub use error::{Diagnostic, DiagnosticBundle, LqlError, Severity, Span};
 pub use ir::{
@@ -34,6 +39,8 @@ pub use schema::Schema;
 
 /// Default maximum expression nesting depth (see [`parser::DEFAULT_MAX_DEPTH`]).
 pub use parser::DEFAULT_MAX_DEPTH;
+/// Default maximum number of pipeline stages (see [`parser::DEFAULT_MAX_STAGES`]).
+pub use parser::DEFAULT_MAX_STAGES;
 
 /// Parse LQL input into an AST pipeline using the default expression nesting
 /// budget of [`DEFAULT_MAX_DEPTH`].
@@ -708,10 +715,12 @@ pub fn compile(input: &str, target: Target) -> Result<String, LqlError> {
     compile_compat(input, target)
 }
 
-/// Get all known field names for autocomplete.
+/// Get all known field names for autocomplete, sorted deterministically.
 pub fn known_fields() -> Vec<String> {
     let schema = Schema::default_for(Target::DuckDB);
-    schema.columns.keys().cloned().collect()
+    let mut fields: Vec<String> = schema.columns.keys().cloned().collect();
+    fields.sort();
+    fields
 }
 
 fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
@@ -755,6 +764,10 @@ mod wasm {
     #[wasm_bindgen]
     pub fn known_fields() -> String {
         serde_json::to_string(&super::known_fields()).unwrap_or_else(|_| "[]".to_string())
+    }
+    #[wasm_bindgen]
+    pub fn language_catalog() -> String {
+        super::language_catalog_json()
     }
 }
 

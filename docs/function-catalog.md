@@ -24,8 +24,8 @@ All scalar function names are matched case-insensitively during validation and S
 | `trim` | Exact(1) | `string` | `TRIM(s)` | `TRIM(s)` | `TRIM(s)` |
 | `substring` | Exact(3) | `string` | `SUBSTRING(s, start, len)` | `substring(s, start, len)` | `SUBSTRING(s, start, len)` |
 | `replace` | Exact(3) | `string` | `REPLACE(s, old, new)` | `replaceAll(s, old, new)` | `REPLACE(s, old, new)` |
-| `split` | Exact(2) | `Arg(0)` | `STRING_SPLIT(s, delim)` | `splitByString(delim, s)` | `string_to_array(s, delim)` |
-| `array_length` | Exact(1) | `Arg(0)` | `ARRAY_LENGTH(a)` | `length(a)` | `CARDINALITY(a)` |
+| `split` | Exact(2) | `array` | `STRING_SPLIT(s, delim)` | `splitByString(delim, s)` | `string_to_array(s, delim)` |
+| `array_length` | Exact(1) | `int` | `ARRAY_LENGTH(a)` | `length(a)` | `CARDINALITY(a)` |
 | `typeof` | Exact(1) | `string` | `TYPEOF(x)` | `toTypeName(x)` | `pg_typeof(x)` |
 | `to_string` | Exact(1) | `string` | `CAST(x AS VARCHAR)` | `toString(x)` | `CAST(x AS TEXT)` |
 | `to_int` | Exact(1) | `int` | `CAST(x AS BIGINT)` | `toInt64(x)` | `CAST(x AS BIGINT)` |
@@ -34,8 +34,8 @@ All scalar function names are matched case-insensitively during validation and S
 | `round` | Range(1, 2) | `Arg(0)` | `ROUND(x[, n])` | `ROUND(x[, n])` | `ROUND(x[, n])` |
 | `floor` | Exact(1) | `Arg(0)` | `FLOOR(x)` | `FLOOR(x)` | `FLOOR(x)` |
 | `ceil` | Exact(1) | `Arg(0)` | `CEIL(x)` | `CEIL(x)` | `CEIL(x)` |
-| `log` | Exact(1) | `Arg(0)` | `LN(x)` | `log(x)` | `LN(x)` |
-| `sqrt` | Exact(1) | `Arg(0)` | `SQRT(x)` | `SQRT(x)` | `SQRT(x)` |
+| `log` | Exact(1) | `float` | `LN(x)` | `log(x)` | `LN(x)` |
+| `sqrt` | Exact(1) | `float` | `SQRT(x)` | `SQRT(x)` | `SQRT(x)` |
 <!-- END FUNCTION_CATALOG -->
 
 ### Arity and Return Type Conventions
@@ -62,8 +62,8 @@ Aggregate functions are valid inside `summarize` stages (`src/parser.rs`, `src/i
 | `p95` | — | 1 | `p95_<arg>` | `float` (nullable) | `quantile_cont(x, 0.95)` | `quantile(0.95)(x)` | `percentile_cont(0.95) WITHIN GROUP (ORDER BY x)` |
 | `p99` | — | 1 | `p99_<arg>` | `float` (nullable) | `quantile_cont(x, 0.99)` | `quantile(0.99)(x)` | `percentile_cont(0.99) WITHIN GROUP (ORDER BY x)` |
 | `percentile` | `quantile` | 2 (`expr, 0..=100`) | `percentile_<p>_<arg>` | `float` (nullable) | `quantile_cont(x, p/100)` | `quantile(p/100)(x)` | `percentile_cont(p/100) WITHIN GROUP (ORDER BY x)` |
-| `first` | — | 1 | `first_<arg>` | `<arg type>` (nullable) | `FIRST(x)` | `any(x)` | `(array_agg(x))[1]` |
-| `last` | — | 1 | `last_<arg>` | `<arg type>` (nullable) | `LAST(x)` | `anyLast(x)` | `(array_agg(x))[array_length(array_agg(x), 1)]` |
+| `first` | — | 1 | `first_<arg>` | `<arg type>` (nullable) | `FIRST(x)` | `anyRespectNulls(x)` | `(array_agg(x))[1]` |
+| `last` | — | 1 | `last_<arg>` | `<arg type>` (nullable) | `LAST(x)` | `anyLastRespectNulls(x)` | `(array_agg(x))[array_length(array_agg(x), 1)]` |
 
 ## 3. Planned Functions (Not Yet Shipped in `0.5.1`)
 

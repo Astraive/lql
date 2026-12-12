@@ -149,7 +149,7 @@ fn averages_report_target_and_input_aware_types() {
     for (target, expected_type) in [
         (Target::DuckDB, ValueType::Float),
         (Target::ClickHouse, ValueType::Float),
-        (Target::PostgreSQL, ValueType::Decimal),
+        (Target::PostgreSQL, ValueType::Float),
     ] {
         let plan = lql::render_query_with_options(
             "from events | summarize avg(status_code / status_code)",
@@ -822,6 +822,154 @@ fn strlen_returns_integer_and_supports_arithmetic_and_comparisons() {
 }
 
 #[test]
+fn clickhouse_split_guards_nullable_inputs_and_preserves_parameter_bindings() {
+    let ch_plan = render_query(
+        r#"from events | project split(error, "-")"#,
+        Target::ClickHouse,
+    )
+    .unwrap();
+    assert!(
+        ch_plan.sql.contains(
+            "if(isNull(q.`error`) OR isNull({p0:String}), emptyArrayString(), splitByString(ifNull({p1:String}, ''), ifNull(q.`error`, '')))"
+        ),
+        "unexpected ClickHouse split SQL: {}",
+        ch_plan.sql
+    );
+    assert_eq!(ch_plan.parameters.len(), 2);
+    assert_eq!(ch_plan.parameters[0].value, serde_json::json!("-"));
+    assert_eq!(ch_plan.parameters[1].value, serde_json::json!("-"));
+    assert_eq!(ch_plan.parameters[0].logical_type, ValueType::String);
+    assert_eq!(ch_plan.parameters[1].logical_type, ValueType::String);
+
+    let ch_inlined = compile_to_clickhouse(r#"from events | project split(error, "-")"#).unwrap();
+    assert!(
+        ch_inlined.contains(
+            "if(isNull(q.`error`) OR isNull('-'), emptyArrayString(), splitByString(ifNull('-', ''), ifNull(q.`error`, '')))"
+        ),
+        "unexpected inlined ClickHouse split SQL: {}",
+        ch_inlined
+    );
+
+    let duckdb = compile_to_duckdb(r#"from events | project split(error, "-")"#).unwrap();
+    assert!(duckdb.contains(r#"STRING_SPLIT(q."error", '-')"#));
+
+    let postgres = compile_to_postgres(r#"from events | project split(error, "-")"#).unwrap();
+    assert!(postgres.contains(r#"string_to_array(q."error", '-')"#));
+}
+
+#[test]
+fn split_array_length_log_and_sqrt_report_accurate_types_and_support_comparisons() {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let split_plan =
+            render_query(r#"from events | project split(service, "/")"#, target).unwrap();
+        assert_eq!(split_plan.output_schema[0].field_type, ValueType::Array);
+
+        let arr_len_plan =
+            render_query("from events | project array_length(attrs)", target).unwrap();
+        assert_eq!(arr_len_plan.output_schema[0].field_type, ValueType::Int);
+
+        let split_len_plan = render_query(
+            r#"from events | project array_length(split(service, "/"))"#,
+            target,
+        )
+        .unwrap();
+        assert_eq!(split_len_plan.output_schema[0].field_type, ValueType::Int);
+
+        render_query(
+            r#"from events | where array_length(split(service, "/")) > 1"#,
+            target,
+        )
+        .expect("array_length should be valid in numeric comparisons");
+
+        let arr_len_arith = render_query(
+            "from events | extend parts = array_length(attrs) + 1 | project parts",
+            target,
+        )
+        .unwrap();
+        assert_eq!(arr_len_arith.output_schema[0].field_type, ValueType::Int);
+
+        let log_plan = render_query("from events | project log(duration_ms)", target).unwrap();
+        assert_eq!(log_plan.output_schema[0].field_type, ValueType::Float);
+
+        let sqrt_plan = render_query("from events | project sqrt(duration_ms)", target).unwrap();
+        assert_eq!(sqrt_plan.output_schema[0].field_type, ValueType::Float);
+
+        render_query("from events | where log(duration_ms) > 1.5", target)
+            .expect("log should be valid in numeric comparisons");
+        render_query("from events | where sqrt(duration_ms) >= 2.0", target)
+            .expect("sqrt should be valid in numeric comparisons");
+
+        let sqrt_arith = render_query(
+            "from events | extend s = sqrt(duration_ms) + 1.0 | project s",
+            target,
+        )
+        .unwrap();
+        assert_eq!(sqrt_arith.output_schema[0].field_type, ValueType::Float);
+    }
+}
+
+#[test]
+fn typeof_normalizes_dialect_types_to_canonical_lql_names() {
+    let duckdb = render_query("from events | project typeof(service)", Target::DuckDB).unwrap();
+    assert_eq!(duckdb.output_schema[0].field_type, ValueType::String);
+    assert!(duckdb
+        .sql
+        .contains("CASE WHEN LOWER(TYPEOF(q.\"service\"))"));
+    assert!(duckdb.sql.contains("THEN 'array'"));
+    assert!(duckdb.sql.contains("THEN 'bool'"));
+    assert!(duckdb.sql.contains("THEN 'int'"));
+    assert!(duckdb.sql.contains("THEN 'float'"));
+    assert!(duckdb.sql.contains("THEN 'string'"));
+    assert!(duckdb.sql.contains("THEN 'timestamp'"));
+    assert!(duckdb.sql.contains("ELSE LOWER(TYPEOF(q.\"service\")) END"));
+
+    let clickhouse =
+        render_query("from events | project typeof(error)", Target::ClickHouse).unwrap();
+    assert_eq!(clickhouse.output_schema[0].field_type, ValueType::String);
+    assert!(clickhouse.sql.contains("toTypeName(q.`error`)"));
+    assert!(clickhouse.sql.contains("^Nullable\\\\((.*)\\\\)$"));
+    assert!(clickhouse.sql.contains("^LowCardinality\\\\((.*)\\\\)$"));
+    assert!(clickhouse.sql.contains("THEN 'array'"));
+    assert!(clickhouse.sql.contains("THEN 'bool'"));
+    assert!(clickhouse.sql.contains("THEN 'int'"));
+    assert!(clickhouse.sql.contains("THEN 'float'"));
+    assert!(clickhouse.sql.contains("THEN 'string'"));
+    assert!(clickhouse.sql.contains("THEN 'timestamp'"));
+    assert!(clickhouse.sql.contains("THEN 'unknown'"));
+    assert!(clickhouse.sql.contains("ELSE lower(replaceRegexpOne("));
+
+    let postgres =
+        render_query("from events | project typeof(service)", Target::PostgreSQL).unwrap();
+    assert_eq!(postgres.output_schema[0].field_type, ValueType::String);
+    assert!(postgres
+        .sql
+        .contains("LOWER(CAST(pg_typeof(q.\"service\") AS TEXT))"));
+    assert!(postgres.sql.contains("THEN 'array'"));
+    assert!(postgres.sql.contains("THEN 'bool'"));
+    assert!(postgres.sql.contains("THEN 'int'"));
+    assert!(postgres.sql.contains("THEN 'float'"));
+    assert!(postgres.sql.contains("THEN 'string'"));
+    assert!(postgres.sql.contains("THEN 'timestamp'"));
+    assert!(postgres
+        .sql
+        .contains("ELSE LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) END"));
+
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let lit_plan = render_query(r#"from events | project typeof("hello")"#, target).unwrap();
+        assert_eq!(lit_plan.output_schema[0].field_type, ValueType::String);
+        assert!(
+            !lit_plan.parameters.is_empty(),
+            "typeof with literal should bind parameters for {:?}",
+            target
+        );
+        assert!(lit_plan
+            .parameters
+            .iter()
+            .all(|p| p.value == serde_json::json!("hello")));
+    }
+}
+
+#[test]
 fn parameter_order_follows_generated_sql_text() {
     let plan = render_query(
         "from events | where timestamp >= ago(24h) | summarize p95(duration_ms) by service",
@@ -1144,20 +1292,24 @@ fn division_types_and_sql_match_backend_semantics() {
     let postgres_int_division =
         render_query("from events | project 5 / 2", Target::PostgreSQL).unwrap();
     assert!(
-        postgres_int_division.sql.contains("($1 / $2)"),
-        "PostgreSQL integer division must retain native truncating `/`: {}",
+        postgres_int_division
+            .sql
+            .contains("(CAST($1 AS DOUBLE PRECISION) / $2)"),
+        "PostgreSQL integer division must cast dividend to DOUBLE PRECISION: {}",
         postgres_int_division.sql
     );
     assert_eq!(
         postgres_int_division.output_schema[0].field_type,
-        ValueType::Int
+        ValueType::Float
     );
 
     let postgres_mixed_division =
         render_query("from events | project 5 / 2.0", Target::PostgreSQL).unwrap();
     assert!(
-        postgres_mixed_division.sql.contains("($1 / $2)"),
-        "mixed numeric division should use PostgreSQL's native floating `/`: {}",
+        postgres_mixed_division
+            .sql
+            .contains("(CAST($1 AS DOUBLE PRECISION) / $2)"),
+        "PostgreSQL mixed division must cast dividend to DOUBLE PRECISION: {}",
         postgres_mixed_division.sql
     );
     assert_eq!(
@@ -1169,6 +1321,79 @@ fn division_types_and_sql_match_backend_semantics() {
         let plan = render_query("from events | project 5 / 2", target).unwrap();
         assert_eq!(plan.output_schema[0].field_type, ValueType::Float);
         assert!(!plan.sql.contains("CAST("), "{target:?}: {}", plan.sql);
+    }
+}
+
+#[test]
+fn postgres_startswith_and_endswith_escape_wildcards() {
+    let starts = render_query(
+        r#"from events | where service startswith "api_v1%""#,
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        starts.sql.contains(r#"starts_with(q."service", $1)"#),
+        "PostgreSQL startswith must use starts_with(): {}",
+        starts.sql
+    );
+    assert!(
+        !starts.sql.contains("LIKE"),
+        "PostgreSQL startswith must not emit LIKE: {}",
+        starts.sql
+    );
+
+    let ends = render_query(
+        r#"from events | where service endswith "v1_0%!""#,
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        ends.sql.contains(
+            r#"q."service" LIKE ('%' || REPLACE(REPLACE(REPLACE($1, '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'"#
+        ),
+        "PostgreSQL endswith must escape LIKE wildcards: {}",
+        ends.sql
+    );
+}
+
+#[test]
+fn postgres_two_arg_round_casts_arguments_and_result() {
+    let pg_two_arg = render_query(
+        "from events | project round(duration_ms, 1)",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        pg_two_arg.sql.contains(
+            r#"CAST(ROUND(CAST(q."duration_ms" AS NUMERIC), CAST($1 AS INTEGER)) AS DOUBLE PRECISION)"#
+        ),
+        "PostgreSQL 2-arg round must cast to NUMERIC/INTEGER and back to DOUBLE PRECISION: {}",
+        pg_two_arg.sql
+    );
+
+    let pg_one_arg = render_query(
+        "from events | project round(duration_ms)",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        pg_one_arg.sql.contains(r#"ROUND(q."duration_ms")"#),
+        "PostgreSQL 1-arg round must remain uncast ROUND(): {}",
+        pg_one_arg.sql
+    );
+    assert!(
+        !pg_one_arg.sql.contains("NUMERIC"),
+        "PostgreSQL 1-arg round must not cast to NUMERIC: {}",
+        pg_one_arg.sql
+    );
+
+    for target in [Target::DuckDB, Target::ClickHouse] {
+        let plan = render_query("from events | project round(duration_ms, 1)", target).unwrap();
+        assert!(
+            plan.sql.contains("ROUND(") && !plan.sql.contains("NUMERIC"),
+            "{target:?} 2-arg round must remain uncast: {}",
+            plan.sql
+        );
     }
 }
 
@@ -1588,4 +1813,157 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     let shallow = "from events | where (((((1)))))";
     assert!(lql::parse_with_max_depth(shallow, 3).is_err());
     assert!(lql::parse_with_max_depth(shallow, 10).is_ok());
+}
+
+#[test]
+fn aggregate_bin_group_expression_is_aliased_across_dialects() {
+    let query = "from events | summarize cnt = count() by bin(timestamp, 5m) | sort bin asc";
+
+    let duckdb = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duckdb.sql.contains(
+            r#"SELECT time_bucket((? * INTERVAL '1 minute'), q."timestamp") AS "bin", COUNT(*) AS "cnt""#
+        ),
+        "DuckDB: {}",
+        duckdb.sql
+    );
+    assert!(duckdb.sql.contains("GROUP BY 1"), "DuckDB: {}", duckdb.sql);
+    assert!(
+        duckdb.sql.contains(r#"ORDER BY q."bin" ASC"#),
+        "DuckDB: {}",
+        duckdb.sql
+    );
+    assert_eq!(duckdb.parameters.len(), 1);
+    assert_eq!(duckdb.parameters[0].value, serde_json::json!(5));
+
+    let postgres = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        postgres.sql.contains(
+            r#"SELECT date_bin(($1 * INTERVAL '1 minute'), q."timestamp", TIMESTAMP 'epoch') AS "bin", COUNT(*) AS "cnt""#
+        ),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.contains("GROUP BY 1"),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.contains(r#"ORDER BY q."bin" ASC"#),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert_eq!(postgres.parameters.len(), 1);
+    assert_eq!(postgres.parameters[0].value, serde_json::json!(5));
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse.sql.contains(
+            "SELECT toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `bin`, COUNT(*) AS `cnt`"
+        ),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse
+            .sql
+            .contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute({p1:Int64}))"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        !clickhouse.sql.contains("GROUP BY 1"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    let group_by_segment = clickhouse
+        .sql
+        .split("GROUP BY ")
+        .nth(1)
+        .expect("ClickHouse GROUP BY clause")
+        .split(") AS q")
+        .next()
+        .expect("ClickHouse GROUP BY end");
+    assert!(
+        !group_by_segment.contains(" AS "),
+        "ClickHouse GROUP BY must not include AS alias: {group_by_segment}"
+    );
+    assert!(
+        clickhouse.sql.contains("ORDER BY q.`bin` ASC"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 2);
+    assert_eq!(clickhouse.parameters[0].value, serde_json::json!(5));
+    assert_eq!(clickhouse.parameters[1].value, serde_json::json!(5));
+}
+
+#[test]
+fn aggregate_function_group_expression_is_aliased_for_downstream_filter() {
+    let query = r#"from events | summarize count() by tolower(service) | where tolower = "api""#;
+
+    let duckdb = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duckdb
+            .sql
+            .contains(r#"SELECT LOWER(q."service") AS "tolower", COUNT(*) AS "count""#),
+        "DuckDB: {}",
+        duckdb.sql
+    );
+    assert!(duckdb.sql.contains("GROUP BY 1"), "DuckDB: {}", duckdb.sql);
+    assert!(
+        duckdb.sql.contains(r#"WHERE (q."tolower" = ?)"#),
+        "DuckDB: {}",
+        duckdb.sql
+    );
+    assert_eq!(duckdb.parameters.len(), 1);
+    assert_eq!(duckdb.parameters[0].value, serde_json::json!("api"));
+
+    let postgres = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        postgres
+            .sql
+            .contains(r#"SELECT LOWER(q."service") AS "tolower", COUNT(*) AS "count""#),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.contains("GROUP BY 1"),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.contains(r#"WHERE (q."tolower" = $1)"#),
+        "PostgreSQL: {}",
+        postgres.sql
+    );
+    assert_eq!(postgres.parameters.len(), 1);
+    assert_eq!(postgres.parameters[0].value, serde_json::json!("api"));
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse
+            .sql
+            .contains("SELECT LOWER(q.`service`) AS `tolower`, COUNT(*) AS `count`"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains("GROUP BY LOWER(q.`service`)"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        !clickhouse.sql.contains("GROUP BY LOWER(q.`service`) AS"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains("WHERE (q.`tolower` = {p0:String})"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 1);
+    assert_eq!(clickhouse.parameters[0].value, serde_json::json!("api"));
 }

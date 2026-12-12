@@ -3,7 +3,7 @@ pub mod duckdb;
 
 use crate::ast::{AggFunction, BinOp, Expr, Literal, UnaryOp};
 use crate::error::{Diagnostic, DiagnosticBundle, Span};
-use crate::escape::quote_identifier;
+use crate::escape::{quote_identifier, quote_string_literal};
 use crate::functions::{is_builtin_function, validate_function_arity};
 use crate::ir::{RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline, ValueType};
 use serde::{Deserialize, Serialize};
@@ -212,10 +212,10 @@ fn render_relation_into(
                 physical_columns,
             } => {
                 let table = quote_identifier(source, ctx.target);
-                if physical_columns
-                    .iter()
-                    .any(|mapping| mapping.logical != mapping.physical || mapping.storage == "raw")
-                {
+                if columns.is_empty() {
+                    ctx.push_str("SELECT 1 FROM ")?;
+                    ctx.push_str(&table)?;
+                } else {
                     ctx.push_str("SELECT ")?;
                     for (index, column) in columns.iter().enumerate() {
                         if index > 0 {
@@ -248,9 +248,6 @@ fn render_relation_into(
                     }
                     ctx.push_str(" FROM ")?;
                     ctx.push_str(&table)?;
-                } else {
-                    ctx.push_str("SELECT * FROM ")?;
-                    ctx.push_str(&table)?;
                 }
             }
             RelationNode::Filter { .. }
@@ -265,7 +262,9 @@ fn render_relation_into(
                 expr,
                 columns,
             } => {
-                if !input.columns().iter().any(|column| column.name == *name) {
+                if !input.columns().is_empty()
+                    && !input.columns().iter().any(|column| column.name == *name)
+                {
                     ctx.push_str("SELECT q.*, ")?;
                     render_typed_expr_into(expr, ctx, "q")?;
                     ctx.push_str(" AS ")?;
@@ -312,16 +311,21 @@ fn render_relation_into(
             RelationNode::Aggregate {
                 aggregations,
                 groups,
+                columns,
                 ..
             } => {
                 ctx.push_str("SELECT ")?;
                 let mut first = true;
-                for expr in groups {
+                for (index, expr) in groups.iter().enumerate() {
                     if !first {
                         ctx.push_str(", ")?;
                     }
                     first = false;
                     render_typed_expr_into(expr, ctx, "q")?;
+                    if let Some(column) = columns.get(index) {
+                        ctx.push_str(" AS ")?;
+                        ctx.push_quoted_ident(&column.name)?;
+                    }
                 }
                 for agg in aggregations {
                     if !first {
@@ -615,14 +619,21 @@ fn render_expr_into(
                         cur_left = next_left.as_ref();
                     }
                 }
-                for _ in 0..spine.len() {
+                for (bin_op, _) in &spine {
                     ctx.push_char('(')?;
+                    if ctx.target == Target::PostgreSQL && *bin_op == BinOp::Div {
+                        ctx.push_str("CAST(")?;
+                    }
                 }
                 render_expr_into(cur_left, None, Span::empty(0), ctx, alias)?;
                 for (bin_op, rhs) in spine.into_iter().rev() {
-                    ctx.push_char(' ')?;
-                    ctx.push_str(&bin_op.to_string())?;
-                    ctx.push_char(' ')?;
+                    if ctx.target == Target::PostgreSQL && bin_op == BinOp::Div {
+                        ctx.push_str(" AS DOUBLE PRECISION) / ")?;
+                    } else {
+                        ctx.push_char(' ')?;
+                        ctx.push_str(&bin_op.to_string())?;
+                        ctx.push_char(' ')?;
+                    }
                     render_expr_into(rhs, None, Span::empty(0), ctx, alias)?;
                     ctx.push_char(')')?;
                 }
@@ -654,7 +665,7 @@ fn render_expr_into(
                     }
                 },
                 BinOp::StartsWith => match ctx.target {
-                    Target::DuckDB => {
+                    Target::DuckDB | Target::PostgreSQL => {
                         ctx.push_str("starts_with(")?;
                         render_expr_into(left, None, Span::empty(0), ctx, alias)?;
                         ctx.push_str(", ")?;
@@ -667,12 +678,6 @@ fn render_expr_into(
                         ctx.push_str(", ")?;
                         render_expr_into(right, None, Span::empty(0), ctx, alias)?;
                         ctx.push_char(')')?;
-                    }
-                    Target::PostgreSQL => {
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
-                        ctx.push_str(" LIKE (")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
-                        ctx.push_str(" || '%')")?;
                     }
                 },
                 BinOp::EndsWith => match ctx.target {
@@ -692,9 +697,9 @@ fn render_expr_into(
                     }
                     Target::PostgreSQL => {
                         render_expr_into(left, None, Span::empty(0), ctx, alias)?;
-                        ctx.push_str(" LIKE ('%' || ")?;
+                        ctx.push_str(" LIKE ('%' || REPLACE(REPLACE(REPLACE(")?;
                         render_expr_into(right, None, Span::empty(0), ctx, alias)?;
-                        ctx.push_char(')')?;
+                        ctx.push_str(", '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'")?;
                     }
                 },
                 BinOp::Matches | BinOp::NotMatches => match ctx.target {
@@ -728,6 +733,12 @@ fn render_expr_into(
                         render_expr_into(right, None, Span::empty(0), ctx, alias)?;
                     }
                 },
+                BinOp::Div if ctx.target == Target::PostgreSQL => {
+                    ctx.push_str("CAST(")?;
+                    render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                    ctx.push_str(" AS DOUBLE PRECISION) / ")?;
+                    render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                }
                 _ => {
                     render_expr_into(left, None, Span::empty(0), ctx, alias)?;
                     ctx.push_char(' ')?;
@@ -812,14 +823,7 @@ fn render_expr_into(
                     };
                     render_args_fn_into(prefix, args, ctx, alias)
                 }
-                "typeof" => {
-                    let prefix = match ctx.target {
-                        Target::DuckDB => "TYPEOF(",
-                        Target::ClickHouse => "toTypeName(",
-                        Target::PostgreSQL => "pg_typeof(",
-                    };
-                    render_unary_fn_into(prefix, &args[0], ")", ctx, alias)
-                }
+                "typeof" => render_typeof_into(&args[0], ctx, alias),
                 "replace" => {
                     let prefix = match ctx.target {
                         Target::DuckDB | Target::PostgreSQL => "REPLACE(",
@@ -858,7 +862,17 @@ fn render_expr_into(
                     }
                 },
                 "abs" => render_unary_fn_into("ABS(", &args[0], ")", ctx, alias),
-                "round" => render_args_fn_into("ROUND(", args, ctx, alias),
+                "round" => {
+                    if ctx.target == Target::PostgreSQL && args.len() == 2 {
+                        ctx.push_str("CAST(ROUND(CAST(")?;
+                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        ctx.push_str(" AS NUMERIC), CAST(")?;
+                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        ctx.push_str(" AS INTEGER)) AS DOUBLE PRECISION)")
+                    } else {
+                        render_args_fn_into("ROUND(", args, ctx, alias)
+                    }
+                }
                 "floor" => render_unary_fn_into("FLOOR(", &args[0], ")", ctx, alias),
                 "ceil" => render_unary_fn_into("CEIL(", &args[0], ")", ctx, alias),
                 "sqrt" => render_unary_fn_into("SQRT(", &args[0], ")", ctx, alias),
@@ -898,11 +912,15 @@ fn render_expr_into(
                         ctx.push_char(')')
                     }
                     Target::ClickHouse => {
-                        ctx.push_str("splitByString(")?;
-                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
-                        ctx.push_str(", ")?;
+                        ctx.push_str("if(isNull(")?;
                         render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
-                        ctx.push_char(')')
+                        ctx.push_str(") OR isNull(")?;
+                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        ctx.push_str("), emptyArrayString(), splitByString(ifNull(")?;
+                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        ctx.push_str(", ''), ifNull(")?;
+                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        ctx.push_str(", '')))")
                     }
                     Target::PostgreSQL => {
                         ctx.push_str("string_to_array(")?;
@@ -971,6 +989,130 @@ fn render_args_fn_into(
         render_expr_into(arg, None, Span::empty(0), ctx, alias)?;
     }
     ctx.push_char(')')
+}
+
+fn render_typeof_into(
+    arg: &Expr,
+    ctx: &mut RenderContext,
+    alias: &str,
+) -> Result<(), DiagnosticBundle> {
+    let push_type_expr = |ctx: &mut RenderContext| -> Result<(), DiagnosticBundle> {
+        match ctx.target {
+            Target::DuckDB => render_unary_fn_into("LOWER(TYPEOF(", arg, "))", ctx, alias),
+            Target::ClickHouse => render_unary_fn_into(
+                "lower(replaceRegexpOne(replaceRegexpOne(toTypeName(",
+                arg,
+                "), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1'))",
+                ctx,
+                alias,
+            ),
+            Target::PostgreSQL => {
+                render_unary_fn_into("LOWER(CAST(pg_typeof(", arg, ") AS TEXT))", ctx, alias)
+            }
+        }
+    };
+
+    match ctx.target {
+        Target::DuckDB => {
+            ctx.push_str("CASE WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE '%[]' OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'array%' OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'list%' THEN 'array' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'boolean' THEN 'bool' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('float', 'double') THEN 'float' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'decimal%' THEN 'decimal' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'varchar' THEN 'string' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'timestamp%' OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'date' THEN 'timestamp' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'interval' THEN 'duration' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'json' THEN 'json' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'struct%' OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'map%' THEN 'object' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'sqlnull' THEN 'unknown' ELSE ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" END")
+        }
+        Target::ClickHouse => {
+            ctx.push_str("CASE WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'array(%' THEN 'array' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'bool' THEN 'bool' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('float32', 'float64') THEN 'float' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'decimal%' THEN 'decimal' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('string', 'uuid') OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'fixedstring%' THEN 'string' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'datetime%' OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('date', 'date32') THEN 'timestamp' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'interval%' THEN 'duration' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'json' OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'object%' THEN 'json' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'map(%' OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'tuple(%' THEN 'object' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'nothing' THEN 'unknown' ELSE ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" END")
+        }
+        Target::PostgreSQL => {
+            ctx.push_str("CASE WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE '%[]' THEN 'array' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'boolean' THEN 'bool' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('real', 'double precision') THEN 'float' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'numeric%' THEN 'decimal' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('text', 'bpchar', 'name', 'uuid') OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'character%' THEN 'string' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" LIKE 'timestamp%' OR ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'date' THEN 'timestamp' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" = 'interval' THEN 'duration' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('json', 'jsonb') THEN 'json' WHEN ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" IN ('record', 'hstore') THEN 'object' ELSE ")?;
+            push_type_expr(ctx)?;
+            ctx.push_str(" END")
+        }
+    }
 }
 
 fn is_wildcard_expr(expression: &Expr) -> bool {
@@ -1073,43 +1215,6 @@ fn clickhouse_type(ty: &ValueType) -> &'static str {
     }
 }
 
-/// Escape a string value for embedding in a single-quoted SQL literal of the
-/// given dialect. ClickHouse treats backslash as an escape character, so it
-/// requires backslashes (and control characters) to be escaped in addition to
-/// doubling/escaping the quote. DuckDB and PostgreSQL use standard SQL
-/// semantics where only the single quote is special.
-pub(crate) fn escape_string_literal(value: &str, target: Target) -> String {
-    match target {
-        Target::ClickHouse => escape_clickhouse(value, '\''),
-        Target::DuckDB | Target::PostgreSQL => value.replace('\'', "''"),
-    }
-}
-
-/// Compatibility wrapper using [`crate::ir::QueryPolicy::default()`].
-///
-/// The default policy is permissive (no field, row, or complexity limits) and
-/// this function performs no scope binding. Use
-/// [`crate::compile_with_policy`] for untrusted input. New callers should use
-/// parse -> analyze -> render.
-pub(crate) fn escape_clickhouse(value: &str, quote: char) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Compatibility wrapper. New callers should use parse -> analyze -> render.
 pub fn compile(
     pipeline: &crate::ast::Pipeline,
@@ -1139,7 +1244,8 @@ pub fn compile_with_policy(
             message: d.to_string(),
             span: d.diagnostics.first().and_then(|d| d.primary_span),
         })?;
-    let plan = render_with_limits(&typed, target, limits).map_err(|d| {
+    let optimized = crate::optimize::optimize(&typed);
+    let plan = render_with_limits(&optimized, target, limits).map_err(|d| {
         crate::error::LqlError::Compile {
             message: d.to_string(),
             span: d.diagnostics.first().and_then(|d| d.primary_span),
@@ -1159,7 +1265,7 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
                 // Use the shared, dialect-aware escaping helper so ClickHouse
                 // backslash/control-character escaping cannot drift from the
                 // renderer's own string-literal rules.
-                format!("'{}'", escape_string_literal(s, target))
+                quote_string_literal(s, target)
             }
             Value::Null => "NULL".to_string(),
             other => other.to_string(),
@@ -1221,15 +1327,44 @@ mod tests {
 
     #[test]
     fn string_literal_escaping_is_dialect_aware() {
-        assert_eq!(escape_string_literal("it's", Target::DuckDB), "it''s");
-        assert_eq!(escape_string_literal("it's", Target::PostgreSQL), "it''s");
-        assert_eq!(escape_string_literal("it's", Target::ClickHouse), "it\\'s");
-        assert_eq!(escape_string_literal("\\'", Target::ClickHouse), "\\\\\\'");
+        let inline_single = |target: Target, sql: &str, value: &str| {
+            let plan = CompiledQuery {
+                target,
+                sql: sql.to_string(),
+                parameters: vec![BoundValue {
+                    logical_type: ValueType::String,
+                    value: json!(value),
+                }],
+                output_schema: Vec::new(),
+                language_version: "0.1".to_string(),
+            };
+            inline_parameters(&plan)
+        };
+
         assert_eq!(
-            escape_string_literal("a\\nb", Target::ClickHouse),
-            "a\\\\nb"
+            inline_single(Target::DuckDB, "SELECT ?", "it's"),
+            "SELECT 'it''s'"
         );
-        assert_eq!(escape_string_literal("a\nb", Target::ClickHouse), "a\\nb");
+        assert_eq!(
+            inline_single(Target::PostgreSQL, "SELECT $1", "it's"),
+            "SELECT 'it''s'"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "it's"),
+            "SELECT 'it\\'s'"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "\\'"),
+            "SELECT '\\\\\\''"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "a\\nb"),
+            "SELECT 'a\\\\nb'"
+        );
+        assert_eq!(
+            inline_single(Target::ClickHouse, "SELECT {p0:String}", "a\nb"),
+            "SELECT 'a\\nb'"
+        );
     }
 
     #[test]

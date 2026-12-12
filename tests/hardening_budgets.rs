@@ -164,7 +164,13 @@ fn nested_between_18_fails_fast_with_type_error() {
 #[test]
 fn many_extend_stages_500_compiles_in_linear_time_and_bounded_memory() {
     let stages = (0..500)
-        .map(|i| format!("extend c{i} = {i}"))
+        .map(|i| {
+            if i == 0 {
+                "extend c0 = 0".to_string()
+            } else {
+                format!("extend c{i} = c{} + 1", i - 1)
+            }
+        })
         .collect::<Vec<_>>()
         .join(" | ");
     let query = format!("from events | {stages} | project c0, c499");

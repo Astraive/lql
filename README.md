@@ -74,12 +74,13 @@ Additional connection flags for `query`, `connect`, and `shell`: `--endpoint`, `
 
 ## WASM exports
 
-When compiled for `wasm32-unknown-unknown` (`wasm-pack build . --target web --release`), `src/lib.rs` exports four `wasm_bindgen` functions for browser editor integration (never server authorization):
+When compiled for `wasm32-unknown-unknown` (`wasm-pack build . --target web --release`), `src/lib.rs` exports five `wasm_bindgen` functions for browser editor integration (never server authorization):
 
 - `compile_to_duckdb(input: &str) -> Result<String, JsValue>` — returns DuckDB SQL with parameters inlined (trusted-tooling-only), or an error message string.
 - `compile_to_clickhouse(input: &str) -> Result<String, JsValue>` — returns ClickHouse SQL with parameters inlined (trusted-tooling-only), or an error message string.
 - `validate(input: &str) -> Result<String, JsValue>` — returns `"{}"` when valid, or a JSON array string of structured `Diagnostic` objects on failure.
 - `known_fields() -> String` — returns a JSON array string of known field names from the default `loza-v1` schema (fallback `"[]"`).
+- `language_catalog() -> String` — returns a JSON string describing the canonical LQL language catalog (keywords, operators, scalar functions, aggregates, and grammar metadata).
 
 PostgreSQL compilation is supported via the Rust library (`Target::PostgreSQL`, `render_query`, `compile_to_postgres`) and the JSON-RPC `compile` / `check` methods.
 

@@ -1,0 +1,70 @@
+{
+  "contract_version": "1.0",
+  "doc_path": "docs/dialect-contract-v1.md",
+  "description": "Machine-readable dialect-difference contract and auditable known-failure manifest for LQL conformance v1",
+  "dialect_differences": [
+    {
+      "id": "typeof_labels",
+      "summary": "typeof() normalizes engine-native type names (TYPEOF / toTypeName / pg_typeof) to canonical LQL type labels across DuckDB, ClickHouse, and PostgreSQL.",
+      "validation_mode": "per_engine_expected",
+      "per_engine_expected": {
+        "duckdb": {
+          "columns": ["t_str", "t_int"],
+          "rows": [["string", "int"]]
+        },
+        "clickhouse": {
+          "columns": ["t_str", "t_int"],
+          "rows": [["string", "int"]]
+        },
+        "postgresql": {
+          "columns": ["t_str", "t_int"],
+          "rows": [["string", "int"]]
+        }
+      }
+    },
+    {
+      "id": "integer_division",
+      "summary": "The `/` operator performs floating-point division across DuckDB, ClickHouse, and PostgreSQL (2.5), casting operands to double precision on PostgreSQL.",
+      "validation_mode": "per_engine_expected",
+      "per_engine_expected": {
+        "duckdb": {
+          "columns": ["ratio"],
+          "rows": [[2.5]]
+        },
+        "clickhouse": {
+          "columns": ["ratio"],
+          "rows": [[2.5]]
+        },
+        "postgresql": {
+          "columns": ["ratio"],
+          "rows": [[2.5]]
+        }
+      }
+    },
+    {
+      "id": "null_sort_order",
+      "summary": "Default NULL placement in ORDER BY ASC differs across engines when NULLS FIRST/LAST is unspecified: DuckDB/PostgreSQL place NULLs last in ASC, ClickHouse places NULLs last in ASC by default (configurable via nulls_direction).",
+      "validation_mode": "unordered_rows_when_nullable_sort"
+    },
+    {
+      "id": "clickhouse_json_extract_null_as_empty",
+      "summary": "ClickHouse JSONExtractString returns empty string '' rather than SQL NULL when a JSON property is missing or JSON null, whereas DuckDB json_extract_string and PostgreSQL jsonb ->> return SQL NULL.",
+      "validation_mode": "per_engine_expected",
+      "per_engine_expected": {
+        "duckdb": {
+          "columns": ["event_id", "message"],
+          "rows": [["evt-05", ""], ["evt-09", null]]
+        },
+        "clickhouse": {
+          "columns": ["event_id", "message"],
+          "rows": [["evt-05", ""], ["evt-09", ""]]
+        },
+        "postgresql": {
+          "columns": ["event_id", "message"],
+          "rows": [["evt-05", ""], ["evt-09", null]]
+        }
+      }
+    }
+  ],
+  "known_failures": []
+}

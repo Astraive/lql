@@ -116,32 +116,32 @@ fn nested_and_typed_raw_json_fields_render_golden_sql_across_targets() {
     )
     .unwrap();
     assert!(duckdb.sql.contains(
-        r#"json_extract_string("raw", '$.deployment.environment') AS "deployment.environment""#
+        r#"json_extract_string("events"."raw", '$.deployment.environment') AS "deployment.environment""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CAST(json_extract("raw", '$.delivery_attempts') AS BIGINT) AS "delivery_attempts""#
+        r#"CAST(json_extract("events"."raw", '$.delivery_attempts') AS BIGINT) AS "delivery_attempts""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CAST(json_extract("raw", '$.latency.p99_ms') AS DOUBLE) AS "latency.p99_ms""#
+        r#"CAST(json_extract("events"."raw", '$.latency.p99_ms') AS DOUBLE) AS "latency.p99_ms""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CAST(json_extract("raw", '$.billing.amount') AS DECIMAL(38, 10)) AS "billing.amount""#
+        r#"CAST(json_extract("events"."raw", '$.billing.amount') AS DECIMAL(38, 10)) AS "billing.amount""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CAST(json_extract("raw", '$.error.retriable') AS BOOLEAN) AS "error.retriable""#
+        r#"CAST(json_extract("events"."raw", '$.error.retriable') AS BOOLEAN) AS "error.retriable""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CAST(json_extract_string("events"."raw", '$.meta.ingested_at') AS TIMESTAMP) AS "meta.ingested_at""#
     ));
     assert!(duckdb
         .sql
-        .contains(r#"CAST(json_extract_string("raw", '$.meta.ingested_at') AS TIMESTAMP) AS "meta.ingested_at""#));
+        .contains(r#"json_extract("events"."raw", '$.attrs') AS "attrs""#));
     assert!(duckdb
         .sql
-        .contains(r#"json_extract("raw", '$.attrs') AS "attrs""#));
+        .contains(r#"json_extract("events"."raw", '$.checkpoints') AS "checkpoints""#));
     assert!(duckdb
         .sql
-        .contains(r#"json_extract("raw", '$.checkpoints') AS "checkpoints""#));
-    assert!(duckdb
-        .sql
-        .contains(r#"json_extract("raw", '$.source.sdk') AS "source.sdk""#));
+        .contains(r#"json_extract("events"."raw", '$.source.sdk') AS "source.sdk""#));
 
     let clickhouse = render_query_with_options(
         r#"from events | where deployment.environment = "prod" and delivery_attempts >= 2 | project deployment.environment, delivery_attempts, latency.p99_ms, billing.amount, error.retriable, meta.ingested_at, attrs, checkpoints, source.sdk"#,
@@ -153,32 +153,32 @@ fn nested_and_typed_raw_json_fields_render_golden_sql_across_targets() {
     )
     .unwrap();
     assert!(clickhouse.sql.contains(
-        "JSONExtractString(`raw`, 'deployment', 'environment') AS `deployment.environment`"
+        "JSONExtractString(`events`.`raw`, 'deployment', 'environment') AS `deployment.environment`"
     ));
     assert!(clickhouse.sql.contains(
-        "JSONExtract(`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
+        "JSONExtract(`events`.`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
     ));
     assert!(clickhouse.sql.contains(
-        "JSONExtract(`raw`, 'latency', 'p99_ms', 'Nullable(Float64)') AS `latency.p99_ms`"
+        "JSONExtract(`events`.`raw`, 'latency', 'p99_ms', 'Nullable(Float64)') AS `latency.p99_ms`"
     ));
     assert!(clickhouse.sql.contains(
-        "JSONExtract(`raw`, 'billing', 'amount', 'Nullable(Float64)') AS `billing.amount`"
+        "JSONExtract(`events`.`raw`, 'billing', 'amount', 'Nullable(Float64)') AS `billing.amount`"
     ));
     assert!(clickhouse.sql.contains(
-        "JSONExtract(`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
+        "JSONExtract(`events`.`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
     ));
     assert!(clickhouse.sql.contains(
-        "parseDateTime64BestEffortOrNull(JSONExtractString(`raw`, 'meta', 'ingested_at'), 3) AS `meta.ingested_at`"
+        "parseDateTime64BestEffortOrNull(JSONExtractString(`events`.`raw`, 'meta', 'ingested_at'), 3) AS `meta.ingested_at`"
     ));
     assert!(clickhouse
         .sql
-        .contains("JSONExtractRaw(`raw`, 'attrs') AS `attrs`"));
+        .contains("JSONExtractRaw(`events`.`raw`, 'attrs') AS `attrs`"));
     assert!(clickhouse
         .sql
-        .contains("JSONExtractRaw(`raw`, 'checkpoints') AS `checkpoints`"));
+        .contains("JSONExtractRaw(`events`.`raw`, 'checkpoints') AS `checkpoints`"));
     assert!(clickhouse
         .sql
-        .contains("JSONExtractRaw(`raw`, 'source', 'sdk') AS `source.sdk`"));
+        .contains("JSONExtractRaw(`events`.`raw`, 'source', 'sdk') AS `source.sdk`"));
 
     let postgres = render_query_with_options(
         r#"from events | where deployment.environment = "prod" and delivery_attempts >= 2 | project deployment.environment, delivery_attempts, latency.p99_ms, billing.amount, error.retriable, meta.ingested_at, attrs, checkpoints, source.sdk"#,
@@ -190,32 +190,32 @@ fn nested_and_typed_raw_json_fields_render_golden_sql_across_targets() {
     )
     .unwrap();
     assert!(postgres.sql.contains(
-        r#"("raw"::jsonb -> 'deployment' ->> 'environment') AS "deployment.environment""#
+        r#"("events"."raw"::jsonb -> 'deployment' ->> 'environment') AS "deployment.environment""#
     ));
-    assert!(postgres
-        .sql
-        .contains(r#"(("raw"::jsonb ->> 'delivery_attempts')::bigint) AS "delivery_attempts""#));
     assert!(postgres.sql.contains(
-        r#"(("raw"::jsonb -> 'latency' ->> 'p99_ms')::double precision) AS "latency.p99_ms""#
+        r#"(("events"."raw"::jsonb ->> 'delivery_attempts')::bigint) AS "delivery_attempts""#
     ));
-    assert!(postgres
-        .sql
-        .contains(r#"(("raw"::jsonb -> 'billing' ->> 'amount')::numeric) AS "billing.amount""#));
-    assert!(postgres
-        .sql
-        .contains(r#"(("raw"::jsonb -> 'error' ->> 'retriable')::boolean) AS "error.retriable""#));
     assert!(postgres.sql.contains(
-        r#"(("raw"::jsonb -> 'meta' ->> 'ingested_at')::timestamptz) AS "meta.ingested_at""#
+        r#"(("events"."raw"::jsonb -> 'latency' ->> 'p99_ms')::double precision) AS "latency.p99_ms""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"(("events"."raw"::jsonb -> 'billing' ->> 'amount')::numeric) AS "billing.amount""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"(("events"."raw"::jsonb -> 'error' ->> 'retriable')::boolean) AS "error.retriable""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"(("events"."raw"::jsonb -> 'meta' ->> 'ingested_at')::timestamptz) AS "meta.ingested_at""#
     ));
     assert!(postgres
         .sql
-        .contains(r#"("raw"::jsonb -> 'attrs') AS "attrs""#));
+        .contains(r#"("events"."raw"::jsonb -> 'attrs') AS "attrs""#));
     assert!(postgres
         .sql
-        .contains(r#"("raw"::jsonb -> 'checkpoints') AS "checkpoints""#));
+        .contains(r#"("events"."raw"::jsonb -> 'checkpoints') AS "checkpoints""#));
     assert!(postgres
         .sql
-        .contains(r#"("raw"::jsonb -> 'source' -> 'sdk') AS "source.sdk""#));
+        .contains(r#"("events"."raw"::jsonb -> 'source' -> 'sdk') AS "source.sdk""#));
 }
 
 // ── Requirement 3: Aggregate group aliases & ClickHouse parameter dedup ─────

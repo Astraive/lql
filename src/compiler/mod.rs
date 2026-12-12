@@ -508,11 +508,7 @@ fn render_expr(
                         format!("SUBSTRING({}, {}, {})", values[0], values[1], values[2])
                     }
                 },
-                "typeof" => match ctx.target {
-                    Target::DuckDB => format!("TYPEOF({})", values[0]),
-                    Target::ClickHouse => format!("toTypeName({})", values[0]),
-                    Target::PostgreSQL => format!("pg_typeof({})", values[0]),
-                },
+                "typeof" => render_typeof(&values[0], ctx.target),
                 "replace" => match ctx.target {
                     Target::DuckDB => {
                         format!("REPLACE({}, {}, {})", values[0], values[1], values[2])
@@ -560,7 +556,10 @@ fn render_expr(
                 },
                 "split" => match ctx.target {
                     Target::DuckDB => format!("STRING_SPLIT({}, {})", values[0], values[1]),
-                    Target::ClickHouse => format!("splitByString({}, {})", values[1], values[0]),
+                    Target::ClickHouse => format!(
+                        "if(isNull({}) OR isNull({}), emptyArrayString(), splitByString(ifNull({}, ''), ifNull({}, '')))",
+                        values[0], values[1], values[1], values[0]
+                    ),
                     Target::PostgreSQL => format!("string_to_array({}, {})", values[0], values[1]),
                 },
                 "bin" => match ctx.target {
@@ -580,6 +579,66 @@ fn render_expr(
                     )));
                 }
             })
+        }
+    }
+}
+
+fn render_typeof(expr: &str, target: Target) -> String {
+    match target {
+        Target::DuckDB => {
+            let t = format!("LOWER(TYPEOF({expr}))");
+            format!(
+                "CASE \
+                 WHEN {t} LIKE '%[]' OR {t} LIKE 'array%' OR {t} LIKE 'list%' THEN 'array' \
+                 WHEN {t} = 'boolean' THEN 'bool' \
+                 WHEN {t} IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' \
+                 WHEN {t} IN ('float', 'double') THEN 'float' \
+                 WHEN {t} LIKE 'decimal%' THEN 'decimal' \
+                 WHEN {t} = 'varchar' THEN 'string' \
+                 WHEN {t} LIKE 'timestamp%' OR {t} = 'date' THEN 'timestamp' \
+                 WHEN {t} = 'interval' THEN 'duration' \
+                 WHEN {t} = 'json' THEN 'json' \
+                 WHEN {t} LIKE 'struct%' OR {t} LIKE 'map%' THEN 'object' \
+                 WHEN {t} = 'sqlnull' THEN 'unknown' \
+                 ELSE {t} END"
+            )
+        }
+        Target::ClickHouse => {
+            let t = format!(
+                "lower(replaceRegexpOne(replaceRegexpOne(toTypeName({expr}), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1'))"
+            );
+            format!(
+                "CASE \
+                 WHEN {t} LIKE 'array(%' THEN 'array' \
+                 WHEN {t} = 'bool' THEN 'bool' \
+                 WHEN {t} IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' \
+                 WHEN {t} IN ('float32', 'float64') THEN 'float' \
+                 WHEN {t} LIKE 'decimal%' THEN 'decimal' \
+                 WHEN {t} IN ('string', 'uuid') OR {t} LIKE 'fixedstring%' THEN 'string' \
+                 WHEN {t} LIKE 'datetime%' OR {t} IN ('date', 'date32') THEN 'timestamp' \
+                 WHEN {t} LIKE 'interval%' THEN 'duration' \
+                 WHEN {t} = 'json' OR {t} LIKE 'object%' THEN 'json' \
+                 WHEN {t} LIKE 'map(%' OR {t} LIKE 'tuple(%' THEN 'object' \
+                 WHEN {t} = 'nothing' THEN 'unknown' \
+                 ELSE {t} END"
+            )
+        }
+        Target::PostgreSQL => {
+            let t = format!("LOWER(CAST(pg_typeof({expr}) AS TEXT))");
+            format!(
+                "CASE \
+                 WHEN {t} LIKE '%[]' THEN 'array' \
+                 WHEN {t} = 'boolean' THEN 'bool' \
+                 WHEN {t} IN ('smallint', 'integer', 'bigint') THEN 'int' \
+                 WHEN {t} IN ('real', 'double precision') THEN 'float' \
+                 WHEN {t} LIKE 'numeric%' THEN 'decimal' \
+                 WHEN {t} IN ('text', 'bpchar', 'name', 'uuid') OR {t} LIKE 'character%' THEN 'string' \
+                 WHEN {t} LIKE 'timestamp%' OR {t} = 'date' THEN 'timestamp' \
+                 WHEN {t} = 'interval' THEN 'duration' \
+                 WHEN {t} IN ('json', 'jsonb') THEN 'json' \
+                 WHEN {t} IN ('record', 'hstore') THEN 'object' \
+                 ELSE {t} END"
+            )
         }
     }
 }

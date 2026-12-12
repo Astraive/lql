@@ -121,7 +121,7 @@ fn render_relation(
             Ok(format!(
                 "SELECT * FROM ({}) AS q WHERE {}",
                 inner,
-                render_expr(predicate, ctx, "q")?
+                render_expr(predicate, ctx, "q", input.columns())?
             ))
         }
         RelationNode::Extend {
@@ -131,12 +131,12 @@ fn render_relation(
             columns,
         } => {
             let inner = render_relation(input, ctx)?;
+            let input_columns = input.columns();
             let is_wildcard_projection = input.preserves_wildcard_output();
-            if is_wildcard_projection && !input.columns().iter().any(|column| column.name == *name)
-            {
+            if is_wildcard_projection && !input_columns.iter().any(|column| column.name == *name) {
                 return Ok(format!(
                     "SELECT q.*, {} AS {} FROM ({}) AS q",
-                    render_expr(expr, ctx, "q")?,
+                    render_expr(expr, ctx, "q", input_columns)?,
                     quote_identifier(name, ctx.target),
                     inner
                 ));
@@ -145,7 +145,7 @@ fn render_relation(
                 .iter()
                 .map(|column| {
                     let value = if column.name == *name {
-                        render_expr(expr, ctx, "q")?
+                        render_expr(expr, ctx, "q", input_columns)?
                     } else {
                         format!("q.{}", quote_identifier(&column.name, ctx.target))
                     };
@@ -167,9 +167,9 @@ fn render_relation(
             expressions,
             columns,
         } => {
-            let input_column_count = input.columns().len();
+            let input_columns = input.columns();
             let inner = render_relation(input, ctx)?;
-            let values = render_projection_values(expressions, input_column_count, columns, ctx)?;
+            let values = render_projection_values(expressions, input_columns, columns, ctx)?;
             Ok(format!(
                 "SELECT {} FROM ({}) AS q",
                 values.join(", "),
@@ -181,9 +181,9 @@ fn render_relation(
             expressions,
             columns,
         } => {
-            let input_column_count = input.columns().len();
+            let input_columns = input.columns();
             let inner = render_relation(input, ctx)?;
-            let values = render_projection_values(expressions, input_column_count, columns, ctx)?;
+            let values = render_projection_values(expressions, input_columns, columns, ctx)?;
             Ok(format!(
                 "SELECT DISTINCT {} FROM ({}) AS q",
                 values.join(", "),
@@ -194,23 +194,43 @@ fn render_relation(
             input,
             aggregations,
             groups,
-            ..
+            columns,
         } => {
             let inner = render_relation(input, ctx)?;
-            let mut values = groups
+            let input_columns = input.columns();
+            let group_exprs = groups
                 .iter()
-                .map(|expr| render_expr(expr, ctx, "q"))
+                .map(|expr| render_expr(expr, ctx, "q", input_columns))
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut values = group_exprs
+                .iter()
+                .enumerate()
+                .map(|(index, rendered)| {
+                    if groups
+                        .get(index)
+                        .is_some_and(|group| needs_group_alias(&group.expr))
+                    {
+                        if let Some(column) = columns.get(index) {
+                            return format!(
+                                "{} AS {}",
+                                rendered,
+                                quote_identifier(&column.name, ctx.target)
+                            );
+                        }
+                    }
+                    rendered.clone()
+                })
+                .collect::<Vec<_>>();
             values.extend(
                 aggregations
                     .iter()
-                    .map(|agg| render_aggregate(agg, ctx, "q"))
+                    .map(|agg| render_aggregate(agg, ctx, "q", input_columns))
                     .collect::<Result<Vec<_>, _>>()?,
             );
             let mut sql = format!("SELECT {} FROM ({}) AS q", values.join(", "), inner);
             if !groups.is_empty() {
                 let group_values = match ctx.target {
-                    Target::ClickHouse => values[..groups.len()].to_vec(),
+                    Target::ClickHouse => group_exprs,
                     Target::DuckDB | Target::PostgreSQL => (1..=groups.len())
                         .map(|ordinal| ordinal.to_string())
                         .collect(),
@@ -221,9 +241,16 @@ fn render_relation(
         }
         RelationNode::Sort { input, keys, .. } => {
             let inner = render_relation(input, ctx)?;
+            let input_columns = input.columns();
             let values = keys
                 .iter()
-                .map(|(expr, order)| Ok(format!("{} {}", render_expr(expr, ctx, "q")?, order)))
+                .map(|(expr, order)| {
+                    Ok(format!(
+                        "{} {}",
+                        render_expr(expr, ctx, "q", input_columns)?,
+                        order
+                    ))
+                })
                 .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
             Ok(format!(
                 "SELECT * FROM ({}) AS q ORDER BY {}",
@@ -279,11 +306,12 @@ fn render_aggregate(
     agg: &TypedAggregation,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<String, DiagnosticBundle> {
     let arg = agg
         .arg
         .as_ref()
-        .map(|e| render_expr(e, ctx, alias))
+        .map(|e| render_expr(e, ctx, alias, input_columns))
         .transpose()?;
     let function = match (&agg.function, arg) {
         (AggFunction::Count, None) => "COUNT(*)".to_string(),
@@ -344,23 +372,97 @@ fn render_aggregate(
     ))
 }
 
+fn needs_group_alias(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(name) => name.starts_with("attrs."),
+        Expr::Alias { expr, .. } => needs_group_alias(expr),
+        _ => false,
+    }
+}
+
+fn render_attrs_column(
+    name: &str,
+    alias: &str,
+    target: Target,
+    span: Span,
+) -> Result<String, DiagnosticBundle> {
+    let path = name.strip_prefix("attrs.").unwrap_or("");
+    let segments: Vec<&str> = path.split('.').collect();
+    if path.is_empty()
+        || !crate::escape::is_safe_schema_name(path)
+        || segments
+            .iter()
+            .any(|segment| segment.is_empty() || !crate::escape::is_safe_schema_name(segment))
+    {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL102",
+            format!("invalid attrs field path '{name}'"),
+            Some(span),
+        )));
+    }
+    let attrs_col = format!("{}.{}", alias, quote_identifier("attrs", target));
+    Ok(match target {
+        Target::DuckDB => {
+            let escaped_path = segments
+                .iter()
+                .map(|segment| crate::escape::escape_string_literal(segment, target))
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("json_extract_string({attrs_col}, '$.{escaped_path}')")
+        }
+        Target::ClickHouse => {
+            let keys = segments
+                .iter()
+                .map(|segment| {
+                    format!(
+                        "'{}'",
+                        crate::escape::escape_string_literal(segment, target)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("JSONExtractString({attrs_col}, {keys})")
+        }
+        Target::PostgreSQL => {
+            let keys = segments
+                .iter()
+                .map(|segment| {
+                    format!(
+                        "'{}'",
+                        crate::escape::escape_string_literal(segment, target)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({attrs_col}::jsonb #>> ARRAY[{keys}])")
+        }
+    })
+}
+
 fn render_expr(
     expr: &TypedExpr,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<String, DiagnosticBundle> {
     match &expr.expr {
-        Expr::Alias { expr, .. } => render_expr(&typed_child(expr), ctx, alias),
-        Expr::Column(name) => Ok(if name == "*" {
-            "*".to_string()
-        } else {
-            format!("{}.{}", alias, quote_identifier(name, ctx.target))
-        }),
+        Expr::Alias { expr, .. } => render_expr(&typed_child(expr), ctx, alias, input_columns),
+        Expr::Column(name) => {
+            if name == "*" {
+                Ok("*".to_string())
+            } else if name.starts_with("attrs.")
+                && !input_columns.iter().any(|column| column.name == *name)
+            {
+                render_attrs_column(name, alias, ctx.target, expr.span)
+            } else {
+                Ok(format!("{}.{}", alias, quote_identifier(name, ctx.target)))
+            }
+        }
         Expr::Parameter(_) => Ok(bind(ctx, ValueType::Dynamic, Value::Null)),
         Expr::Literal(lit) => Ok(render_literal(lit, &expr.field_type, ctx)),
         Expr::Wildcard => Ok("*".to_string()),
         Expr::UnaryOp { op, expr: inner } => {
-            let value = render_expr(&typed_child(inner), ctx, alias)?;
+            let value = render_expr(&typed_child(inner), ctx, alias, input_columns)?;
             Ok(match op {
                 UnaryOp::Not => format!("NOT ({})", value),
                 UnaryOp::Neg => format!("-({})", value),
@@ -369,15 +471,15 @@ fn render_expr(
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
                 let value = if is_null_expr(left) { right } else { left };
-                let rendered = render_expr(&typed_child(value), ctx, alias)?;
+                let rendered = render_expr(&typed_child(value), ctx, alias, input_columns)?;
                 return Ok(format!(
                     "({} IS {}NULL)",
                     rendered,
                     if matches!(op, BinOp::Neq) { "NOT " } else { "" }
                 ));
             }
-            let left_value = render_expr(&typed_child(left), ctx, alias)?;
-            let right_value = render_expr(&typed_child(right), ctx, alias)?;
+            let left_value = render_expr(&typed_child(left), ctx, alias, input_columns)?;
+            let right_value = render_expr(&typed_child(right), ctx, alias, input_columns)?;
             let rendered = match op {
                 BinOp::Contains | BinOp::Has => match ctx.target {
                     Target::DuckDB => format!("contains({}, {})", left_value, right_value),
@@ -437,10 +539,10 @@ fn render_expr(
             values,
             negated,
         } => {
-            let left = render_expr(&typed_child(value), ctx, alias)?;
+            let left = render_expr(&typed_child(value), ctx, alias, input_columns)?;
             let values = values
                 .iter()
-                .map(|v| render_expr(&typed_child(v), ctx, alias))
+                .map(|v| render_expr(&typed_child(v), ctx, alias, input_columns))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(format!(
                 "{} {}IN ({})",
@@ -455,9 +557,9 @@ fn render_expr(
             high,
             negated,
         } => {
-            let value = render_expr(&typed_child(value), ctx, alias)?;
-            let low = render_expr(&typed_child(low), ctx, alias)?;
-            let high = render_expr(&typed_child(high), ctx, alias)?;
+            let value = render_expr(&typed_child(value), ctx, alias, input_columns)?;
+            let low = render_expr(&typed_child(low), ctx, alias, input_columns)?;
+            let high = render_expr(&typed_child(high), ctx, alias, input_columns)?;
             Ok(format!(
                 "{}({} >= {} AND {} <= {})",
                 if *negated { "NOT " } else { "" },
@@ -485,7 +587,7 @@ fn render_expr(
             }
             let values = args
                 .iter()
-                .map(|a| render_expr(&typed_child(a), ctx, alias))
+                .map(|a| render_expr(&typed_child(a), ctx, alias, input_columns))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(match lower.as_str() {
                 "if" => format!(
@@ -590,14 +692,15 @@ fn is_wildcard_expr(expression: &Expr) -> bool {
 
 fn render_projection_values(
     expressions: &[TypedExpr],
-    input_column_count: usize,
+    input_columns: &[TypedColumn],
     columns: &[TypedColumn],
     ctx: &mut RenderContext,
 ) -> Result<Vec<String>, DiagnosticBundle> {
+    let input_column_count = input_columns.len();
     let mut values = Vec::with_capacity(expressions.len());
     let mut column_index = 0usize;
     for expression in expressions {
-        let rendered = render_expr(expression, ctx, "q")?;
+        let rendered = render_expr(expression, ctx, "q", input_columns)?;
         if is_wildcard_expr(&expression.expr) {
             values.push(rendered);
             column_index = column_index.saturating_add(input_column_count);
@@ -944,5 +1047,94 @@ mod tests {
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
         assert!(sql.contains("json_extract_string(\"raw\", '$.raw') AS \"raw\""));
+    }
+
+    #[test]
+    fn attrs_paths_compile_to_dialect_json_extraction() {
+        let query = r#"from events | where attrs.region = "us-east" and attrs.http.host = "api.loza.dev" | summarize count() by attrs.http.host | sort attrs.http.host asc"#;
+        let pipeline = crate::parse(query).unwrap();
+
+        // DuckDB
+        let mut duckdb_opts = crate::ir::AnalysisOptions::duckdb();
+        duckdb_opts.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
+        let duckdb_typed = crate::ir::analyze(&pipeline, &duckdb_opts).unwrap();
+        let duckdb_sql = render(&duckdb_typed, Target::DuckDB).unwrap().sql;
+        assert!(
+            duckdb_sql.contains("json_extract_string(q.\"attrs\", '$.region')"),
+            "unexpected DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql.contains("json_extract_string(q.\"attrs\", '$.http.host')"),
+            "unexpected DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql
+                .contains("json_extract_string(q.\"attrs\", '$.http.host') AS \"attrs.http.host\""),
+            "expected aliased attrs group in DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql.contains("ORDER BY q.\"attrs.http.host\" ASC"),
+            "expected post-aggregate sort to reference materialized alias in DuckDB SQL: {duckdb_sql}"
+        );
+
+        // ClickHouse
+        let mut ch_opts = crate::ir::AnalysisOptions::clickhouse();
+        ch_opts.schema = crate::schema::Schema::loza_v1(Target::ClickHouse);
+        let ch_typed = crate::ir::analyze(&pipeline, &ch_opts).unwrap();
+        let ch_sql = render(&ch_typed, Target::ClickHouse).unwrap().sql;
+        assert!(
+            ch_sql.contains("JSONExtractString(q.`attrs`, 'region')"),
+            "unexpected ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("JSONExtractString(q.`attrs`, 'http', 'host')"),
+            "unexpected ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("JSONExtractString(q.`attrs`, 'http', 'host') AS `attrs.http.host`"),
+            "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("GROUP BY JSONExtractString(q.`attrs`, 'http', 'host')"),
+            "expected unaliased GROUP BY expression in ClickHouse SQL: {ch_sql}"
+        );
+
+        // PostgreSQL
+        let mut pg_opts = crate::ir::AnalysisOptions::postgres();
+        pg_opts.schema = crate::schema::Schema::loza_v1(Target::PostgreSQL);
+        let pg_typed = crate::ir::analyze(&pipeline, &pg_opts).unwrap();
+        let pg_sql = render(&pg_typed, Target::PostgreSQL).unwrap().sql;
+        assert!(
+            pg_sql.contains("(q.\"attrs\"::jsonb #>> ARRAY['region'])"),
+            "unexpected PostgreSQL SQL: {pg_sql}"
+        );
+        assert!(
+            pg_sql.contains("(q.\"attrs\"::jsonb #>> ARRAY['http', 'host'])"),
+            "unexpected PostgreSQL SQL: {pg_sql}"
+        );
+        assert!(
+            pg_sql
+                .contains("(q.\"attrs\"::jsonb #>> ARRAY['http', 'host']) AS \"attrs.http.host\""),
+            "expected aliased attrs group in PostgreSQL SQL: {pg_sql}"
+        );
+    }
+
+    #[test]
+    fn attrs_reference_returns_lql102_after_summarize_or_project_drops_attrs() {
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
+
+        let after_summarize = crate::parse(
+            r#"from events | summarize count() by service | where attrs.region = "us-east""#,
+        )
+        .unwrap();
+        let err = crate::ir::analyze(&after_summarize, &options).unwrap_err();
+        assert_eq!(err.diagnostics[0].code, "LQL102");
+
+        let after_project =
+            crate::parse(r#"from events | project service, level | where attrs.http.host = "api""#)
+                .unwrap();
+        let err = crate::ir::analyze(&after_project, &options).unwrap_err();
+        assert_eq!(err.diagnostics[0].code, "LQL102");
     }
 }

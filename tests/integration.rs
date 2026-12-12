@@ -403,6 +403,7 @@ fn extend_after_filtered_mixed_wildcard_preserves_duplicate_columns() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn extend_rejects_replacement_with_duplicate_output_columns() {
     let error = lql::render_query_with_options(
         r#"from events | project *, service | extend region = "west""#,
@@ -686,6 +687,7 @@ fn clickhouse_string_literals_escape_backslashes() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn clickhouse_compiler_literal_escapes_backslashes() {
     // Exercises compiler::clickhouse::compile directly (the location named in the
     // finding), alongside the public compile_to_clickhouse path above.

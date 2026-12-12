@@ -997,9 +997,14 @@ fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
                     {
                         NeededColumns::All
                     } else {
+                        let must_preserve_extend =
+                            !crate::optimize::is_safe_to_eliminate(&expr.expr);
                         let mut kept: Vec<TypedColumn> = columns
                             .iter()
-                            .filter(|column| set.contains(&column.name))
+                            .filter(|column| {
+                                set.contains(&column.name)
+                                    || (must_preserve_extend && column.name == *name)
+                            })
                             .cloned()
                             .collect();
                         if kept.is_empty() {
@@ -1012,7 +1017,7 @@ fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
                         }
                         *columns = kept;
                         let needs_extended = set.remove(name.as_str());
-                        if needs_extended {
+                        if needs_extended || must_preserve_extend {
                             collect_expr_columns(&expr.expr, &mut set);
                         }
                         NeededColumns::Subset(set)

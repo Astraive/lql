@@ -996,7 +996,7 @@ fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
                         }
                         *columns = kept;
                         let needs_extended = set.remove(name.as_str());
-                        if needs_extended {
+                        if needs_extended || !crate::optimize::is_safe_to_eliminate(&expr.expr) {
                             collect_expr_columns(&expr.expr, &mut set);
                         }
                         NeededColumns::Subset(set)

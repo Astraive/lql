@@ -390,7 +390,7 @@ fn postgres_startswith_and_endswith_handle_like_wildcards_safely() {
     let pg_ends = render_query(ends_query, Target::PostgreSQL).unwrap();
     assert!(
         pg_ends.sql.contains(
-            r#"q."service" LIKE ('%' || replace(replace(replace($1, '\', '\\'), '%', '\%'), '_', '\_')) ESCAPE '\'"#
+            r#"q."service" LIKE ('%' || REPLACE(REPLACE(REPLACE($1, '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'"#
         ),
         "{}",
         pg_ends.sql
@@ -419,9 +419,9 @@ fn postgres_numeric_division_modulo_and_round_emit_valid_sql() {
     )
     .unwrap();
     assert!(
-        div_pg.sql.contains(
-            r#"(CAST(q."status_code" AS double precision) / CAST(q."delivery_attempts" AS double precision))"#
-        ),
+        div_pg
+            .sql
+            .contains(r#"(CAST(q."status_code" AS DOUBLE PRECISION) / q."delivery_attempts")"#),
         "{}",
         div_pg.sql
     );
@@ -445,7 +445,7 @@ fn postgres_numeric_division_modulo_and_round_emit_valid_sql() {
     assert!(
         round2_pg
             .sql
-            .contains(r#"ROUND(CAST(q."duration_ms" AS numeric), CAST($1 AS integer))"#),
+            .contains(r#"CAST(ROUND(CAST(q."duration_ms" AS NUMERIC), CAST($1 AS INTEGER)) AS DOUBLE PRECISION)"#),
         "{}",
         round2_pg.sql
     );

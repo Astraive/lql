@@ -1489,41 +1489,15 @@ mod policy_tests {
                 .expect("mixed numeric arithmetic should analyze");
             assert_eq!(typed.output_schema[0].field_type, ValueType::Float);
         }
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Int,
-                &ValueType::Int,
-                Target::DuckDB
-            ),
-            ValueType::Float
-        );
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Decimal,
-                &ValueType::Int,
-                Target::PostgreSQL
-            ),
-            ValueType::Float
-        );
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Int,
-                &ValueType::Int,
-                Target::PostgreSQL
-            ),
-            ValueType::Float
-        );
-        assert_eq!(
-            numeric_binary_type(
-                &BinOp::Div,
-                &ValueType::Decimal,
-                &ValueType::Int,
-                Target::DuckDB
-            ),
-            ValueType::Float
-        );
+        for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+            assert_eq!(
+                numeric_binary_type(&BinOp::Div, &ValueType::Int, &ValueType::Int, target),
+                ValueType::Float
+            );
+            assert_eq!(
+                numeric_binary_type(&BinOp::Div, &ValueType::Decimal, &ValueType::Int, target),
+                ValueType::Float
+            );
+        }
     }
 }

@@ -5,26 +5,26 @@
   "dialect_differences": [
     {
       "id": "typeof_labels",
-      "summary": "typeof() delegates to engine-native type inspection (TYPEOF / toTypeName / pg_typeof) and returns dialect-specific type label strings.",
+      "summary": "typeof() maps engine-native type inspection (TYPEOF / toTypeName / pg_typeof) to canonical LQL type names across all engines.",
       "validation_mode": "per_engine_expected",
       "per_engine_expected": {
         "duckdb": {
           "columns": ["t_str", "t_int"],
-          "rows": [["VARCHAR", "BIGINT"]]
+          "rows": [["string", "int"]]
         },
         "clickhouse": {
           "columns": ["t_str", "t_int"],
-          "rows": [["String", "Nullable(Int64)"]]
+          "rows": [["string", "int"]]
         },
         "postgresql": {
           "columns": ["t_str", "t_int"],
-          "rows": [["text", "bigint"]]
+          "rows": [["string", "int"]]
         }
       }
     },
     {
       "id": "integer_division",
-      "summary": "The `/` operator on two integer operands performs floating-point division in DuckDB and ClickHouse (2.5) and truncating integer division in PostgreSQL (2). Portable queries should use to_float(a) / b.",
+      "summary": "The `/` operator on two integer operands performs floating-point division (2.5) across DuckDB, ClickHouse, and PostgreSQL (PostgreSQL casts the left operand to DOUBLE PRECISION).",
       "validation_mode": "per_engine_expected",
       "per_engine_expected": {
         "duckdb": {
@@ -37,7 +37,7 @@
         },
         "postgresql": {
           "columns": ["ratio"],
-          "rows": [[2]]
+          "rows": [[2.5]]
         }
       }
     },
@@ -73,13 +73,6 @@
       "kind": "row_mismatch",
       "reason": "Schema::column_expr emits single-key JSON extraction for dotted raw paths: ClickHouse JSONExtractString(raw, 'error.code') instead of variadic JSONExtractString(raw, 'error', 'code'), and PostgreSQL raw::jsonb ->> 'error.code' instead of raw::jsonb #>> '{error,code}'.",
       "tracking_note": "Tracked separately from harness introduction; remove once Schema::column_expr splits dotted paths for ClickHouse and PostgreSQL."
-    },
-    {
-      "case_id": "escaping_like_underscore_non_wildcard",
-      "engines": ["postgresql"],
-      "kind": "row_mismatch",
-      "reason": "PostgreSQL startswith/endswith renders LIKE ($1 || '%') without escaping SQL LIKE wildcards ('%' and '_'), so literal '_' matches arbitrary characters.",
-      "tracking_note": "Tracked separately from harness introduction; remove once PostgreSQL renderer uses starts_with() or escapes LIKE wildcards."
     }
   ]
 }

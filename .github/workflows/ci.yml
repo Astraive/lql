@@ -14,6 +14,9 @@ on:
       - ".github/workflows/ci.yml"
       - "src/**"
       - "clients/**"
+      - "conformance/**"
+      - "crates/**"
+      - "docs/**"
       - "schemas/**"
       - "scripts/**"
       - "benches/**"
@@ -38,6 +41,9 @@ on:
       - ".github/workflows/ci.yml"
       - "src/**"
       - "clients/**"
+      - "conformance/**"
+      - "crates/**"
+      - "docs/**"
       - "schemas/**"
       - "scripts/**"
       - "benches/**"
@@ -120,3 +126,61 @@ jobs:
         run: wasm-pack build . --target web --release
         env:
           WASM_PACK_PROFILE: release
+
+  differential:
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: lql
+          POSTGRES_PASSWORD: lql
+          POSTGRES_DB: lql
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U lql -d lql"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8-alpine
+        env:
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ""
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd="wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: .
+      - name: Verify lql has zero database driver dependencies
+        run: |
+          if cargo tree -p lql | grep -E "duckdb|postgres|rust_decimal"; then
+            echo "ERROR: database driver dependency leaked into lql crate" >&2
+            exit 1
+          fi
+      - name: Lint differential harness
+        run: cargo clippy -p lql-diff-harness --all-targets -- -D warnings
+      - name: Run 3-engine live differential conformance harness
+        env:
+          PG_URL: postgres://lql:lql@127.0.0.1:5432/lql
+          CLICKHOUSE_URL: http://127.0.0.1:8123
+          LQL_DIFF_ENGINES: duckdb,clickhouse,postgresql
+        run: >-
+          cargo run -p lql-diff-harness --
+          --corpus conformance/v1/corpus.json
+          --contract conformance/v1/dialect-contract.json

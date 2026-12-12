@@ -55,7 +55,11 @@ impl Schema {
             .map(|(_, storage)| storage.as_str())
     }
 
-    /// Create the default DuckDB schema (used by the collector).
+    /// Create the legacy flat DuckDB schema.
+    ///
+    /// Prefer [`Schema::loza_v1`] or [`Schema::default_for`] so field definitions
+    /// stay aligned with the canonical `schemas/loza-v1.json` contract.
+    #[deprecated(note = "use Schema::loza_v1 or Schema::default_for")]
     pub fn duckdb_default() -> Self {
         let mut columns = HashMap::new();
         let fields = vec![
@@ -275,7 +279,12 @@ impl Schema {
         Self::loza_v1(target)
     }
 
-    /// Create the default ClickHouse schema.
+    /// Create the legacy flat ClickHouse schema.
+    ///
+    /// Prefer [`Schema::loza_v1`] or [`Schema::default_for`] so field definitions
+    /// stay aligned with the canonical `schemas/loza-v1.json` contract.
+    #[deprecated(note = "use Schema::loza_v1 or Schema::default_for")]
+    #[allow(deprecated)]
     pub fn clickhouse_default() -> Self {
         let mut schema = Self::duckdb_default();
         schema.table = "loza_events".to_string();
@@ -359,6 +368,7 @@ fn is_valid_field_name(value: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
@@ -538,6 +548,7 @@ mod revisioned_document_tests {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod sql_injection_regression_tests {
     use super::*;
     use serde_json::json;

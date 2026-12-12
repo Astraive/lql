@@ -1,4 +1,4 @@
-use crate::{Diagnostic, DiagnosticBundle, QueryPolicy, Schema, Source, Target};
+use crate::{CompileOptions, Diagnostic, DiagnosticBundle, QueryPolicy, SchemaSource, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -53,31 +53,56 @@ pub struct CompileParams {
     pub scope: Value,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct CheckParams {
-    query: String,
-    #[serde(default = "default_target")]
-    target: String,
-}
 fn default_target() -> String {
     "duckdb".to_string()
 }
 
-fn parse_target(target: &str) -> Result<Target, ()> {
-    match target.to_ascii_lowercase().as_str() {
-        "duckdb" => Ok(Target::DuckDB),
-        "clickhouse" => Ok(Target::ClickHouse),
-        "postgres" | "postgresql" => Ok(Target::PostgreSQL),
-        _ => Err(()),
-    }
-}
-
-fn analysis_options(target: Target) -> crate::AnalysisOptions {
-    match target {
-        Target::DuckDB => crate::AnalysisOptions::duckdb(),
-        Target::ClickHouse => crate::AnalysisOptions::clickhouse(),
-        Target::PostgreSQL => crate::AnalysisOptions::postgres(),
-    }
+fn parse_compile_request(
+    id: Value,
+    params: Value,
+) -> Result<(String, CompileOptions), Box<RpcResponse>> {
+    let params = match serde_json::from_value::<CompileParams>(params) {
+        Ok(params) => params,
+        Err(error) => {
+            return Err(Box::new(failure(
+                id,
+                "invalid_params",
+                &error.to_string(),
+                None,
+            )))
+        }
+    };
+    let target = match Target::parse(&params.target) {
+        Ok(target) => target,
+        Err(_) => {
+            return Err(Box::new(failure(
+                id,
+                "invalid_target",
+                "unsupported target",
+                None,
+            )))
+        }
+    };
+    let policy = match QueryPolicy::from_value(&params.policy) {
+        Ok(policy) => policy,
+        Err(error) => return Err(Box::new(failure(id, "invalid_policy", &error, None))),
+    };
+    let schema = if params.schema.is_null() {
+        SchemaSource::Default
+    } else {
+        SchemaSource::Document(params.schema)
+    };
+    Ok((
+        params.query,
+        CompileOptions {
+            target,
+            schema,
+            policy,
+            parameters: params.parameters,
+            scope: params.scope,
+            language_version: LANGUAGE_VERSION.to_string(),
+        },
+    ))
 }
 
 /// Outcome of reading one bounded line from the stdio stream.
@@ -224,62 +249,22 @@ fn handle(request: RpcRequest) -> RpcResponse {
 }
 
 fn compile(id: Value, params: Value) -> RpcResponse {
-    let params = match serde_json::from_value::<CompileParams>(params) {
-        Ok(params) => params,
-        Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
+    let (query, options) = match parse_compile_request(id.clone(), params) {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
     };
-    let target = match parse_target(&params.target) {
-        Ok(target) => target,
-        Err(()) => return failure(id, "invalid_target", "unsupported target", None),
-    };
-    let policy = match QueryPolicy::from_value(&params.policy) {
-        Ok(policy) => policy,
-        Err(error) => return failure(id, "invalid_policy", &error, None),
-    };
-    let schema = match schema_for_query(&params.query, &params.schema, target) {
-        Ok(schema) => schema,
-        Err(error) => return failure(id, "invalid_schema", &error, None),
-    };
-    match crate::render_query_with_options(
-        &params.query,
-        target,
-        &params.parameters,
-        &params.scope,
-        schema,
-        policy,
-    ) {
+    match crate::compile_with_options(&query, &options) {
         Ok(plan) => success(id, json!({ "plan": plan })),
         Err(bundle) => failure(id, "compile_failed", "LQL compilation failed", Some(bundle)),
     }
 }
 
-fn schema_for_query(query: &str, document: &Value, target: Target) -> Result<Schema, String> {
-    let default = || Schema::loza_v1(target);
-    if document.is_null() {
-        return Ok(default());
-    }
-    let pipeline = crate::parse_diagnostics(query).map_err(|error| error.to_string())?;
-    let Some(crate::Statement::From(source)) = pipeline.statements.first() else {
-        return Err("query must start with a source".to_string());
-    };
-    let source_name = match source {
-        Source::Events => "events",
-        Source::Traces => "traces",
-        Source::Incidents => "incidents",
-        Source::Table(name) => name,
-    };
-    Schema::from_document(document, source_name)
-}
 fn check(id: Value, params: Value) -> RpcResponse {
-    let params = match serde_json::from_value::<CheckParams>(params) {
-        Ok(params) => params,
-        Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
+    let (query, options) = match parse_compile_request(id.clone(), params) {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
     };
-    let target = match parse_target(&params.target) {
-        Ok(target) => target,
-        Err(()) => return failure(id, "invalid_target", "unsupported target", None),
-    };
-    match crate::analyze_source(&params.query, &analysis_options(target)) {
+    match crate::check_with_options(&query, &options) {
         Ok(_) => success(id, json!({ "ok": true })),
         Err(bundle) => failure(id, "check_failed", "LQL check failed", Some(bundle)),
     }

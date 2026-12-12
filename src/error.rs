@@ -151,16 +151,19 @@ impl std::error::Error for DiagnosticBundle {}
 /// convert it to a serializable DiagnosticBundle.
 #[derive(Debug, Clone, Error)]
 pub enum LqlError {
-    #[error("unexpected character '{char}' at position {pos}")]
+    #[error("unexpected character '{char}'")]
     UnexpectedChar { char: char, pos: usize },
+    #[error("invalid numeric literal '{literal}'")]
+    InvalidNumber { literal: String, span: Span },
     #[error("unexpected end of input")]
-    UnexpectedEof,
-    #[error("unexpected token '{token}' at position {pos}, expected {expected}")]
+    UnexpectedEof { span: Option<Span> },
+    #[error("unclosed string literal")]
+    UnclosedString { span: Span },
+    #[error("unexpected token '{token}', expected {expected}")]
     UnexpectedToken {
         token: String,
         expected: String,
-        pos: usize,
-        span: Option<Span>,
+        span: Span,
     },
     #[error("expression nesting depth exceeds the configured limit of {max_depth}")]
     RecursionLimitExceeded { max_depth: usize },
@@ -181,8 +184,8 @@ pub enum LqlError {
 impl LqlError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::UnexpectedChar { .. } => "LQL001",
-            Self::UnexpectedEof => "LQL002",
+            Self::UnexpectedChar { .. } | Self::InvalidNumber { .. } => "LQL001",
+            Self::UnexpectedEof { .. } | Self::UnclosedString { .. } => "LQL002",
             Self::UnexpectedToken { .. } => "LQL003",
             Self::RecursionLimitExceeded { .. } => "LQL004",
             Self::UnknownFunction { .. } => "LQL101",
@@ -196,17 +199,19 @@ impl LqlError {
 
     pub fn span(&self) -> Option<Span> {
         match self {
-            Self::UnexpectedChar { pos, .. } => Some(Span::new(*pos, pos.saturating_add(1))),
-            Self::UnexpectedToken { span, pos, .. } => {
-                span.or_else(|| Some(Span::new(*pos, pos.saturating_add(1))))
+            Self::UnexpectedChar { char, pos } => {
+                Some(Span::new(*pos, pos.saturating_add(char.len_utf8())))
             }
-            Self::UnexpectedEof | Self::RecursionLimitExceeded { .. } => None,
-            Self::UnknownFunction { span, .. }
+            Self::UnexpectedEof { span } | Self::Compile { span, .. } => *span,
+            Self::RecursionLimitExceeded { .. } => None,
+            Self::InvalidNumber { span, .. }
+            | Self::UnclosedString { span }
+            | Self::UnexpectedToken { span, .. }
+            | Self::UnknownFunction { span, .. }
             | Self::UnknownField { span, .. }
             | Self::TypeMismatch { span, .. }
             | Self::InvalidDuration { span, .. }
             | Self::InvalidAggregation { span, .. } => Some(*span),
-            Self::Compile { span, .. } => *span,
         }
     }
 
@@ -348,8 +353,7 @@ mod tests {
         let err = LqlError::UnexpectedToken {
             token: "bogus_stage".to_string(),
             expected: "statement".to_string(),
-            pos: start,
-            span: Some(Span::new(start, end)),
+            span: Span::new(start, end),
         };
 
         assert_eq!(err.span(), Some(Span::new(start, end)));

@@ -5,6 +5,7 @@ use lql::optimizer;
 use lql::schema::Schema;
 use std::collections::BTreeMap;
 
+#[allow(deprecated)]
 fn direct_schema_for(target: Target) -> Schema {
     match target {
         Target::ClickHouse => Schema::clickhouse_default(),
@@ -262,7 +263,7 @@ fn scoped_direct_schema_filters_flat_with_preserved_bind_order() {
         Target::DuckDB,
         &serde_json::Value::Null,
         &serde_json::json!({"collector": "tenant-a", "environment": "production"}),
-        Schema::duckdb_default(),
+        direct_schema_for(Target::DuckDB),
         QueryPolicy::default(),
     )
     .unwrap();

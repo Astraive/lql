@@ -1222,14 +1222,15 @@
     {
       "id": "builtin_typeof_dialect",
       "category": "builtins",
-      "description": "typeof() returns engine-native type names (intentional dialect difference)",
+      "description": "typeof() returns normalized canonical LQL type names across all engines",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id = \"evt-01\" | project t_str = typeof(service), t_int = typeof(duration_ms)",
       "ordering": "ordered",
-      "dialect_rule": "typeof_labels",
       "expect": {
-        "kind": "cross_engine_parity"
+        "kind": "rows",
+        "columns": ["t_str", "t_int"],
+        "rows": [["string", "int"]]
       }
     },
     {

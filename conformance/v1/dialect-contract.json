@@ -4,25 +4,6 @@
   "description": "Machine-readable dialect-difference contract and auditable known-failure manifest for LQL conformance v1",
   "dialect_differences": [
     {
-      "id": "typeof_labels",
-      "summary": "typeof() delegates to engine-native type inspection (TYPEOF / toTypeName / pg_typeof) and returns dialect-specific type label strings.",
-      "validation_mode": "per_engine_expected",
-      "per_engine_expected": {
-        "duckdb": {
-          "columns": ["t_str", "t_int"],
-          "rows": [["VARCHAR", "BIGINT"]]
-        },
-        "clickhouse": {
-          "columns": ["t_str", "t_int"],
-          "rows": [["String", "Nullable(Int64)"]]
-        },
-        "postgresql": {
-          "columns": ["t_str", "t_int"],
-          "rows": [["text", "bigint"]]
-        }
-      }
-    },
-    {
       "id": "integer_division",
       "summary": "The `/` operator on two integer operands performs floating-point division in DuckDB and ClickHouse (2.5) and truncating integer division in PostgreSQL (2). Portable queries should use to_float(a) / b.",
       "validation_mode": "per_engine_expected",

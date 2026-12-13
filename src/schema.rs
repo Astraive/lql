@@ -860,4 +860,20 @@ mod sql_injection_regression_tests {
             "(\"events\".\"raw\"::jsonb ->> 'message')"
         );
     }
+
+    #[test]
+    fn loza_v1_uses_loza_events_table_for_postgres_and_clickhouse() {
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::DuckDB).table,
+            "events"
+        );
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::PostgreSQL).table,
+            "loza_events"
+        );
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::ClickHouse).table,
+            "loza_events"
+        );
+    }
 }

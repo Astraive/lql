@@ -71,11 +71,12 @@ When compiling via `render_query_with_parameters`, `render_query_with_context`, 
   - `int` (JSON integer)
   - `float` (JSON number)
   - `bool` (JSON boolean)
-  - `null` (any value -> SQL NULL)
+  - `null` (any value -> compiles directly to SQL `NULL` without adding a bind parameter)
   - `duration` (unsigned integer milliseconds)
   - `dynamic` (any JSON value)
-- All literal and parameter values are emitted as ordered bind parameters in `CompiledQuery.parameters` (`BoundValue`), never interpolated into SQL.
-  - DuckDB / ClickHouse placeholders: `?`
+- All non-null literal and parameter values are emitted as ordered bind parameters in `CompiledQuery.parameters` (`BoundValue`), never interpolated into SQL; `null` literals and `"type": "null"` parameters compile directly to SQL `NULL`.
+  - DuckDB placeholders: `?`
+  - ClickHouse placeholders: `{p0:Type}`, `{p1:Type}`, ...
   - PostgreSQL placeholders: `$1`, `$2`, ...
 
 ## 5. Trusted Scope Injection

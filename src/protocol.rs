@@ -1,5 +1,6 @@
 use crate::{
-    CompiledQuery, Diagnostic, DiagnosticBundle, Pipeline, QueryPolicy, Schema, Source, Target,
+    CompileOptions, CompiledQuery, Diagnostic, DiagnosticBundle, Pipeline, QueryPolicy, Schema,
+    SchemaSource, Source, Target,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
@@ -62,13 +63,6 @@ pub struct CompileParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct CheckParams {
-    query: String,
-    #[serde(default = "default_target")]
-    target: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 struct FormatParams {
     query: String,
     #[serde(default)]
@@ -107,21 +101,27 @@ fn default_target() -> String {
     "duckdb".to_string()
 }
 
-fn parse_target(target: &str) -> Result<Target, ()> {
-    match target.to_ascii_lowercase().as_str() {
-        "duckdb" => Ok(Target::DuckDB),
-        "clickhouse" => Ok(Target::ClickHouse),
-        "postgres" | "postgresql" => Ok(Target::PostgreSQL),
-        _ => Err(()),
-    }
-}
-
-fn analysis_options(target: Target) -> crate::AnalysisOptions {
-    match target {
-        Target::DuckDB => crate::AnalysisOptions::duckdb(),
-        Target::ClickHouse => crate::AnalysisOptions::clickhouse(),
-        Target::PostgreSQL => crate::AnalysisOptions::postgres(),
-    }
+fn build_compile_options(params: CompileParams) -> Result<(String, CompileOptions), RpcError> {
+    let target = Target::parse(&params.target)
+        .map_err(|_| rpc_error("invalid_target", "unsupported target", None))?;
+    let policy = QueryPolicy::from_value(&params.policy)
+        .map_err(|error| rpc_error("invalid_policy", &error, None))?;
+    let schema = if params.schema.is_null() {
+        SchemaSource::Default
+    } else {
+        SchemaSource::Document(params.schema)
+    };
+    Ok((
+        params.query,
+        CompileOptions {
+            target,
+            schema,
+            policy,
+            parameters: params.parameters,
+            scope: params.scope,
+            language_version: LANGUAGE_VERSION.to_string(),
+        },
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,7 +383,7 @@ fn handle_and_write<W: Write>(writer: &mut W, request: IncomingRpcRequest<'_>) -
         }
         "check" => {
             let raw_params = request.params.map(RawValue::get).unwrap_or("null");
-            let params = match serde_json::from_str::<CheckParams>(raw_params) {
+            let params = match serde_json::from_str::<CompileParams>(raw_params) {
                 Ok(params) => params,
                 Err(error) => {
                     return write_error(
@@ -491,38 +491,9 @@ fn handle_and_write<W: Write>(writer: &mut W, request: IncomingRpcRequest<'_>) -
 }
 
 fn compile_params(params: CompileParams) -> Result<CompiledQuery, RpcError> {
-    let target = parse_target(&params.target)
-        .map_err(|()| rpc_error("invalid_target", "unsupported target", None))?;
-    let policy = QueryPolicy::from_value(&params.policy)
-        .map_err(|error| rpc_error("invalid_policy", &error, None))?;
-    let result = if params.schema.is_null() {
-        let schema = Schema::loza_v1(target);
-        crate::render_query_with_options(
-            &params.query,
-            target,
-            &params.parameters,
-            &params.scope,
-            schema,
-            policy,
-        )
-    } else {
-        let parsed = crate::parse_with_node_spans(&params.query).map_err(|error| {
-            let message = crate::structured_error(&params.query, error).to_string();
-            rpc_error("invalid_schema", &message, None)
-        })?;
-        let schema = schema_for_parsed_query(&parsed.pipeline, &params.schema)
-            .map_err(|error| rpc_error("invalid_schema", &error, None))?;
-        crate::render_parsed_query_with_options(
-            &params.query,
-            parsed,
-            target,
-            &params.parameters,
-            &params.scope,
-            schema,
-            policy,
-        )
-    };
-    result.map_err(|bundle| rpc_error("compile_failed", "LQL compilation failed", Some(bundle)))
+    let (query, options) = build_compile_options(params)?;
+    crate::compile_with_options(&query, &options)
+        .map_err(|bundle| rpc_error("compile_failed", "LQL compilation failed", Some(bundle)))
 }
 
 fn schema_for_parsed_query(pipeline: &Pipeline, document: &Value) -> Result<Schema, String> {
@@ -584,10 +555,9 @@ pub(crate) fn schema_for_completion(
     Schema::from_document(document, "events")
 }
 
-fn check_params(params: CheckParams) -> Result<(), RpcError> {
-    let target = parse_target(&params.target)
-        .map_err(|()| rpc_error("invalid_target", "unsupported target", None))?;
-    crate::analyze_source(&params.query, &analysis_options(target))
+fn check_params(params: CompileParams) -> Result<(), RpcError> {
+    let (query, options) = build_compile_options(params)?;
+    crate::check_with_options(&query, &options)
         .map(|_| ())
         .map_err(|bundle| rpc_error("check_failed", "LQL check failed", Some(bundle)))
 }
@@ -603,8 +573,8 @@ fn format_params(params: FormatParams) -> Result<FormatRpcResult, RpcError> {
 }
 
 fn complete_params(params: CompleteParams) -> Result<crate::CompletionResult, RpcError> {
-    let target = parse_target(&params.target)
-        .map_err(|()| rpc_error("invalid_target", "unsupported target", None))?;
+    let target = Target::parse(&params.target)
+        .map_err(|_| rpc_error("invalid_target", "unsupported target", None))?;
     let schema = schema_for_completion(&params.query, &params.schema, target)
         .map_err(|error| rpc_error("invalid_schema", &error, None))?;
     let position = params.position.unwrap_or(params.query.len());
@@ -612,8 +582,8 @@ fn complete_params(params: CompleteParams) -> Result<crate::CompletionResult, Rp
 }
 
 fn explain_params(params: ExplainParams) -> Result<crate::ExplainPlan, RpcError> {
-    let target = parse_target(&params.target)
-        .map_err(|()| rpc_error("invalid_target", "unsupported target", None))?;
+    let target = Target::parse(&params.target)
+        .map_err(|_| rpc_error("invalid_target", "unsupported target", None))?;
     let policy = QueryPolicy::from_value(&params.policy)
         .map_err(|error| rpc_error("invalid_policy", &error, None))?;
     let schema = schema_for_query(&params.query, &params.schema, target)
@@ -866,6 +836,121 @@ mod tests {
             .contains("\"audit_rows\""));
     }
 
+    #[test]
+    fn stdio_compile_wraps_raw_columns_with_raw_decrypt_function_and_omits_empty_env_scope() {
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": 6, "method": "compile", "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "from events | where error.type = \"TimeoutError\" | project event_id, message",
+                    "target": "duckdb",
+                    "scope": { "collector": "acme", "environment": "" },
+                    "schema": {
+                        "schema_version": "v1",
+                        "sources": {
+                            "events": {
+                                "physical": "events",
+                                "raw_decrypt_function": "loza_decrypt_raw",
+                                "fields": [
+                                    {
+                                        "name": "event_id",
+                                        "field_type": "string",
+                                        "physical": { "column": "event_id", "storage": "projection" }
+                                    },
+                                    {
+                                        "name": "collector",
+                                        "field_type": "string",
+                                        "physical": { "column": "collector", "storage": "projection" }
+                                    },
+                                    {
+                                        "name": "environment",
+                                        "field_type": "string",
+                                        "physical": { "column": "environment", "storage": "projection" }
+                                    },
+                                    {
+                                        "name": "message",
+                                        "field_type": "string",
+                                        "physical": { "column": "raw", "storage": "raw" }
+                                    },
+                                    {
+                                        "name": "error.type",
+                                        "field_type": "string",
+                                        "physical": { "column": "raw", "storage": "raw" }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    "policy": {"allowed_sources": ["events"]}
+                }
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert!(response["error"].is_null(), "unexpected error: {response}");
+        let sql = response["result"]["plan"]["sql"].as_str().unwrap();
+        assert!(
+            sql.contains("json_extract_string(loza_decrypt_raw(\"events\".\"raw\"), '$.message')"),
+            "sql: {sql}"
+        );
+        assert!(
+            sql.contains(
+                "json_extract_string(loza_decrypt_raw(\"events\".\"raw\"), '$.error.type')"
+            ),
+            "sql: {sql}"
+        );
+        assert!(sql.contains("\"events\".\"collector\""), "sql: {sql}");
+        assert!(
+            !sql.contains("\"environment\""),
+            "empty env scope should be omitted: {sql}"
+        );
+    }
+
+    #[test]
+    fn stdio_compile_rejects_invalid_raw_decrypt_function() {
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": 7, "method": "compile", "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "from events | project message",
+                    "target": "duckdb",
+                    "schema": {
+                        "schema_version": "v1",
+                        "sources": {
+                            "events": {
+                                "physical": "events",
+                                "raw_decrypt_function": "bad(); DROP TABLE events",
+                                "fields": [{
+                                    "name": "message",
+                                    "field_type": "string",
+                                    "physical": { "column": "raw", "storage": "raw" }
+                                }]
+                            }
+                        }
+                    },
+                    "policy": {"allowed_sources": ["events"]}
+                }
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["error"]["code"], "compile_failed");
+        assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL110");
+        assert!(
+            response["error"]["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("raw_decrypt_function"),
+            "unexpected diagnostic: {response}"
+        );
+    }
+
     fn check_response(id: u32, target: &str) -> Value {
         let input = format!(
             "{}\n",
@@ -1106,7 +1191,7 @@ mod tests {
             serde_json::from_value(response["result"]["plan"].clone()).unwrap();
         assert_eq!(actual_plan, expected_plan);
 
-        // Invalid syntax with custom schema still returns invalid_schema.
+        // Invalid syntax with custom schema returns compile_failed with structured diagnostics.
         let bad_input = format!(
             "{}\n",
             json!({
@@ -1124,7 +1209,12 @@ mod tests {
         let mut bad_output = Vec::new();
         serve_stdio(Cursor::new(bad_input), &mut bad_output).unwrap();
         let bad_response: Value = serde_json::from_slice(&bad_output).unwrap();
-        assert_eq!(bad_response["error"]["code"], "invalid_schema");
+        assert_eq!(bad_response["error"]["code"], "compile_failed");
+        assert!(bad_response["error"]["diagnostics"].is_array());
+        assert!(!bad_response["error"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

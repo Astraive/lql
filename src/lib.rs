@@ -173,6 +173,18 @@ pub fn render_query_with_options(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
+    render_query_with_offset(input, target, parameters, scope, schema, policy, None)
+}
+
+pub fn render_query_with_offset(
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+    offset: Option<usize>,
+) -> Result<CompiledQuery, DiagnosticBundle> {
     let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
@@ -194,6 +206,7 @@ pub fn render_query_with_options(
         target,
         policy,
         language_version: "0.1".to_string(),
+        offset,
     };
     let typed = ir::analyze_with_node_spans(
         &pipeline,
@@ -581,6 +594,7 @@ pub fn compile_with_policy(
         target,
         policy,
         language_version: "0.1".to_string(),
+        offset: None,
     };
     let typed = ir::analyze_with_node_spans(
         &pipeline,

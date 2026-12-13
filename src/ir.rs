@@ -243,6 +243,7 @@ pub struct AnalysisOptions {
     pub target: Target,
     pub policy: QueryPolicy,
     pub language_version: String,
+    pub offset: Option<usize>,
 }
 
 impl AnalysisOptions {
@@ -252,6 +253,7 @@ impl AnalysisOptions {
             target: Target::DuckDB,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
     pub fn clickhouse() -> Self {
@@ -260,6 +262,7 @@ impl AnalysisOptions {
             target: Target::ClickHouse,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
     pub fn postgres() -> Self {
@@ -268,6 +271,7 @@ impl AnalysisOptions {
             target: Target::PostgreSQL,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
 }
@@ -801,6 +805,15 @@ fn analyze_internal(
             | Statement::Limit(_)
             | Statement::Offset(_)
             | Statement::From(_) => {}
+        }
+    }
+    if let Some(offset) = options.offset {
+        if offset > 0 {
+            root = RelationNode::Offset {
+                input: Box::new(root),
+                count: offset,
+                columns: columns.clone(),
+            };
         }
     }
     if let Some(max_rows) = options.policy.max_result_rows {

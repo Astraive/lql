@@ -1158,6 +1158,7 @@ pub fn compile_with_policy(
         target,
         policy,
         language_version: "0.1".to_string(),
+        offset: None,
     };
     let typed =
         crate::ir::analyze(pipeline, &options).map_err(|d| crate::error::LqlError::Compile {

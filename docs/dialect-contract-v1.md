@@ -39,13 +39,31 @@ All LQL literals and bound `$name` parameters are emitted as ordered bind parame
 
 Every intentional difference below is declared in `conformance/v1/dialect-contract.json` under `dialect_differences` and automatically validated by `lql-diff-harness`.
 
-### 3.1 `null_sort_order` — Default `NULL` Placement in `sort`
+### 3.1 `typeof_labels` — `typeof(expr)` Type Names
+
+- **Rendering:**
+  - DuckDB: `CASE` mapping over `LOWER(TYPEOF(expr))`
+  - ClickHouse: `CASE` mapping over `lower(replaceRegexpOne(replaceRegexpOne(toTypeName(expr), '^LowCardinality\\((.*)\\)$', '\\1'), '^Nullable\\((.*)\\)$', '\\1'))`
+  - PostgreSQL: `CASE` mapping over `LOWER(CAST(pg_typeof(expr) AS TEXT))`
+- **Behavior:** Standard LQL types are normalized across all three engines to canonical LQL type names (`string`, `int`, `float`, `decimal`, `bool`, `timestamp`, `duration`, `array`, `json`, `object`, `unknown`), falling back to the lowercase engine-native type name for unmapped types.
+- **Harness Rule:** `per_engine_expected` — asserts canonical normalized type strings (`string`, `int`) across all three engines.
+
+### 3.2 `integer_division` — `/` on Integer Operands
+
+- **Rendering:** `left / right` on DuckDB and ClickHouse; `CAST(left AS DOUBLE PRECISION) / right` on PostgreSQL.
+- **Behavior:**
+  - DuckDB: floating-point division (`250 / 100` -> `2.5`)
+  - ClickHouse: floating-point division (`250 / 100` -> `2.5`)
+  - PostgreSQL: floating-point division (`250 / 100` -> `2.5`)
+- **Harness Rule:** `per_engine_expected` — asserts `2.5` on DuckDB, ClickHouse, and PostgreSQL.
+
+### 3.3 `null_sort_order` — Default `NULL` Placement in `sort`
 
 - **Rendering:** `ORDER BY expr ASC|DESC` without explicit `NULLS FIRST`/`NULLS LAST`.
 - **Behavior:** Engine defaults for `NULL` ordering can vary by dialect and configuration (`NULLS LAST` vs `NULLS FIRST`).
 - **Harness Rule:** `unordered_rows_when_nullable_sort` — verifies identical row multiset when sorting nullable columns without an explicit non-null filter.
 
-### 3.2 `clickhouse_json_extract_null_as_empty` — Missing or JSON `null` Raw Fields
+### 3.4 `clickhouse_json_extract_null_as_empty` — Missing or JSON `null` Raw Fields
 
 - **Rendering:**
   - DuckDB: `json_extract_string("raw", '$.field')` -> returns SQL `NULL`
@@ -54,12 +72,10 @@ Every intentional difference below is declared in `conformance/v1/dialect-contra
 - **Portable Guidance:** Use `isempty(field)` / `isnotempty(field)` for portable empty-or-null checks on raw JSON string fields.
 - **Harness Rule:** `per_engine_expected` — asserts `NULL` on DuckDB/PostgreSQL and `""` on ClickHouse for JSON `null` raw fields.
 
-### 3.3 Numeric Result Types (`avg`, `sum`, `count`, `percentile`)
+### 3.5 Numeric Result Types (`avg`, `sum`, `count`, `percentile`)
 
 - **Behavior:** PostgreSQL returns `NUMERIC` for `AVG(bigint)` and `SUM(bigint)`, whereas DuckDB and ClickHouse return `DOUBLE`/`Float64` or `Int64`/`UInt64`.
 - **Harness Normalization:** Numeric values are compared semantically within each case's declared `float_tolerance` (default `1e-6`), while compiled `CompiledQuery.output_schema` types are locked per target in `conformance/v1/golden_plans.json`.
-
-> **Note on previously dialect-specific operations:** `typeof(expr)` is now normalized to canonical LQL type names (`string`, `int`, `float`, `bool`, etc.) across all three engines, and `/` on integer operands casts to floating-point in PostgreSQL (`DOUBLE PRECISION`) to match DuckDB and ClickHouse. Both are verified as exact cross-engine parity cases in `conformance/v1/corpus.json`.
 
 ---
 

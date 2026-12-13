@@ -24,10 +24,15 @@ The `lql` binary (`src/bin/lql.rs`) provides both offline compiler commands and 
 
 | Subcommand | Flags / Arguments | Purpose |
 | --- | --- | --- |
-| `lql compile` | `[--json] <query>` | Compile a query to a DuckDB parameterized plan (reads stdin if `<query>` is omitted) |
+| `lql compile` | `[--target <duckdb\|clickhouse\|postgres>] [--json] <query>` | Compile a query to a parameterized plan (defaults to DuckDB; reads stdin if `<query>` is omitted) |
 | `lql compile-ch` | `[--json] <query>` | Compile a query to a ClickHouse parameterized plan (reads stdin if `<query>` is omitted) |
-| `lql check` | `[--json] <query>` | Parse and analyze a query against default DuckDB options |
-| `lql fields` | `[--json]` | Print known field names from the default `loza-v1` schema |
+| `lql check` | `[--target <duckdb\|clickhouse\|postgres>] [--json] <query>` | Parse and analyze a query against default target options |
+| `lql format` | `[--check] [--json] [<query>]` | Format a query canonically (or verify formatting with `--check`) |
+| `lql complete` | `[--position <offset>] [--target <target>] [--json] [<query>]` | Return context-aware completion suggestions for a query and cursor offset |
+| `lql explain` | `[--target <target>] [--json] [<query>]` | Produce a redacted logical explain plan with target capability decisions |
+| `lql functions` | `[--json]` | List scalar function catalog metadata |
+| `lql ast` | `[--json] [<query>]` | Parse a query and emit its serializable `Pipeline` AST |
+| `lql fields` | `[--json]` | Print sorted known field names from the default `loza-v1` schema |
 | `lql serve --stdio` | `--stdio` (required) | Run the persistent line-delimited JSON-RPC compiler service over stdin/stdout |
 | `lql query` | `--dsn <loza://...>` \| `--endpoint <url>`, `--query <source>`, `[--database-connection NAME]`, `[--param name=value]`, `[--param-string name=value]`, `[--limit N]`, `[--format table\|json\|csv]`, `[--json]` | Execute a query through a Collector endpoint |
 | `lql connect` | `[<dsn>] [--database-connection NAME]` | Start an interactive LQL shell connected to a Collector DSN |
@@ -39,13 +44,20 @@ Additional connection flags for `query`, `connect`, and `shell`: `--collector`, 
 
 ## WASM Exports Summary
 
-When compiled for `wasm32`, `lql` exports five `wasm_bindgen` functions (`src/lib.rs`). See [`protocol.md`](protocol.md#wasm-exports) for full return and error formats:
+When compiled for `wasm32`, `lql` exports the following `wasm_bindgen` functions (`src/lib.rs`). See [`protocol.md`](protocol.md#wasm-exports) for full return and error formats:
 
 - `compile_to_duckdb(input: &str) -> Result<String, JsValue>`
 - `compile_to_clickhouse(input: &str) -> Result<String, JsValue>`
 - `validate(input: &str) -> Result<String, JsValue>`
 - `known_fields() -> String`
 - `language_catalog() -> String`
+- `parse(input: &str) -> Result<String, JsValue>`
+- `ast(input: &str) -> Result<String, JsValue>`
+- `analyze(input: &str, target: Option<String>) -> Result<String, JsValue>`
+- `format(input: &str) -> Result<String, JsValue>`
+- `complete(input: &str, position: usize, target: Option<String>, schema_json: Option<String>) -> Result<String, JsValue>`
+- `explain(input: &str, target: Option<String>, parameters_json: Option<String>) -> Result<String, JsValue>`
+- `functions() -> String`
 
 ## Automated Drift Verification
 

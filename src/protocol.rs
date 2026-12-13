@@ -775,7 +775,16 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["error"]["code"], "invalid_schema");
+        assert!(response["result"].is_null(), "expected error: {response}");
+        assert_eq!(response["error"]["code"], "compile_failed");
+        assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL110");
+        assert!(
+            response["error"]["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("invalid raw_decrypt_function"),
+            "unexpected diagnostic message: {response}"
+        );
     }
 
     fn check_response(id: u32, target: &str) -> Value {

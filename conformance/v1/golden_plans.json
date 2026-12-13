@@ -3873,7 +3873,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"message\") AS \"msg\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", json_extract_string(\"events\".\"raw\", '$.message') AS \"message\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"message\") AS \"msg\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q",
         "parameters": [
           {
             "logical_type": "string",

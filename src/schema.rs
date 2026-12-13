@@ -274,10 +274,10 @@ impl Schema {
     /// Borrow the cached bundled revisioned LOZA schema for a target.
     pub fn loza_v1_ref(target: crate::compiler::Target) -> &'static Self {
         match target {
-            crate::compiler::Target::ClickHouse => bundled_loza_v1_clickhouse(),
-            crate::compiler::Target::DuckDB | crate::compiler::Target::PostgreSQL => {
-                bundled_loza_v1_events()
+            crate::compiler::Target::ClickHouse | crate::compiler::Target::PostgreSQL => {
+                bundled_loza_v1_loza_events()
             }
+            crate::compiler::Target::DuckDB => bundled_loza_v1_events(),
         }
     }
 
@@ -392,7 +392,7 @@ fn bundled_loza_v1_events() -> &'static Schema {
     })
 }
 
-fn bundled_loza_v1_clickhouse() -> &'static Schema {
+fn bundled_loza_v1_loza_events() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         let mut schema = bundled_loza_v1_events().clone();
@@ -521,13 +521,18 @@ mod tests {
         let clickhouse_b = Schema::default_ref(Target::ClickHouse);
 
         assert!(std::ptr::eq(duckdb_a, duckdb_b));
-        assert!(std::ptr::eq(duckdb_a, postgres));
         assert!(std::ptr::eq(clickhouse_a, clickhouse_b));
+        assert!(std::ptr::eq(clickhouse_a, postgres));
         assert!(!std::ptr::eq(duckdb_a, clickhouse_a));
+        assert!(!std::ptr::eq(duckdb_a, postgres));
         assert!(std::ptr::eq(duckdb_a, Schema::loza_v1_ref(Target::DuckDB)));
         assert!(std::ptr::eq(
             clickhouse_a,
             Schema::loza_v1_ref(Target::ClickHouse)
+        ));
+        assert!(std::ptr::eq(
+            postgres,
+            Schema::loza_v1_ref(Target::PostgreSQL)
         ));
     }
 
@@ -538,7 +543,7 @@ mod tests {
             .expect("valid bundled LOZA schema");
         for target in Target::ALL {
             let mut fresh = Schema::from_document(&document, "events").expect("fresh schema");
-            if matches!(target, Target::ClickHouse) {
+            if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
                 fresh.table = "loza_events".to_string();
             }
             let cached = Schema::default_ref(target);
@@ -799,6 +804,22 @@ mod sql_injection_regression_tests {
         assert_eq!(
             schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),
             "(\"events\".\"raw\"::jsonb ->> 'message')"
+        );
+    }
+
+    #[test]
+    fn loza_v1_uses_loza_events_table_for_postgres_and_clickhouse() {
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::DuckDB).table,
+            "events"
+        );
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::PostgreSQL).table,
+            "loza_events"
+        );
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::ClickHouse).table,
+            "loza_events"
         );
     }
 }

@@ -1324,6 +1324,162 @@
       }
     },
     {
+      "id": "ts_timeseries_7d_utc_epoch",
+      "category": "timestamps",
+      "description": "timeseries 7d aligns buckets to UTC Unix epoch (Thursday 1970-01-01T00:00:00Z)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | timeseries 7d | sort timestamp asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["timestamp", "count"],
+        "rows": [
+          ["2026-01-15T00:00:00Z", 10]
+        ]
+      }
+    },
+    {
+      "id": "ts_bin_7d_utc_epoch",
+      "category": "timestamps",
+      "description": "bin(timestamp, 7d) aligns to UTC Unix epoch and returns UTC timestamp",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | extend bucket = bin(timestamp, 7d) | summarize cnt = count() by bucket | sort bucket asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["bucket", "cnt"],
+        "rows": [
+          ["2026-01-15T00:00:00Z", 10]
+        ]
+      }
+    },
+    {
+      "id": "ts_bin_1w_normalized_to_7d",
+      "category": "timestamps",
+      "description": "bin(timestamp, 1w) normalizes to 7d UTC Unix epoch timestamp buckets",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | extend bucket = bin(timestamp, 1w) | summarize cnt = count() by bucket | sort bucket asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["bucket", "cnt"],
+        "rows": [
+          ["2026-01-15T00:00:00Z", 10]
+        ]
+      }
+    },
+    {
+      "id": "ts_bin_5h_utc_epoch",
+      "category": "timestamps",
+      "description": "bin(timestamp, 5h) aligns to UTC Unix epoch (08:00Z and 13:00Z on 2026-01-15)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | extend bucket = bin(timestamp, 5h) | summarize cnt = count() by bucket | sort bucket asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["bucket", "cnt"],
+        "rows": [
+          ["2026-01-15T08:00:00Z", 9],
+          ["2026-01-15T13:00:00Z", 1]
+        ]
+      }
+    },
+    {
+      "id": "ts_timeseries_5h_utc_epoch",
+      "category": "timestamps",
+      "description": "timeseries 5h aligns to UTC Unix epoch (08:00Z and 13:00Z on 2026-01-15)",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | timeseries 5h | sort timestamp asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["timestamp", "count"],
+        "rows": [
+          ["2026-01-15T08:00:00Z", 9],
+          ["2026-01-15T13:00:00Z", 1]
+        ]
+      }
+    },
+    {
+      "id": "ts_iso8601_comparison",
+      "category": "timestamps",
+      "description": "ISO-8601 string literal coerced to UTC timestamp in comparison",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where timestamp >= \"2026-01-15T12:00:00Z\" | project event_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [
+          ["evt-07"],
+          ["evt-08"],
+          ["evt-09"],
+          ["evt-10"]
+        ]
+      }
+    },
+    {
+      "id": "ts_iso8601_between",
+      "category": "timestamps",
+      "description": "ISO-8601 string literals coerced to UTC timestamps in BETWEEN",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where timestamp between \"2026-01-15T11:00:00Z\" and \"2026-01-15T12:00:00Z\" | project event_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [
+          ["evt-04"],
+          ["evt-05"],
+          ["evt-06"],
+          ["evt-07"]
+        ]
+      }
+    },
+    {
+      "id": "ts_iso8601_in_list",
+      "category": "timestamps",
+      "description": "ISO-8601 string literals coerced to UTC timestamps in IN list",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where timestamp in (\"2026-01-15T10:05:00Z\", \"2026-01-15T13:05:00Z\") | project event_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [
+          ["evt-01"],
+          ["evt-10"]
+        ]
+      }
+    },
+    {
+      "id": "builtin_numeric_bin",
+      "category": "builtins",
+      "description": "Numeric bin(duration_ms, 10) lowers to portable floor-bucket arithmetic",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id in (\"evt-01\", \"evt-07\", \"evt-08\") | extend b = bin(duration_ms, 10) | project event_id, b | sort event_id asc",
+      "ordering": "ordered",
+      "float_tolerance": 1e-6,
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "b"],
+        "rows": [
+          ["evt-01", 120.0],
+          ["evt-07", 0.0],
+          ["evt-08", 40.0]
+        ]
+      }
+    },
+    {
       "id": "error_unbound_parameter",
       "category": "capability_error",
       "description": "Missing named parameter binding is rejected before rendering",
@@ -1331,6 +1487,58 @@
       "dataset": "loza_events_v1",
       "lql": "from events | where service = $missing_param",
       "parameters": {},
+      "ordering": "ordered",
+      "expect": {
+        "kind": "compile_error",
+        "code": "LQL103"
+      }
+    },
+    {
+      "id": "error_timeseries_missing_timestamp",
+      "category": "capability_error",
+      "description": "timeseries after project dropping timestamp fails at compile time with LQL103",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | project service | timeseries 5m",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "compile_error",
+        "code": "LQL103"
+      }
+    },
+    {
+      "id": "error_invalid_iso8601_timestamp",
+      "category": "capability_error",
+      "description": "Malformed ISO-8601 timestamp string in timestamp comparison fails with LQL103",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where timestamp >= \"not-a-timestamp\"",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "compile_error",
+        "code": "LQL103"
+      }
+    },
+    {
+      "id": "error_bin_invalid_types",
+      "category": "capability_error",
+      "description": "bin() with incompatible argument types fails with LQL103",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | extend b = bin(level, 10)",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "compile_error",
+        "code": "LQL103"
+      }
+    },
+    {
+      "id": "error_bin_non_positive_size",
+      "category": "capability_error",
+      "description": "bin() with non-positive bucket size fails with LQL103",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | extend b = bin(duration_ms, 0)",
       "ordering": "ordered",
       "expect": {
         "kind": "compile_error",

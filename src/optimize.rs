@@ -215,18 +215,30 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                 RequiredColumns::Subset(req) if expressions.len() == columns.len() => {
                     let mut kept_exprs = Vec::with_capacity(expressions.len());
                     let mut kept_cols = Vec::with_capacity(columns.len());
+                    let mut dropped_exprs = Vec::new();
+                    let mut dropped_cols = Vec::new();
                     for (expression, column) in expressions.into_iter().zip(columns) {
                         if req.contains(&column.name) || !is_safe_to_eliminate(&expression.expr) {
                             kept_exprs.push(expression);
                             kept_cols.push(column);
+                        } else {
+                            dropped_exprs.push(expression);
+                            dropped_cols.push(column);
                         }
                     }
                     if kept_exprs.is_empty() {
-                        // All expressions were unreferenced and safe to drop;
-                        // bypass this projection completely.
-                        return optimize_node(*input, required);
+                        if req.is_empty() {
+                            // Downstream needs no columns (e.g., COUNT(*)) and all
+                            // expressions were unreferenced and safe to drop;
+                            // bypass this projection completely.
+                            return optimize_node(*input, required);
+                        }
+                        // Downstream requested columns not produced by this projection;
+                        // never bypass a projection that drops a required column.
+                        (dropped_exprs, dropped_cols)
+                    } else {
+                        (kept_exprs, kept_cols)
                     }
-                    (kept_exprs, kept_cols)
                 }
                 _ => (expressions, columns),
             };
@@ -499,5 +511,88 @@ mod tests {
             scan_columns(&optimized.root),
             vec!["duration_ms", "service", "status_code"]
         );
+    }
+
+    #[test]
+    fn project_dropping_required_column_is_not_bypassed() {
+        use crate::ast::{Duration, DurationUnit, Expr};
+        use crate::error::Span;
+        use crate::ir::{PhysicalColumn, TypedColumn, TypedExpr, ValueType};
+
+        let scan_cols = vec![
+            TypedColumn {
+                name: "service".to_string(),
+                field_type: ValueType::String,
+                nullable: false,
+                origin: "events".to_string(),
+            },
+            TypedColumn {
+                name: "timestamp".to_string(),
+                field_type: ValueType::Timestamp,
+                nullable: false,
+                origin: "events".to_string(),
+            },
+        ];
+        let project_cols = vec![scan_cols[0].clone()];
+        let ts_cols = vec![
+            TypedColumn {
+                name: "timestamp".to_string(),
+                field_type: ValueType::Timestamp,
+                nullable: false,
+                origin: "timeseries".to_string(),
+            },
+            TypedColumn {
+                name: "count".to_string(),
+                field_type: ValueType::Int,
+                nullable: false,
+                origin: "timeseries".to_string(),
+            },
+        ];
+        let pipeline = TypedPipeline {
+            root: RelationNode::TimeSeries {
+                input: Box::new(RelationNode::Project {
+                    input: Box::new(RelationNode::Scan {
+                        source: "events".to_string(),
+                        columns: scan_cols,
+                        physical_columns: vec![
+                            PhysicalColumn {
+                                logical: "service".to_string(),
+                                physical: "service".to_string(),
+                                storage: "column".to_string(),
+                                expression: None,
+                            },
+                            PhysicalColumn {
+                                logical: "timestamp".to_string(),
+                                physical: "timestamp".to_string(),
+                                storage: "column".to_string(),
+                                expression: None,
+                            },
+                        ],
+                    }),
+                    expressions: vec![TypedExpr {
+                        expr: Expr::Column("service".to_string()),
+                        field_type: ValueType::String,
+                        nullable: false,
+                        symbol: Some("service".to_string()),
+                        span: Span::empty(0),
+                    }],
+                    columns: project_cols,
+                }),
+                interval: Duration {
+                    value: 5,
+                    unit: DurationUnit::Minutes,
+                },
+                columns: ts_cols.clone(),
+            },
+            output_schema: ts_cols,
+            language_version: "0.1".to_string(),
+            target: crate::compiler::Target::DuckDB,
+        };
+        let optimized = optimize(&pipeline);
+        assert!(matches!(
+            &optimized.root,
+            RelationNode::TimeSeries { input, .. } if matches!(input.as_ref(), RelationNode::Project { .. })
+        ));
+        assert_eq!(scan_columns(&optimized.root), vec!["service"]);
     }
 }

@@ -518,7 +518,14 @@ fn clickhouse_grouping_uses_expressions_not_ordinals() {
     assert!(
         timeseries
             .sql
-            .contains("GROUP BY toStartOfInterval(q.\"timestamp\", toIntervalMinute("),
+            .contains("GROUP BY toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalMinute("),
+        "{}",
+        timeseries.sql
+    );
+    assert!(
+        timeseries
+            .sql
+            .contains("AS `timestamp`, COUNT(*) AS `count`"),
         "{}",
         timeseries.sql
     );
@@ -1051,7 +1058,13 @@ fn typed_timestamp_and_dynamic_parameters_are_preserved() {
         timestamp.parameters[0].value,
         serde_json::json!("2026-01-01T00:00:00Z")
     );
-    assert!(timestamp.sql.contains("DateTime64(3)"));
+    assert!(
+        timestamp
+            .sql
+            .contains("parseDateTime64BestEffort({p0:String}, 3, 'UTC')"),
+        "{}",
+        timestamp.sql
+    );
 
     let dynamic = render_query_with_parameters(
         "from events | project $payload",
@@ -1823,7 +1836,7 @@ fn aggregate_bin_group_expression_is_aliased_across_dialects() {
     let duckdb = render_query(query, Target::DuckDB).unwrap();
     assert!(
         duckdb.sql.contains(
-            r#"SELECT time_bucket((? * INTERVAL '1 minute'), q."timestamp") AS "bin", COUNT(*) AS "cnt""#
+            r#"SELECT time_bucket((? * INTERVAL '1 minute'), q."timestamp", TIMESTAMP '1970-01-01 00:00:00') AS "bin", COUNT(*) AS "cnt""#
         ),
         "DuckDB: {}",
         duckdb.sql
@@ -1861,15 +1874,15 @@ fn aggregate_bin_group_expression_is_aliased_across_dialects() {
     let clickhouse = render_query(query, Target::ClickHouse).unwrap();
     assert!(
         clickhouse.sql.contains(
-            "SELECT toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `bin`, COUNT(*) AS `cnt`"
+            "SELECT toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC') AS `bin`, COUNT(*) AS `cnt`"
         ),
         "ClickHouse: {}",
         clickhouse.sql
     );
     assert!(
-        clickhouse
-            .sql
-            .contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute({p1:Int64}))"),
+        clickhouse.sql.contains(
+            "GROUP BY toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalMinute({p1:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')"
+        ),
         "ClickHouse: {}",
         clickhouse.sql
     );
@@ -1967,4 +1980,261 @@ fn aggregate_function_group_expression_is_aliased_for_downstream_filter() {
     );
     assert_eq!(clickhouse.parameters.len(), 1);
     assert_eq!(clickhouse.parameters[0].value, serde_json::json!("api"));
+}
+
+#[test]
+fn utc_epoch_bucketing_and_week_normalization_across_targets() {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let week_bin =
+            render_query("from events | project b = bin(timestamp, 1w)", target).unwrap();
+        let day7_bin =
+            render_query("from events | project b = bin(timestamp, 7d)", target).unwrap();
+        assert_eq!(
+            week_bin.sql, day7_bin.sql,
+            "1w must lower identically to 7d on {target:?}"
+        );
+        assert_eq!(week_bin.parameters, day7_bin.parameters);
+        assert_eq!(week_bin.parameters[0].value, serde_json::json!(7));
+        assert_eq!(week_bin.output_schema[0].field_type, ValueType::Timestamp);
+
+        let ts_5h = render_query("from events | timeseries 5h", target).unwrap();
+        assert_eq!(ts_5h.output_schema[0].field_type, ValueType::Timestamp);
+        assert_eq!(ts_5h.output_schema[1].field_type, ValueType::Int);
+        match target {
+            Target::DuckDB => {
+                assert!(
+                    ts_5h.sql.contains("TIMESTAMP '1970-01-01 00:00:00'"),
+                    "{}",
+                    ts_5h.sql
+                );
+            }
+            Target::ClickHouse => {
+                assert!(
+                    ts_5h
+                        .sql
+                        .contains("toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalHour("),
+                    "{}",
+                    ts_5h.sql
+                );
+                assert!(
+                    ts_5h
+                        .sql
+                        .contains("toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')"),
+                    "{}",
+                    ts_5h.sql
+                );
+                assert!(!ts_5h.sql.contains("toIntervalWeek"), "{}", week_bin.sql);
+            }
+            Target::PostgreSQL => {
+                assert!(ts_5h.sql.contains("TIMESTAMP 'epoch'"), "{}", ts_5h.sql);
+            }
+        }
+    }
+}
+
+#[test]
+fn numeric_bin_infers_type_lowers_portably_and_rejects_invalid_calls() {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let int_bin =
+            render_query("from events | extend b = bin(duration_ms, 10)", target).unwrap();
+        let b_col = int_bin
+            .output_schema
+            .iter()
+            .find(|c| c.name == "b")
+            .expect("b column");
+        assert_eq!(b_col.field_type, ValueType::Int);
+        assert!(
+            int_bin.sql.contains("FLOOR("),
+            "{target:?}: {}",
+            int_bin.sql
+        );
+        assert!(
+            !int_bin.sql.contains("time_bucket")
+                && !int_bin.sql.contains("toStartOfInterval")
+                && !int_bin.sql.contains("date_bin"),
+            "{target:?}: {}",
+            int_bin.sql
+        );
+        if target == Target::PostgreSQL {
+            assert!(
+                int_bin.sql.contains("AS DOUBLE PRECISION)"),
+                "PostgreSQL numeric bin must use floating-point division: {}",
+                int_bin.sql
+            );
+        }
+
+        let float_bin =
+            render_query("from events | project b = bin(duration_ms, 2.5)", target).unwrap();
+        assert_eq!(float_bin.output_schema[0].field_type, ValueType::Float);
+        assert!(
+            float_bin.sql.contains("FLOOR("),
+            "{target:?}: {}",
+            float_bin.sql
+        );
+
+        for invalid in [
+            "from events | extend b = bin(level, 10)",
+            "from events | extend b = bin(timestamp, 10)",
+            "from events | extend b = bin(duration_ms, 5m)",
+            "from events | extend b = bin(duration_ms, 0)",
+            "from events | extend b = bin(duration_ms, -10)",
+            "from events | extend b = bin(timestamp, 0m)",
+        ] {
+            let err = render_query(invalid, target).expect_err(invalid);
+            assert_eq!(err.diagnostics[0].code, "LQL103", "{invalid}: {err}");
+        }
+    }
+}
+
+#[test]
+fn timeseries_validates_upstream_timestamp_and_enforces_field_policies() {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let missing_ts =
+            render_query("from events | project service | timeseries 5m", target).unwrap_err();
+        assert_eq!(missing_ts.diagnostics[0].code, "LQL103", "{missing_ts}");
+
+        let wrong_type = render_query(
+            r#"from events | extend timestamp = "not-a-ts" | timeseries 5m"#,
+            target,
+        )
+        .unwrap_err();
+        assert_eq!(wrong_type.diagnostics[0].code, "LQL103", "{wrong_type}");
+
+        let zero_interval = render_query("from events | timeseries 0m", target).unwrap_err();
+        assert_eq!(
+            zero_interval.diagnostics[0].code, "LQL103",
+            "{zero_interval}"
+        );
+
+        let sensitive_policy = QueryPolicy {
+            sensitive_fields: vec!["timestamp".to_string()],
+            ..QueryPolicy::default()
+        };
+        let sensitive_err = lql::render_query_with_options(
+            "from events | timeseries 5m",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::loza_v1(target),
+            sensitive_policy,
+        )
+        .unwrap_err();
+        assert_eq!(
+            sensitive_err.diagnostics[0].code, "LQL120",
+            "{sensitive_err}"
+        );
+
+        let disallowed_policy = QueryPolicy {
+            allowed_fields: vec!["service".to_string()],
+            ..QueryPolicy::default()
+        };
+        let disallowed_err = lql::render_query_with_options(
+            "from events | timeseries 5m",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::loza_v1(target),
+            disallowed_policy,
+        )
+        .unwrap_err();
+        assert_eq!(
+            disallowed_err.diagnostics[0].code, "LQL121",
+            "{disallowed_err}"
+        );
+
+        let allowed_policy = QueryPolicy {
+            allowed_fields: vec!["timestamp".to_string()],
+            ..QueryPolicy::default()
+        };
+        let allowed_ok = lql::render_query_with_options(
+            "from events | timeseries 5m",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::loza_v1(target),
+            allowed_policy,
+        );
+        assert!(allowed_ok.is_ok(), "{target:?}: {:?}", allowed_ok);
+    }
+}
+
+#[test]
+fn iso8601_string_literals_coerce_to_utc_timestamps_and_reject_invalid_dates() {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let plan = render_query(
+            r#"from events | where timestamp >= "2026-01-04T02:00:00+02:00" and service = "api""#,
+            target,
+        )
+        .unwrap();
+        assert_eq!(plan.parameters[0].logical_type, ValueType::Timestamp);
+        assert_eq!(
+            plan.parameters[0].value,
+            serde_json::json!("2026-01-04T00:00:00Z")
+        );
+        match target {
+            Target::DuckDB => {
+                assert!(plan.sql.contains("CAST(? AS TIMESTAMP)"), "{}", plan.sql);
+                let inlined = lql::compiler::inline_parameters(&plan);
+                assert!(
+                    inlined.contains("CAST('2026-01-04T00:00:00Z' AS TIMESTAMP)"),
+                    "{inlined}"
+                );
+            }
+            Target::ClickHouse => {
+                assert!(
+                    plan.sql
+                        .contains("parseDateTime64BestEffort({p0:String}, 3, 'UTC')"),
+                    "{}",
+                    plan.sql
+                );
+                let inlined = lql::compiler::inline_parameters(&plan);
+                assert!(
+                    inlined.contains("parseDateTime64BestEffort('2026-01-04T00:00:00Z', 3, 'UTC')"),
+                    "{inlined}"
+                );
+            }
+            Target::PostgreSQL => {
+                assert!(
+                    plan.sql
+                        .contains("(CAST($1 AS TIMESTAMPTZ) AT TIME ZONE 'UTC')"),
+                    "{}",
+                    plan.sql
+                );
+                let inlined = lql::compiler::inline_parameters(&plan);
+                assert!(
+                    inlined.contains(
+                        "(CAST('2026-01-04T00:00:00Z' AS TIMESTAMPTZ) AT TIME ZONE 'UTC')"
+                    ),
+                    "{inlined}"
+                );
+            }
+        }
+
+        let between = render_query(
+            r#"from events | where timestamp between "2026-01-04T00:00:00Z" and "2026-01-05T00:00:00Z""#,
+            target,
+        )
+        .unwrap();
+        assert_eq!(between.parameters[0].logical_type, ValueType::Timestamp);
+        assert_eq!(between.parameters[1].logical_type, ValueType::Timestamp);
+
+        let in_list = render_query(
+            r#"from events | where timestamp in ("2026-01-04T00:00:00Z", "2026-01-05T00:00:00Z")"#,
+            target,
+        )
+        .unwrap();
+        assert_eq!(in_list.parameters[0].logical_type, ValueType::Timestamp);
+        assert_eq!(in_list.parameters[1].logical_type, ValueType::Timestamp);
+
+        for invalid in [
+            r#"from events | where timestamp >= "not-a-date""#,
+            r#"from events | where timestamp >= "2026-02-30T00:00:00Z""#,
+            r#"from events | where timestamp >= "2026-13-01T00:00:00Z""#,
+            r#"from events | where timestamp between "2026-01-04T00:00:00Z" and "bad""#,
+            r#"from events | where timestamp in ("2026-01-04T00:00:00Z", "bad")"#,
+        ] {
+            let err = render_query(invalid, target).expect_err(invalid);
+            assert_eq!(err.diagnostics[0].code, "LQL103", "{invalid}: {err}");
+        }
+    }
 }

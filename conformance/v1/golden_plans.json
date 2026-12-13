@@ -1193,6 +1193,134 @@
         "language_version": "0.1"
       }
     },
+    "builtin_numeric_bin": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`b` AS `b` FROM (SELECT q.`event_id` AS `event_id`, (FLOOR((q.`duration_ms`) / ({p0:Int64})) * ({p1:Int64})) AS `b` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE q.`event_id` IN ({p2:String}, {p3:String}, {p4:String})) AS q) AS q) AS q ORDER BY q.`event_id` ASC",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 10
+          },
+          {
+            "logical_type": "int",
+            "value": 10
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-07"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-08"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "b",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"b\" AS \"b\" FROM (SELECT q.\"event_id\" AS \"event_id\", (FLOOR((q.\"duration_ms\") / (?)) * (?)) AS \"b\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE q.\"event_id\" IN (?, ?, ?)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 10
+          },
+          {
+            "logical_type": "int",
+            "value": 10
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-07"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-08"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "b",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"b\" AS \"b\" FROM (SELECT q.\"event_id\" AS \"event_id\", (FLOOR(CAST((q.\"duration_ms\") AS DOUBLE PRECISION) / ($1)) * ($2)) AS \"b\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE q.\"event_id\" IN ($3, $4, $5)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 10
+          },
+          {
+            "logical_type": "int",
+            "value": 10
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-07"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-08"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "b",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
     "builtin_split_and_array_length": {
       "clickhouse": {
         "status": "compiled",
@@ -1705,6 +1833,46 @@
         "language_version": "0.1"
       }
     },
+    "error_bin_invalid_types": {
+      "clickhouse": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      },
+      "duckdb": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      },
+      "postgresql": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      }
+    },
+    "error_bin_non_positive_size": {
+      "clickhouse": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      },
+      "duckdb": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      },
+      "postgresql": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      }
+    },
     "error_invalid_arity": {
       "clickhouse": {
         "status": "compile_error",
@@ -1722,6 +1890,46 @@
         "status": "compile_error",
         "codes": [
           "LQL104"
+        ]
+      }
+    },
+    "error_invalid_iso8601_timestamp": {
+      "clickhouse": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      },
+      "duckdb": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      },
+      "postgresql": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      }
+    },
+    "error_timeseries_missing_timestamp": {
+      "clickhouse": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      },
+      "duckdb": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
+        ]
+      },
+      "postgresql": {
+        "status": "compile_error",
+        "codes": [
+          "LQL103"
         ]
       }
     },
@@ -4968,11 +5176,251 @@
         "language_version": "0.1"
       }
     },
+    "ts_bin_1w_normalized_to_7d": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`bucket` AS `bucket`, COUNT(*) AS `cnt` FROM (SELECT toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalDay({p0:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC') AS `bucket` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS q GROUP BY q.`bucket`) AS q ORDER BY q.`bucket` ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 7
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "bucket",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT time_bucket((? * INTERVAL '1 day'), q.\"timestamp\", TIMESTAMP '1970-01-01 00:00:00') AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 7
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "bucket",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT date_bin(($1 * INTERVAL '1 day'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 7
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "bucket",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "ts_bin_5h_utc_epoch": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`bucket` AS `bucket`, COUNT(*) AS `cnt` FROM (SELECT toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC') AS `bucket` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS q GROUP BY q.`bucket`) AS q ORDER BY q.`bucket` ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 5
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "bucket",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP '1970-01-01 00:00:00') AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 5
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "bucket",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 5
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "bucket",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "ts_bin_7d_utc_epoch": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`bucket` AS `bucket`, COUNT(*) AS `cnt` FROM (SELECT toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalDay({p0:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC') AS `bucket` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS q GROUP BY q.`bucket`) AS q ORDER BY q.`bucket` ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 7
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "bucket",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT time_bucket((? * INTERVAL '1 day'), q.\"timestamp\", TIMESTAMP '1970-01-01 00:00:00') AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 7
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "bucket",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT date_bin(($1 * INTERVAL '1 day'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 7
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "bucket",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
     "ts_bin_one_hour": {
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT q.`bucket` AS `bucket`, COUNT(*) AS `cnt` FROM (SELECT toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64})) AS `bucket` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS q GROUP BY q.`bucket`) AS q ORDER BY q.`bucket` ASC",
+        "sql": "SELECT * FROM (SELECT q.`bucket` AS `bucket`, COUNT(*) AS `cnt` FROM (SELECT toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC') AS `bucket` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS q GROUP BY q.`bucket`) AS q ORDER BY q.`bucket` ASC",
         "parameters": [
           {
             "logical_type": "duration",
@@ -4998,7 +5446,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP '1970-01-01 00:00:00') AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
         "parameters": [
           {
             "logical_type": "duration",
@@ -5043,6 +5491,216 @@
             "field_type": "int",
             "nullable": false,
             "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "ts_iso8601_between": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q WHERE (q.`timestamp` >= parseDateTime64BestEffort({p0:String}, 3, 'UTC') AND q.`timestamp` <= parseDateTime64BestEffort({p1:String}, 3, 'UTC'))) AS q) AS q ORDER BY q.`event_id` ASC",
+        "parameters": [
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T11:00:00Z"
+          },
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T12:00:00Z"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"timestamp\" >= CAST(? AS TIMESTAMP) AND q.\"timestamp\" <= CAST(? AS TIMESTAMP))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T11:00:00Z"
+          },
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T12:00:00Z"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"timestamp\" >= (CAST($1 AS TIMESTAMPTZ) AT TIME ZONE 'UTC') AND q.\"timestamp\" <= (CAST($2 AS TIMESTAMPTZ) AT TIME ZONE 'UTC'))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T11:00:00Z"
+          },
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T12:00:00Z"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "ts_iso8601_comparison": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q WHERE (q.`timestamp` >= parseDateTime64BestEffort({p0:String}, 3, 'UTC'))) AS q) AS q ORDER BY q.`event_id` ASC",
+        "parameters": [
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T12:00:00Z"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"timestamp\" >= CAST(? AS TIMESTAMP))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T12:00:00Z"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"timestamp\" >= (CAST($1 AS TIMESTAMPTZ) AT TIME ZONE 'UTC'))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T12:00:00Z"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "ts_iso8601_in_list": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q WHERE q.`timestamp` IN (parseDateTime64BestEffort({p0:String}, 3, 'UTC'), parseDateTime64BestEffort({p1:String}, 3, 'UTC'))) AS q) AS q ORDER BY q.`event_id` ASC",
+        "parameters": [
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T10:05:00Z"
+          },
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T13:05:00Z"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE q.\"timestamp\" IN (CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T10:05:00Z"
+          },
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T13:05:00Z"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE q.\"timestamp\" IN ((CAST($1 AS TIMESTAMPTZ) AT TIME ZONE 'UTC'), (CAST($2 AS TIMESTAMPTZ) AT TIME ZONE 'UTC'))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T10:05:00Z"
+          },
+          {
+            "logical_type": "timestamp",
+            "value": "2026-01-15T13:05:00Z"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
           }
         ],
         "language_version": "0.1"
@@ -5114,7 +5772,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT toStartOfInterval(q.\"timestamp\", toIntervalHour({p0:Int64})) AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q GROUP BY toStartOfInterval(q.\"timestamp\", toIntervalHour({p1:Int64}))) AS q ORDER BY q.`timestamp` ASC",
+        "sql": "SELECT * FROM (SELECT toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC') AS `timestamp`, COUNT(*) AS `count` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q GROUP BY toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalHour({p1:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')) AS q ORDER BY q.`timestamp` ASC",
         "parameters": [
           {
             "logical_type": "duration",
@@ -5144,7 +5802,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP '1970-01-01 00:00:00') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
         "parameters": [
           {
             "logical_type": "duration",
@@ -5175,6 +5833,174 @@
           {
             "logical_type": "duration",
             "value": 1
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "ts_timeseries_5h_utc_epoch": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC') AS `timestamp`, COUNT(*) AS `count` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q GROUP BY toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalHour({p1:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')) AS q ORDER BY q.`timestamp` ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 5
+          },
+          {
+            "logical_type": "duration",
+            "value": 5
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP '1970-01-01 00:00:00') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 5
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 5
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "ts_timeseries_7d_utc_epoch": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalDay({p0:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC') AS `timestamp`, COUNT(*) AS `count` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q GROUP BY toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalDay({p1:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')) AS q ORDER BY q.`timestamp` ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 7
+          },
+          {
+            "logical_type": "duration",
+            "value": 7
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 day'), q.\"timestamp\", TIMESTAMP '1970-01-01 00:00:00') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 7
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 day'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 7
           }
         ],
         "output_schema": [

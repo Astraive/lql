@@ -35,6 +35,21 @@ All LQL literals and bound `$name` parameters are emitted as ordered bind parame
 
 ---
 
+## 2.1 UTC Unix-Epoch Bucketing, Numeric `bin()`, and ISO-8601 Coercion
+
+All temporal bucketing (`timeseries` and timestamp `bin(ts, duration)`) is aligned to the **UTC Unix epoch** (`1970-01-01T00:00:00Z`) across all three engines:
+
+- **DuckDB:** `time_bucket(<interval>, <ts>, TIMESTAMP '1970-01-01 00:00:00')`
+- **ClickHouse:** `toDateTime64(toStartOfInterval(<ts>, <interval>, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')`
+- **PostgreSQL:** `date_bin(<interval>, <ts>, TIMESTAMP 'epoch')`
+
+Additional cross-engine guarantees:
+- **Week normalization:** `1w` (and `Nw`) is normalized to `7 * N` days aligned to UTC Unix epoch, returning a UTC timestamp type on all engines (preventing ClickHouse `Date` return-type mismatches).
+- **Numeric `bin(x, size)`:** Overloaded for `(Numeric, Numeric) -> Numeric` and lowered to portable floor-bucket arithmetic (`FLOOR(x / size) * size`, with `DOUBLE PRECISION` division on PostgreSQL for negative-value parity). Non-positive bucket sizes and invalid argument types fail at compile time with `LQL103`.
+- **ISO-8601 literal coercion:** String literals compared against `ValueType::Timestamp` operands in binary comparisons, `BETWEEN`, and `IN` lists are validated and normalized to UTC RFC 3339 at compile time (failing with `LQL103` on malformed dates) and bound as UTC timestamps (`CAST(? AS TIMESTAMP)` on DuckDB, `parseDateTime64BestEffort({pN:String}, 3, 'UTC')` on ClickHouse, and `(CAST($N AS TIMESTAMPTZ) AT TIME ZONE 'UTC')` on PostgreSQL).
+
+---
+
 ## 3. Intentional Cross-Engine Dialect Differences
 
 Every intentional difference below is declared in `conformance/v1/dialect-contract.json` under `dialect_differences` and automatically validated by `lql-diff-harness`.

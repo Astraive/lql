@@ -550,7 +550,16 @@ fn analyze_internal(
         } else {
             (&mut source_spans, &mut source_policy_spans)
         };
-        validate_policy_fields(statement, &derived_fields, &options.policy, policy_spans)?;
+        let statement_span = node_spans
+            .and_then(|nodes| nodes.statements.get(statement_index))
+            .map_or_else(|| Span::empty(0), |statement| statement.span);
+        validate_policy_fields(
+            statement,
+            statement_span,
+            &derived_fields,
+            &options.policy,
+            policy_spans,
+        )?;
         root = match statement {
             Statement::Where(expr) => {
                 let typed = type_expr(expr, &columns, options.target, spans)?;
@@ -756,6 +765,37 @@ fn analyze_internal(
                 columns: columns.clone(),
             },
             Statement::Timeseries { interval } => {
+                if interval.value == 0 {
+                    return Err(type_error_at(
+                        "timeseries interval must be positive",
+                        statement_span,
+                    ));
+                }
+                let mut ts_matches = columns.iter().filter(|column| column.name == "timestamp");
+                match (ts_matches.next(), ts_matches.next()) {
+                    (None, _) => {
+                        return Err(type_error_at(
+                            "timeseries requires an upstream 'timestamp' column of type timestamp",
+                            statement_span,
+                        ));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(type_error_at(
+                            "ambiguous field 'timestamp' appears more than once before timeseries",
+                            statement_span,
+                        ));
+                    }
+                    (Some(ts_column), None) if ts_column.field_type != ValueType::Timestamp => {
+                        return Err(type_error_at(
+                            &format!(
+                                "timeseries requires 'timestamp' column of type timestamp, found {:?}",
+                                ts_column.field_type
+                            ),
+                            statement_span,
+                        ));
+                    }
+                    (Some(_), None) => {}
+                }
                 let output = vec![
                     TypedColumn {
                         name: "timestamp".to_string(),
@@ -1012,10 +1052,39 @@ fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
 }
 fn validate_policy_fields(
     statement: &Statement,
+    statement_span: Span,
     derived_fields: &HashSet<String>,
     policy: &QueryPolicy,
     spans: &mut SourceSpanCursor<'_>,
 ) -> Result<(), DiagnosticBundle> {
+    if matches!(statement, Statement::Timeseries { .. }) {
+        if !derived_fields.contains("timestamp") {
+            if policy
+                .sensitive_fields
+                .iter()
+                .any(|field| field == "timestamp")
+            {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL120",
+                    "field 'timestamp' is sensitive and unavailable",
+                    Some(statement_span),
+                )));
+            }
+            if !policy.allowed_fields.is_empty()
+                && !policy
+                    .allowed_fields
+                    .iter()
+                    .any(|field| field == "timestamp")
+            {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL121",
+                    "field 'timestamp' is not allowed by policy",
+                    Some(statement_span),
+                )));
+            }
+        }
+        return Ok(());
+    }
     let expressions: Vec<&Expr> = match statement {
         Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
         Statement::SortBy { keys } => keys.iter().map(|(expr, _)| expr).collect(),
@@ -1265,7 +1334,7 @@ fn type_expr(
             symbol: Some("*".to_string()),
             span,
         }),
-        whole @ Expr::UnaryOp {
+        Expr::UnaryOp {
             op,
             expr: inner_expr,
         } => {
@@ -1291,7 +1360,10 @@ fn type_expr(
                 return Err(type_error_at("not requires a bool operand", span));
             }
             Ok(TypedExpr {
-                expr: whole.clone(),
+                expr: Expr::UnaryOp {
+                    op: *op,
+                    expr: Box::new(inner.expr),
+                },
                 field_type: if matches!(op, UnaryOp::Not) {
                     ValueType::Bool
                 } else {
@@ -1303,10 +1375,20 @@ fn type_expr(
             })
         }
         Expr::BinaryOp { left, op, right } => {
-            let l = type_expr(left, columns, target, spans)?;
-            let r = type_expr(right, columns, target, spans)?;
+            let mut l = type_expr(left, columns, target, spans)?;
+            let mut r = type_expr(right, columns, target, spans)?;
             if !spans.structural() {
                 span = Span::new(l.span.start, r.span.end);
+            }
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Gt | BinOp::Lt | BinOp::Gte | BinOp::Lte
+            ) {
+                if l.field_type == ValueType::Timestamp {
+                    r = coerce_timestamp_literal(r)?;
+                } else if r.field_type == ValueType::Timestamp {
+                    l = coerce_timestamp_literal(l)?;
+                }
             }
             let result_type = match op {
                 BinOp::Add
@@ -1366,48 +1448,71 @@ fn type_expr(
                 | BinOp::NotMatches => ValueType::Bool,
             };
             Ok(TypedExpr {
-                expr: expr.clone(),
+                expr: Expr::BinaryOp {
+                    left: Box::new(l.expr),
+                    op: *op,
+                    right: Box::new(r.expr),
+                },
                 field_type: result_type,
                 nullable: l.nullable || r.nullable,
                 symbol: None,
                 span,
             })
         }
-        whole @ Expr::InList {
+        Expr::InList {
             expr: value,
             values,
-            ..
+            negated,
         } => {
             let left = type_expr(value, columns, target, spans)?;
             let mut end = left.span.end;
+            let mut typed_values = Vec::with_capacity(values.len());
             for item in values {
-                end = type_expr(item, columns, target, spans)?.span.end;
+                let mut typed_item = type_expr(item, columns, target, spans)?;
+                end = typed_item.span.end;
+                if left.field_type == ValueType::Timestamp {
+                    typed_item = coerce_timestamp_literal(typed_item)?;
+                }
+                typed_values.push(typed_item.expr);
             }
             if !spans.structural() {
                 span = Span::new(left.span.start, end);
             }
             Ok(TypedExpr {
-                expr: whole.clone(),
+                expr: Expr::InList {
+                    expr: Box::new(left.expr),
+                    values: typed_values,
+                    negated: *negated,
+                },
                 field_type: ValueType::Bool,
                 nullable: left.nullable,
                 symbol: None,
                 span,
             })
         }
-        whole @ Expr::Between {
+        Expr::Between {
             expr: value,
             low,
             high,
-            ..
+            negated,
         } => {
             let left = type_expr(value, columns, target, spans)?;
-            let _low = type_expr(low, columns, target, spans)?;
-            let high = type_expr(high, columns, target, spans)?;
+            let mut typed_low = type_expr(low, columns, target, spans)?;
+            let mut typed_high = type_expr(high, columns, target, spans)?;
             if !spans.structural() {
-                span = Span::new(left.span.start, high.span.end);
+                span = Span::new(left.span.start, typed_high.span.end);
+            }
+            if left.field_type == ValueType::Timestamp {
+                typed_low = coerce_timestamp_literal(typed_low)?;
+                typed_high = coerce_timestamp_literal(typed_high)?;
             }
             Ok(TypedExpr {
-                expr: whole.clone(),
+                expr: Expr::Between {
+                    expr: Box::new(left.expr),
+                    low: Box::new(typed_low.expr),
+                    high: Box::new(typed_high.expr),
+                    negated: *negated,
+                },
                 field_type: ValueType::Bool,
                 nullable: left.nullable,
                 symbol: None,
@@ -1442,19 +1547,28 @@ fn type_expr(
                     span.end = close_paren.end;
                 }
             }
-            let signature = crate::functions::function_signature(&lower)
-                .expect("is_builtin_function and the catalog must agree");
-            let ty = match &signature.returns {
-                crate::functions::ReturnType::Fixed(value_type) => value_type.clone(),
-                crate::functions::ReturnType::Arg(index) => typed_args
-                    .get(*index)
-                    .map(|a| a.field_type.clone())
-                    .unwrap_or(ValueType::Unknown),
+            let ty = if lower == "bin" {
+                validate_bin_call(&typed_args, span)?
+            } else {
+                let signature = crate::functions::function_signature(&lower)
+                    .expect("is_builtin_function and the catalog must agree");
+                match &signature.returns {
+                    crate::functions::ReturnType::Fixed(value_type) => value_type.clone(),
+                    crate::functions::ReturnType::Arg(index) => typed_args
+                        .get(*index)
+                        .map(|a| a.field_type.clone())
+                        .unwrap_or(ValueType::Unknown),
+                }
             };
+            let nullable = typed_args.iter().any(|a| a.nullable);
+            let rebuilt_args = typed_args.into_iter().map(|a| a.expr).collect();
             Ok(TypedExpr {
-                expr: expr.clone(),
+                expr: Expr::Function {
+                    name: name.clone(),
+                    args: rebuilt_args,
+                },
                 field_type: ty,
-                nullable: typed_args.iter().any(|a| a.nullable),
+                nullable,
                 symbol: None,
                 span,
             })
@@ -1468,6 +1582,219 @@ fn type_error(message: &str) -> DiagnosticBundle {
 
 fn type_error_at(message: &str, span: Span) -> DiagnosticBundle {
     DiagnosticBundle::one(Diagnostic::error("LQL103", message, Some(span)))
+}
+
+fn validate_bin_call(typed_args: &[TypedExpr], span: Span) -> Result<ValueType, DiagnosticBundle> {
+    let value = &typed_args[0];
+    let size = &typed_args[1];
+
+    // Timestamp overload: (Timestamp | Dynamic, Duration) -> Timestamp
+    if size.field_type == ValueType::Duration
+        && matches!(value.field_type, ValueType::Timestamp | ValueType::Dynamic)
+    {
+        if let Expr::Literal(Literal::Duration(duration)) = &size.expr {
+            if duration.value == 0 {
+                return Err(type_error_at("bin() duration must be positive", size.span));
+            }
+        }
+        return Ok(ValueType::Timestamp);
+    }
+
+    // Numeric overload: (Numeric | Dynamic, Numeric | Dynamic) -> Numeric
+    let value_is_num_or_dyn =
+        value.field_type.is_numeric() || value.field_type == ValueType::Dynamic;
+    let size_is_num_or_dyn = size.field_type.is_numeric() || size.field_type == ValueType::Dynamic;
+    if value_is_num_or_dyn
+        && size_is_num_or_dyn
+        && (value.field_type.is_numeric() || size.field_type.is_numeric())
+    {
+        if let Some(numeric_size) = literal_numeric_value(&size.expr) {
+            if !numeric_size.is_finite() || numeric_size <= 0.0 {
+                return Err(type_error_at(
+                    "bin() bucket size must be positive",
+                    size.span,
+                ));
+            }
+        }
+        if value.field_type == ValueType::Float || size.field_type == ValueType::Float {
+            return Ok(ValueType::Float);
+        }
+        if value.field_type == ValueType::Decimal || size.field_type == ValueType::Decimal {
+            return Ok(ValueType::Decimal);
+        }
+        return Ok(ValueType::Int);
+    }
+
+    Err(type_error_at(
+        "bin() requires (timestamp, duration) or (numeric, numeric) arguments",
+        span,
+    ))
+}
+
+fn literal_numeric_value(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Literal(Literal::Integer(n)) => Some(*n as f64),
+        Expr::Literal(Literal::Float(f)) => Some(*f),
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr,
+        } => literal_numeric_value(expr).map(|v| -v),
+        Expr::Alias { expr, .. } => literal_numeric_value(expr),
+        _ => None,
+    }
+}
+
+fn coerce_timestamp_literal(mut typed: TypedExpr) -> Result<TypedExpr, DiagnosticBundle> {
+    if let Expr::Literal(Literal::String(raw)) = &typed.expr {
+        let normalized = parse_and_normalize_iso8601_utc(raw).ok_or_else(|| {
+            type_error_at(
+                &format!("invalid ISO-8601 timestamp literal '{raw}'"),
+                typed.span,
+            )
+        })?;
+        typed.expr = Expr::Literal(Literal::Timestamp(normalized));
+        typed.field_type = ValueType::Timestamp;
+    }
+    Ok(typed)
+}
+
+/// Validate an ISO-8601 / RFC 3339 timestamp string and normalize it to canonical
+/// UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.frac]Z`).
+fn parse_and_normalize_iso8601_utc(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    // Minimum valid format: YYYY-MM-DDTHH:MM:SS (19 bytes)
+    if bytes.len() < 19 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year = parse_ascii_digits(&input[0..4])? as i64;
+    let month = parse_ascii_digits(&input[5..7])?;
+    let day = parse_ascii_digits(&input[8..10])?;
+    let hour = parse_ascii_digits(&input[11..13])?;
+    let minute = parse_ascii_digits(&input[14..16])?;
+    let second = parse_ascii_digits(&input[17..19])?;
+
+    if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    let mut rest = &input[19..];
+    let mut frac = String::new();
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+        frac.push_str(&after_dot[..frac_len]);
+        rest = &after_dot[frac_len..];
+    }
+
+    let offset_seconds: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else {
+        let rb = rest.as_bytes();
+        if rb.len() != 6 || !matches!(rb[0], b'+' | b'-') || rb[3] != b':' {
+            return None;
+        }
+        let off_h = parse_ascii_digits(&rest[1..3])? as i64;
+        let off_m = parse_ascii_digits(&rest[4..6])? as i64;
+        if off_h > 23 || off_m > 59 {
+            return None;
+        }
+        let total = off_h * 3600 + off_m * 60;
+        if rb[0] == b'+' {
+            total
+        } else {
+            -total
+        }
+    };
+
+    let days = days_from_civil(year, month, day);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))?
+        .checked_sub(offset_seconds)?;
+
+    let utc_days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400) as u32;
+    let (uy, um, ud) = civil_from_days(utc_days);
+    if !(0..=9999).contains(&uy) {
+        return None;
+    }
+    let uh = secs_of_day / 3600;
+    let umin = (secs_of_day % 3600) / 60;
+    let usec = secs_of_day % 60;
+
+    if frac.is_empty() {
+        Some(format!(
+            "{uy:04}-{um:02}-{ud:02}T{uh:02}:{umin:02}:{usec:02}Z"
+        ))
+    } else {
+        Some(format!(
+            "{uy:04}-{um:02}-{ud:02}T{uh:02}:{umin:02}:{usec:02}.{frac}Z"
+        ))
+    }
+}
+
+fn parse_ascii_digits(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y, m as u32, d as u32)
 }
 
 fn duplicate_column_name(columns: &[TypedColumn]) -> Option<&str> {

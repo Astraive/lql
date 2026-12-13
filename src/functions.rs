@@ -86,7 +86,7 @@ pub static FUNCTION_CATALOG: &[FunctionSignature] = &[
     FunctionSignature {
         name: "bin",
         arity: Arity::Exact(2),
-        returns: ReturnType::Fixed(ValueType::Timestamp),
+        returns: ReturnType::Arg(0),
     },
     FunctionSignature {
         name: "now",

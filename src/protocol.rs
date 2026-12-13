@@ -67,6 +67,42 @@ struct CheckParams {
     #[serde(default = "default_target")]
     target: String,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+struct FormatParams {
+    query: String,
+    #[serde(default)]
+    check: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CompleteParams {
+    #[serde(default)]
+    query: String,
+    position: Option<usize>,
+    #[serde(default = "default_target")]
+    target: String,
+    #[serde(default)]
+    schema: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExplainParams {
+    query: String,
+    #[serde(default = "default_target")]
+    target: String,
+    #[serde(default)]
+    parameters: Value,
+    #[serde(default)]
+    schema: Value,
+    #[serde(default)]
+    policy: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AstParams {
+    query: String,
+}
 fn default_target() -> String {
     "duckdb".to_string()
 }
@@ -142,8 +178,8 @@ struct VersionResult {
 }
 
 #[derive(Serialize)]
-struct CompileResult {
-    plan: CompiledQuery,
+struct PlanResult<T> {
+    plan: T,
 }
 
 #[derive(Serialize)]
@@ -152,8 +188,20 @@ struct CheckResult {
 }
 
 #[derive(Serialize)]
-struct CompleteResult {
-    items: Vec<String>,
+struct FormatRpcResult {
+    formatted: String,
+    changed: bool,
+    check: bool,
+}
+
+#[derive(Serialize)]
+struct FunctionsResult {
+    functions: Vec<crate::FunctionMetadata>,
+}
+
+#[derive(Serialize)]
+struct AstResult {
+    ast: Pipeline,
 }
 
 /// Outcome of reading one bounded line from the stdio stream into a reusable
@@ -329,7 +377,7 @@ fn handle_and_write<W: Write>(writer: &mut W, request: IncomingRpcRequest<'_>) -
                 }
             };
             match compile_params(params) {
-                Ok(plan) => write_success(writer, id, CompileResult { plan }),
+                Ok(plan) => write_success(writer, id, PlanResult { plan }),
                 Err(error) => write_error(writer, id, error),
             }
         }
@@ -350,13 +398,90 @@ fn handle_and_write<W: Write>(writer: &mut W, request: IncomingRpcRequest<'_>) -
                 Err(error) => write_error(writer, id, error),
             }
         }
-        "complete" => write_success(
+        "format" => {
+            let raw_params = request.params.map(RawValue::get).unwrap_or("null");
+            let params = match serde_json::from_str::<FormatParams>(raw_params) {
+                Ok(params) => params,
+                Err(error) => {
+                    return write_error(
+                        writer,
+                        id,
+                        rpc_error("invalid_params", &error.to_string(), None),
+                    );
+                }
+            };
+            match format_params(params) {
+                Ok(result) => write_success(writer, id, result),
+                Err(error) => write_error(writer, id, error),
+            }
+        }
+        "complete" => {
+            let raw_params = request.params.map(RawValue::get).unwrap_or("null");
+            let params = if raw_params.trim() == "null" {
+                CompleteParams {
+                    query: String::new(),
+                    position: None,
+                    target: default_target(),
+                    schema: Value::Null,
+                }
+            } else {
+                match serde_json::from_str::<CompleteParams>(raw_params) {
+                    Ok(params) => params,
+                    Err(error) => {
+                        return write_error(
+                            writer,
+                            id,
+                            rpc_error("invalid_params", &error.to_string(), None),
+                        );
+                    }
+                }
+            };
+            match complete_params(params) {
+                Ok(result) => write_success(writer, id, result),
+                Err(error) => write_error(writer, id, error),
+            }
+        }
+        "explain" => {
+            let raw_params = request.params.map(RawValue::get).unwrap_or("null");
+            let params = match serde_json::from_str::<ExplainParams>(raw_params) {
+                Ok(params) => params,
+                Err(error) => {
+                    return write_error(
+                        writer,
+                        id,
+                        rpc_error("invalid_params", &error.to_string(), None),
+                    );
+                }
+            };
+            match explain_params(params) {
+                Ok(plan) => write_success(writer, id, PlanResult { plan }),
+                Err(error) => write_error(writer, id, error),
+            }
+        }
+        "functions" => write_success(
             writer,
             id,
-            CompleteResult {
-                items: crate::known_fields(),
+            FunctionsResult {
+                functions: crate::functions(),
             },
         ),
+        "ast" => {
+            let raw_params = request.params.map(RawValue::get).unwrap_or("null");
+            let params = match serde_json::from_str::<AstParams>(raw_params) {
+                Ok(params) => params,
+                Err(error) => {
+                    return write_error(
+                        writer,
+                        id,
+                        rpc_error("invalid_params", &error.to_string(), None),
+                    );
+                }
+            };
+            match ast_params(params) {
+                Ok(ast) => write_success(writer, id, AstResult { ast }),
+                Err(error) => write_error(writer, id, error),
+            }
+        }
         _ => write_error(
             writer,
             id,
@@ -413,12 +538,99 @@ fn schema_for_parsed_query(pipeline: &Pipeline, document: &Value) -> Result<Sche
     Schema::from_document(document, source_name)
 }
 
+fn schema_for_query(query: &str, document: &Value, target: Target) -> Result<Schema, String> {
+    if document.is_null() {
+        return Ok(Schema::loza_v1(target));
+    }
+    let pipeline = crate::parse_diagnostics(query).map_err(|error| error.to_string())?;
+    schema_for_parsed_query(&pipeline, document)
+}
+
+/// Resolve an optional schema document for completion on potentially incomplete
+/// queries. Falls back to lexical `from <source>` detection or the first
+/// declared source in the schema document.
+pub(crate) fn schema_for_completion(
+    query: &str,
+    document: &Value,
+    target: Target,
+) -> Result<Schema, String> {
+    if document.is_null() {
+        return Ok(Schema::loza_v1(target));
+    }
+    let lexical_source = query
+        .trim_start()
+        .strip_prefix("from")
+        .or_else(|| query.trim_start().strip_prefix("FROM"))
+        .and_then(|rest| {
+            let trimmed = rest.trim_start();
+            let name = trimmed
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()?;
+            (!name.is_empty()).then_some(name)
+        });
+    if let Some(name) = lexical_source {
+        if let Ok(schema) = Schema::from_document(document, name) {
+            return Ok(schema);
+        }
+    }
+    if let Some(first_source) = document
+        .get("sources")
+        .and_then(Value::as_object)
+        .and_then(|sources| sources.keys().next())
+        .map(String::as_str)
+    {
+        return Schema::from_document(document, first_source);
+    }
+    Schema::from_document(document, "events")
+}
+
 fn check_params(params: CheckParams) -> Result<(), RpcError> {
     let target = parse_target(&params.target)
         .map_err(|()| rpc_error("invalid_target", "unsupported target", None))?;
     crate::analyze_source(&params.query, &analysis_options(target))
         .map(|_| ())
         .map_err(|bundle| rpc_error("check_failed", "LQL check failed", Some(bundle)))
+}
+
+fn format_params(params: FormatParams) -> Result<FormatRpcResult, RpcError> {
+    crate::format(&params.query)
+        .map(|result| FormatRpcResult {
+            formatted: result.formatted,
+            changed: result.changed,
+            check: params.check,
+        })
+        .map_err(|bundle| rpc_error("format_failed", "LQL format failed", Some(bundle)))
+}
+
+fn complete_params(params: CompleteParams) -> Result<crate::CompletionResult, RpcError> {
+    let target = parse_target(&params.target)
+        .map_err(|()| rpc_error("invalid_target", "unsupported target", None))?;
+    let schema = schema_for_completion(&params.query, &params.schema, target)
+        .map_err(|error| rpc_error("invalid_schema", &error, None))?;
+    let position = params.position.unwrap_or(params.query.len());
+    Ok(crate::complete(&params.query, position, target, &schema))
+}
+
+fn explain_params(params: ExplainParams) -> Result<crate::ExplainPlan, RpcError> {
+    let target = parse_target(&params.target)
+        .map_err(|()| rpc_error("invalid_target", "unsupported target", None))?;
+    let policy = QueryPolicy::from_value(&params.policy)
+        .map_err(|error| rpc_error("invalid_policy", &error, None))?;
+    let schema = schema_for_query(&params.query, &params.schema, target)
+        .map_err(|error| rpc_error("invalid_schema", &error, None))?;
+    let options = crate::AnalysisOptions {
+        schema,
+        target,
+        policy,
+        language_version: LANGUAGE_VERSION.to_string(),
+    };
+    crate::explain_with_parameters(&params.query, &options, &params.parameters)
+        .map_err(|bundle| rpc_error("explain_failed", "LQL explain failed", Some(bundle)))
+}
+
+fn ast_params(params: AstParams) -> Result<Pipeline, RpcError> {
+    crate::ast(&params.query)
+        .map_err(|bundle| rpc_error("ast_failed", "LQL parse failed", Some(bundle)))
 }
 
 fn rpc_error(code: &str, message: &str, diagnostics: Option<DiagnosticBundle>) -> RpcError {
@@ -928,6 +1140,132 @@ mod tests {
         clamp_line_buffer(&mut buf);
         assert!(buf.is_empty());
         assert!(buf.capacity() <= LINE_BUF_MAX_RETAINED_CAPACITY);
+    }
+
+    fn rpc_call(id: u32, method: &str, params: Value) -> Value {
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": id,
+                "method": method,
+                "protocol_version": PROTOCOL_VERSION,
+                "language_version": LANGUAGE_VERSION,
+                "params": params
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        serde_json::from_slice(&output).unwrap()
+    }
+
+    #[test]
+    fn stdio_format_returns_canonical_output_and_diagnostics_on_error() {
+        let res = rpc_call(
+            30,
+            "format",
+            json!({"query": "FROM events | WHERE level = 'error' | TAKE 5"}),
+        );
+        assert!(res["error"].is_null());
+        assert_eq!(
+            res["result"]["formatted"],
+            "from events\n| where level = \"error\"\n| limit 5"
+        );
+        assert_eq!(res["result"]["changed"], true);
+
+        let err = rpc_call(31, "format", json!({"query": "from events | where"}));
+        assert_eq!(err["error"]["code"], "format_failed");
+        assert!(err["error"]["diagnostics"].is_array());
+    }
+
+    #[test]
+    fn stdio_complete_uses_query_position_target_and_custom_schema() {
+        let query = "from audit | extend extra_ms = 1 | where ext";
+        let res = rpc_call(
+            32,
+            "complete",
+            json!({
+                "query": query,
+                "position": query.len(),
+                "target": "duckdb",
+                "schema": {
+                    "schema_version": "v1",
+                    "sources": {
+                        "audit": {
+                            "physical": "audit_rows",
+                            "fields": [{
+                                "name": "external_id",
+                                "field_type": "string",
+                                "nullable": false,
+                                "physical": {
+                                    "source": "audit_rows",
+                                    "column": "external_id",
+                                    "storage": "projection"
+                                }
+                            }]
+                        }
+                    }
+                }
+            }),
+        );
+        assert!(res["error"].is_null());
+        let labels: Vec<&str> = res["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["label"].as_str())
+            .collect();
+        assert!(labels.contains(&"external_id"), "got {labels:?}");
+        assert!(labels.contains(&"extra_ms"), "got {labels:?}");
+    }
+
+    #[test]
+    fn stdio_explain_returns_redacted_plan_and_diagnostics_on_error() {
+        let res = rpc_call(
+            33,
+            "explain",
+            json!({
+                "query": r#"from events | where message = "secret-lit" and event_id = $tok | summarize p95(duration_ms) by service"#,
+                "target": "clickhouse",
+                "parameters": {"tok": {"type": "string", "value": "secret-param"}}
+            }),
+        );
+        assert!(res["error"].is_null());
+        let serialized = serde_json::to_string(&res).unwrap();
+        assert!(!serialized.contains("secret-lit"));
+        assert!(!serialized.contains("secret-param"));
+        assert_eq!(res["result"]["plan"]["target"], "clickhouse");
+        assert!(res["result"]["plan"]["stages"].is_array());
+        assert!(res["result"]["plan"]["capabilities"].is_array());
+
+        let err = rpc_call(
+            34,
+            "explain",
+            json!({"query": "from events | where missing_col = 1", "target": "duckdb"}),
+        );
+        assert_eq!(err["error"]["code"], "explain_failed");
+        assert_eq!(err["error"]["diagnostics"][0]["code"], "LQL102");
+    }
+
+    #[test]
+    fn stdio_functions_and_ast_return_structured_payloads() {
+        let funcs = rpc_call(35, "functions", Value::Null);
+        assert!(funcs["error"].is_null());
+        let list = funcs["result"]["functions"].as_array().unwrap();
+        assert_eq!(list.len(), crate::functions::FUNCTION_CATALOG.len());
+
+        let ast_res = rpc_call(36, "ast", json!({"query": "from events | limit 3"}));
+        assert!(ast_res["error"].is_null());
+        assert_eq!(
+            ast_res["result"]["ast"]["statements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let ast_err = rpc_call(37, "ast", json!({"query": "not a valid query"}));
+        assert_eq!(ast_err["error"]["code"], "ast_failed");
+        assert!(ast_err["error"]["diagnostics"].is_array());
     }
 
     #[test]

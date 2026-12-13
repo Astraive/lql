@@ -43,17 +43,18 @@ Every intentional difference below is declared in `conformance/v1/dialect-contra
 
 - **Rendering:**
   - DuckDB: `CASE` mapping over `LOWER(TYPEOF(expr))`
-  - ClickHouse: `CASE` mapping over normalized `toTypeName(expr)`
+  - ClickHouse: `CASE` mapping over `lower(replaceRegexpOne(replaceRegexpOne(toTypeName(expr), '^LowCardinality\\((.*)\\)$', '\\1'), '^Nullable\\((.*)\\)$', '\\1'))`
   - PostgreSQL: `CASE` mapping over `LOWER(CAST(pg_typeof(expr) AS TEXT))`
-- **Behavior:** All three engines normalize native type names into canonical LQL type labels (for example, `string`/`int` for string and integer columns).
-- **Harness Rule:** `per_engine_expected` — asserts canonical LQL type strings per engine.
+- **Behavior:** Standard LQL types are normalized across all three engines to canonical LQL type names (`string`, `int`, `float`, `decimal`, `bool`, `timestamp`, `duration`, `array`, `json`, `object`, `unknown`), falling back to the lowercase engine-native type name for unmapped types.
+- **Harness Rule:** `per_engine_expected` — asserts canonical normalized type strings (`string`, `int`) across all three engines.
 
 ### 3.2 `integer_division` — `/` on Integer Operands
 
-- **Rendering:**
-  - DuckDB / ClickHouse: `left / right`
-  - PostgreSQL: `CAST(left AS DOUBLE PRECISION) / right`
-- **Behavior:** All three engines perform floating-point division (`250 / 100` -> `2.5`).
+- **Rendering:** `left / right` on DuckDB and ClickHouse; `CAST(left AS DOUBLE PRECISION) / right` on PostgreSQL.
+- **Behavior:**
+  - DuckDB: floating-point division (`250 / 100` -> `2.5`)
+  - ClickHouse: floating-point division (`250 / 100` -> `2.5`)
+  - PostgreSQL: floating-point division (`250 / 100` -> `2.5`)
 - **Harness Rule:** `per_engine_expected` — asserts `2.5` on DuckDB, ClickHouse, and PostgreSQL.
 
 ### 3.3 `null_sort_order` — Default `NULL` Placement in `sort`

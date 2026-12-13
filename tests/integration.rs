@@ -1956,6 +1956,245 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     assert!(lql::parse_with_max_depth(shallow, 10).is_ok());
 }
 
+fn loza_schema_with_private_fields(target: Target, private_fields: &[&str]) -> Schema {
+    let mut document: serde_json::Value =
+        serde_json::from_str(include_str!("../schemas/loza-v1.json")).expect("bundled schema");
+    let fields = document["sources"]["events"]["fields"]
+        .as_array_mut()
+        .expect("events fields");
+    for field in fields {
+        if let Some(name) = field.get("name").and_then(serde_json::Value::as_str) {
+            if private_fields.contains(&name) {
+                field["sensitivity"] = serde_json::json!("private");
+            }
+        }
+    }
+    let mut schema = Schema::from_document(&document, "events").expect("valid schema");
+    if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
+        schema.table = "loza_events".to_string();
+    }
+    schema
+}
+
+#[test]
+fn unprojected_queries_prune_sensitive_and_raw_columns_across_all_targets() {
+    for target in Target::ALL {
+        let policy = QueryPolicy {
+            sensitive_fields: vec!["message".to_string(), "user.email".to_string()],
+            ..QueryPolicy::default()
+        };
+        let plan = lql::render_query_with_options(
+            "from events | limit 5",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::default_for(target),
+            policy,
+        )
+        .expect("unprojected query under sensitive policy should compile");
+
+        let output_names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
+        assert!(
+            !output_names.contains(&"message"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            !output_names.contains(&"user"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            !output_names.contains(&"user.email"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            !output_names.contains(&"raw"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            output_names.contains(&"service"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            output_names.contains(&"user.id"),
+            "{target:?}: {output_names:?}"
+        );
+
+        let quote = |name: &str| match target {
+            Target::ClickHouse => format!("`{name}`"),
+            Target::DuckDB | Target::PostgreSQL => format!("\"{name}\""),
+        };
+        assert!(
+            !plan.sql.contains(&format!("AS {}", quote("message"))),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains(&format!("AS {}", quote("user"))),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains(&format!("AS {}", quote("user.email"))),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains(&format!("AS {}", quote("raw"))),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains(&format!(
+                "SELECT * FROM {}",
+                quote(
+                    if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
+                        "loza_events"
+                    } else {
+                        "events"
+                    }
+                )
+            )),
+            "{target:?}: {}",
+            plan.sql
+        );
+
+        // Same behavior when sensitivity comes from the schema instead of QueryPolicy.
+        let schema_plan = lql::render_query_with_options(
+            "from events | limit 5",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            loza_schema_with_private_fields(target, &["message", "user.email"]),
+            QueryPolicy::default(),
+        )
+        .expect("unprojected query under sensitive schema should compile");
+        let schema_names: Vec<&str> = schema_plan
+            .output_schema
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(schema_names, output_names, "{target:?}");
+        assert_eq!(schema_plan.sql, plan.sql, "{target:?}");
+    }
+}
+
+#[test]
+fn unprojected_queries_with_allowed_fields_render_explicit_select_across_all_targets() {
+    for target in Target::ALL {
+        let policy = QueryPolicy {
+            allowed_fields: vec!["level".to_string()],
+            ..QueryPolicy::default()
+        };
+        let plan = lql::render_query_with_options(
+            "from events | limit 5",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::default_for(target),
+            policy,
+        )
+        .expect("allowlisted unprojected query should compile");
+
+        let output_names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(output_names, vec!["level"], "{target:?}");
+
+        let expected_scan = match target {
+            Target::DuckDB => r#"SELECT "events"."level" AS "level" FROM "events""#,
+            Target::PostgreSQL => r#"SELECT "loza_events"."level" AS "level" FROM "loza_events""#,
+            Target::ClickHouse => "SELECT `loza_events`.`level` AS `level` FROM `loza_events`",
+        };
+        assert!(
+            plan.sql.contains(expected_scan),
+            "{target:?}: expected {expected_scan} in {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains("SELECT * FROM \"events\"")
+                && !plan.sql.contains("SELECT * FROM \"loza_events\"")
+                && !plan.sql.contains("SELECT * FROM `loza_events`"),
+            "{target:?}: must not fall back to SELECT * on base table: {}",
+            plan.sql
+        );
+    }
+}
+
+#[test]
+fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_targets() {
+    for target in Target::ALL {
+        let policy = QueryPolicy {
+            allowed_fields: vec!["service".to_string(), "duration_ms".to_string()],
+            ..QueryPolicy::default()
+        };
+        let scope = serde_json::json!({
+            "collector": "collector-a",
+            "environment": "prod"
+        });
+        let plan = lql::render_query_with_options(
+            "from events | limit 5",
+            target,
+            &serde_json::Value::Null,
+            &scope,
+            Schema::default_for(target),
+            policy.clone(),
+        )
+        .expect("scoped query with restrictive allowlist should compile");
+
+        let output_names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            output_names,
+            vec!["duration_ms", "service", "service.name", "service.version"],
+            "{target:?}"
+        );
+        assert!(plan.sql.contains("WHERE"), "{target:?}: {}", plan.sql);
+        assert!(
+            plan.parameters
+                .iter()
+                .any(|p| p.value == serde_json::json!("collector-a")),
+            "{target:?}: {:?}",
+            plan.parameters
+        );
+        assert!(
+            plan.parameters
+                .iter()
+                .any(|p| p.value == serde_json::json!("prod")),
+            "{target:?}: {:?}",
+            plan.parameters
+        );
+
+        let quote = |name: &str| match target {
+            Target::ClickHouse => format!("`{name}`"),
+            Target::DuckDB | Target::PostgreSQL => format!("\"{name}\""),
+        };
+        assert!(
+            plan.sql.contains(&format!(
+                "SELECT q.{} AS {}, q.{} AS {}, q.{} AS {}, q.{} AS {} FROM",
+                quote("duration_ms"),
+                quote("duration_ms"),
+                quote("service"),
+                quote("service"),
+                quote("service.name"),
+                quote("service.name"),
+                quote("service.version"),
+                quote("service.version"),
+            )),
+            "{target:?}: outer projection should prune scope columns: {}",
+            plan.sql
+        );
+
+        // User-authored references to non-allowlisted scope columns are still rejected.
+        let err = lql::render_query_with_options(
+            "from events | project collector",
+            target,
+            &serde_json::Value::Null,
+            &scope,
+            Schema::default_for(target),
+            policy,
+        )
+        .expect_err("explicit reference to non-allowlisted scope column must fail");
+        assert_eq!(err.diagnostics[0].code, "LQL121", "{target:?}: {err}");
+    }
+}
+
 #[test]
 fn canonical_loza_v1_scan_and_extend_then_where_omit_synthetic_ts() {
     let queries = [

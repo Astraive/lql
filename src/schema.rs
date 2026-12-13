@@ -318,7 +318,13 @@ impl Schema {
     }
 
     pub fn is_sensitive(&self, name: &str) -> bool {
-        self.sensitivity.contains(name)
+        self.sensitivity
+            .iter()
+            .any(|field| field_paths_overlap(name, field))
+    }
+
+    pub fn has_sensitive_fields(&self) -> bool {
+        !self.sensitivity.is_empty()
     }
 
     /// Get the SQL expression for a field. Identifiers are quoted and field
@@ -371,6 +377,15 @@ impl Schema {
     pub fn field_names(&self) -> Vec<&str> {
         self.columns.keys().map(|s| s.as_str()).collect()
     }
+}
+
+/// Returns true when two dot-delimited field paths are identical or one is a
+/// parent/child path of the other (e.g. `user` and `user.email`), without
+/// matching unrelated shared prefixes (e.g. `user` and `user_id`).
+pub(crate) fn field_paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('.'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
 }
 
 fn parse_field_type(name: &str) -> Result<FieldType, String> {
@@ -583,6 +598,50 @@ mod revisioned_document_tests {
         );
         assert!(!schema.nullable("message"));
         assert!(schema.is_sensitive("message"));
+        assert!(schema.has_sensitive_fields());
+    }
+
+    #[test]
+    fn sensitivity_matches_parent_and_child_paths_without_prefix_collisions() {
+        let document = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "user.email",
+                            "field_type": "string",
+                            "sensitivity": "private",
+                            "physical": { "column": "raw", "storage": "raw" }
+                        },
+                        {
+                            "name": "http",
+                            "field_type": "object",
+                            "sensitivity": "pii",
+                            "physical": { "column": "raw", "storage": "raw" }
+                        },
+                        {
+                            "name": "user_id",
+                            "field_type": "string",
+                            "sensitivity": "public",
+                            "physical": { "column": "user_id", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&document, "events").expect("schema document");
+        assert!(schema.has_sensitive_fields());
+        assert!(schema.is_sensitive("user.email"));
+        assert!(schema.is_sensitive("user"));
+        assert!(schema.is_sensitive("user.email.domain"));
+        assert!(!schema.is_sensitive("user.id"));
+        assert!(!schema.is_sensitive("user_id"));
+        assert!(schema.is_sensitive("http"));
+        assert!(schema.is_sensitive("http.client_ip"));
+        assert!(!schema.is_sensitive("http_status"));
+        assert!(!Schema::default_for(crate::compiler::Target::DuckDB).has_sensitive_fields());
     }
 
     fn document_with_names(name: &str, column: &str, table: &str) -> serde_json::Value {

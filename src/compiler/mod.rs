@@ -154,6 +154,7 @@ fn render_relation(
             source,
             columns,
             physical_columns,
+            filtered: _,
         } => {
             let table = quote_identifier(source, ctx.target);
             if columns.is_empty() {
@@ -1396,6 +1397,7 @@ mod tests {
                             storage: "column".to_string(),
                             expression: None,
                         }],
+                        filtered: false,
                     }),
                     name: alias.to_string(),
                     expr: TypedExpr {
@@ -1443,6 +1445,7 @@ mod tests {
                     storage: "raw".to_string(),
                     expression: None,
                 }],
+                filtered: false,
             },
             output_schema: columns,
             language_version: "0.1".to_string(),

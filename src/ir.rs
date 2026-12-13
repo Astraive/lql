@@ -142,7 +142,7 @@ impl RelationNode {
         match self {
             Self::Project { expressions, .. } | Self::Distinct { expressions, .. } => expressions
                 .iter()
-                .any(|expression| is_wildcard_projection_expr(&expression.expr)),
+                .any(|expression| expression.expr.is_wildcard()),
             Self::Filter { input, .. }
             | Self::Sort { input, .. }
             | Self::Limit { input, .. }
@@ -395,9 +395,11 @@ impl<'a> SourceSpanCursor<'a> {
         self.token_spans
             .iter()
             .rev()
-            .take_while(|span| span.end <= before)
+            .skip_while(|span| span.end > before)
             .find(|span| {
-                self.source.get(span.start..span.end) == Some(operator)
+                self.source
+                    .get(span.start..span.end)
+                    .is_some_and(|text| text.eq_ignore_ascii_case(operator))
                     && self
                         .source
                         .get(span.end..before)
@@ -874,7 +876,6 @@ fn analyze_internal(
             columns: columns.clone(),
         };
     }
-    prune_scan_projections(&mut root);
     Ok(TypedPipeline {
         output_schema: columns,
         root,
@@ -883,197 +884,6 @@ fn analyze_internal(
     })
 }
 
-#[derive(Debug, Clone)]
-enum NeededColumns {
-    All,
-    Subset(HashSet<String>),
-}
-
-impl NeededColumns {
-    fn insert_expr(&mut self, expr: &Expr) {
-        if let Self::Subset(cols) = self {
-            collect_expr_columns(expr, cols);
-        }
-    }
-}
-
-fn collect_expr_columns(expr: &Expr, out: &mut HashSet<String>) {
-    match expr {
-        Expr::Column(name) if name != "*" => {
-            out.insert(name.clone());
-            if let Some(root) = name.split('.').next() {
-                if root == "attrs" {
-                    out.insert("attrs".to_string());
-                }
-            }
-        }
-        Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => collect_expr_columns(expr, out),
-        Expr::BinaryOp { left, right, .. } => {
-            collect_expr_columns(left, out);
-            collect_expr_columns(right, out);
-        }
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_expr_columns(arg, out);
-            }
-        }
-        Expr::InList { expr, values, .. } => {
-            collect_expr_columns(expr, out);
-            for value in values {
-                collect_expr_columns(value, out);
-            }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_columns(expr, out);
-            collect_expr_columns(low, out);
-            collect_expr_columns(high, out);
-        }
-        Expr::Column(_) | Expr::Parameter(_) | Expr::Literal(_) | Expr::Wildcard => {}
-    }
-}
-
-fn prune_scan_projections(root: &mut RelationNode) {
-    prune_node_projections(root, NeededColumns::All);
-}
-
-fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
-    match node {
-        RelationNode::Scan {
-            columns,
-            physical_columns,
-            ..
-        } => {
-            if let NeededColumns::Subset(required) = needed {
-                let mut kept_columns: Vec<TypedColumn> = columns
-                    .iter()
-                    .filter(|column| required.contains(&column.name))
-                    .cloned()
-                    .collect();
-                if kept_columns.is_empty() {
-                    if let Some(fallback) = columns
-                        .iter()
-                        .find(|column| {
-                            physical_columns.iter().any(|mapping| {
-                                mapping.logical == column.name && mapping.storage == "projection"
-                            })
-                        })
-                        .or_else(|| columns.first())
-                    {
-                        kept_columns.push(fallback.clone());
-                    }
-                }
-                let kept_names: HashSet<&str> = kept_columns
-                    .iter()
-                    .map(|column| column.name.as_str())
-                    .collect();
-                physical_columns.retain(|mapping| kept_names.contains(mapping.logical.as_str()));
-                *columns = kept_columns;
-            }
-        }
-        RelationNode::Filter {
-            input, predicate, ..
-        } => {
-            let mut child_needed = needed;
-            child_needed.insert_expr(&predicate.expr);
-            prune_node_projections(input, child_needed);
-        }
-        RelationNode::Sort { input, keys, .. } => {
-            let mut child_needed = needed;
-            for (expr, _) in keys {
-                child_needed.insert_expr(&expr.expr);
-            }
-            prune_node_projections(input, child_needed);
-        }
-        RelationNode::Limit { input, .. } | RelationNode::Offset { input, .. } => {
-            prune_node_projections(input, needed);
-        }
-        RelationNode::Project {
-            input, expressions, ..
-        }
-        | RelationNode::Distinct {
-            input, expressions, ..
-        } => {
-            let has_wildcard = expressions
-                .iter()
-                .any(|expression| is_wildcard_projection_expr(&expression.expr));
-            let child_needed = if has_wildcard {
-                NeededColumns::All
-            } else {
-                let mut set = HashSet::new();
-                for expression in expressions {
-                    collect_expr_columns(&expression.expr, &mut set);
-                }
-                NeededColumns::Subset(set)
-            };
-            prune_node_projections(input, child_needed);
-        }
-        RelationNode::Aggregate {
-            input,
-            aggregations,
-            groups,
-            ..
-        } => {
-            let mut set = HashSet::new();
-            for group in groups {
-                collect_expr_columns(&group.expr, &mut set);
-            }
-            for agg in aggregations {
-                if let Some(arg) = &agg.arg {
-                    collect_expr_columns(&arg.expr, &mut set);
-                }
-            }
-            prune_node_projections(input, NeededColumns::Subset(set));
-        }
-        RelationNode::TimeSeries { input, .. } => {
-            let mut set = HashSet::new();
-            set.insert("timestamp".to_string());
-            prune_node_projections(input, NeededColumns::Subset(set));
-        }
-        RelationNode::Extend {
-            input,
-            name,
-            expr,
-            columns,
-        } => {
-            let child_needed = match needed {
-                NeededColumns::All => NeededColumns::All,
-                NeededColumns::Subset(mut set) => {
-                    if input.preserves_wildcard_output()
-                        && !input.columns().iter().any(|column| column.name == *name)
-                    {
-                        NeededColumns::All
-                    } else {
-                        let is_fallible = !crate::optimize::is_safe_to_eliminate(&expr.expr);
-                        let mut kept: Vec<TypedColumn> = columns
-                            .iter()
-                            .filter(|column| {
-                                set.contains(&column.name) || (is_fallible && column.name == *name)
-                            })
-                            .cloned()
-                            .collect();
-                        if kept.is_empty() {
-                            if let Some(extended) =
-                                columns.iter().find(|column| column.name == *name)
-                            {
-                                kept.push(extended.clone());
-                                set.insert(name.clone());
-                            }
-                        }
-                        *columns = kept;
-                        let needs_extended = set.remove(name.as_str());
-                        if needs_extended || is_fallible {
-                            collect_expr_columns(&expr.expr, &mut set);
-                        }
-                        NeededColumns::Subset(set)
-                    }
-                }
-            };
-            prune_node_projections(input, child_needed);
-        }
-    }
-}
 fn validate_policy_fields(
     statement: &Statement,
     derived_fields: &HashSet<String>,
@@ -1644,10 +1454,6 @@ fn duplicate_column_name(columns: &[TypedColumn]) -> Option<&str> {
     })
 }
 
-fn is_wildcard_projection_expr(expression: &Expr) -> bool {
-    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
-}
-
 fn projection_columns(
     expressions: &[TypedExpr],
     input_columns: &[TypedColumn],
@@ -1655,9 +1461,7 @@ fn projection_columns(
 ) -> Vec<TypedColumn> {
     let mut columns = Vec::new();
     for expr in expressions {
-        if matches!(&expr.expr, Expr::Wildcard)
-            || matches!(&expr.expr, Expr::Column(name) if name == "*")
-        {
+        if expr.expr.is_wildcard() {
             columns.extend(input_columns.iter().cloned());
         } else {
             columns.push(TypedColumn {
@@ -1912,6 +1716,71 @@ mod policy_tests {
     }
 
     #[test]
+    fn preceding_operator_matches_unary_not_uppercase_and_minus_before_trailing_tokens() {
+        let cases = [
+            (
+                "# café\nfrom events | where not service | limit 10",
+                "not",
+                "not service",
+            ),
+            (
+                "# café\nfrom events | where NOT service | limit 10",
+                "not",
+                "NOT service",
+            ),
+            (
+                "# café\nfrom events | where -service = 1 | limit 10",
+                "-",
+                "-service",
+            ),
+        ];
+
+        for (input, op, expected_slice) in cases {
+            let parsed = crate::parse_spanned(input).expect("query should parse");
+            let cursor = SourceSpanCursor::new(input, &parsed.token_spans);
+            let service_start = input.find("service").unwrap();
+            let op_span = cursor.preceding_operator(service_start, op);
+            assert!(input.is_char_boundary(op_span.start));
+            assert!(input.is_char_boundary(op_span.end));
+            assert_eq!(
+                &input[op_span.start..service_start + "service".len()],
+                expected_slice
+            );
+
+            let err = analyze_with_spans(
+                &parsed.pipeline,
+                &AnalysisOptions::duckdb(),
+                input,
+                &parsed.token_spans,
+                None,
+            )
+            .expect_err("unary operator on string column should fail type check");
+            let span = err.diagnostics[0]
+                .primary_span
+                .expect("diagnostic should have primary span");
+            assert!(input.is_char_boundary(span.start));
+            assert!(input.is_char_boundary(span.end));
+            assert_eq!(&input[span.start..span.end], expected_slice);
+        }
+    }
+
+    #[test]
+    fn preceding_operator_returns_empty_span_when_absent() {
+        let input = "from events | where service = \"x\" | limit 10";
+        let parsed = crate::parse_spanned(input).expect("query should parse");
+        let cursor = SourceSpanCursor::new(input, &parsed.token_spans);
+        let service_start = input.find("service").unwrap();
+        assert_eq!(
+            cursor.preceding_operator(service_start, "not"),
+            Span::empty(service_start)
+        );
+        assert_eq!(
+            cursor.preceding_operator(service_start, "-"),
+            Span::empty(service_start)
+        );
+    }
+
+    #[test]
     fn scan_projections_are_pruned_to_query_and_scope_columns() {
         let mut options = AnalysisOptions::duckdb();
         options.schema = Schema::loza_v1(Target::DuckDB);
@@ -1936,11 +1805,24 @@ mod policy_tests {
             }
         }
 
+        let expected_schema_cols = schema_columns(&options.schema).len();
+        let RelationNode::Scan {
+            columns: unopt_columns,
+            physical_columns: unopt_physical,
+            ..
+        } = find_scan(&typed.root)
+        else {
+            unreachable!();
+        };
+        assert_eq!(unopt_columns.len(), expected_schema_cols);
+        assert_eq!(unopt_physical.len(), expected_schema_cols);
+
+        let optimized = crate::optimize::optimize(&typed);
         let RelationNode::Scan {
             columns,
             physical_columns,
             ..
-        } = find_scan(&typed.root)
+        } = find_scan(&optimized.root)
         else {
             unreachable!();
         };

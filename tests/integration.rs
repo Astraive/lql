@@ -978,7 +978,10 @@ fn parameter_order_follows_generated_sql_text() {
         Target::DuckDB,
     )
     .unwrap();
-    assert!(plan.sql.find("quantile_cont(").unwrap() < plan.sql.find("NOW() -").unwrap());
+    assert!(
+        plan.sql.find("quantile_cont(").unwrap()
+            < plan.sql.find("CAST(NOW() AS TIMESTAMP) -").unwrap()
+    );
     assert_eq!(plan.parameters[0].value, serde_json::json!(0.95));
     assert_eq!(plan.parameters[1].value, serde_json::json!(24));
 }
@@ -1964,7 +1967,7 @@ fn raw_nested_typed_and_null_queries_compile_across_all_targets() {
         .unwrap()
         .contains("JSONExtract(`loza_events`.`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`"));
     assert!(compile_to_postgres(q_nested).unwrap().contains(
-        "(\"events\".\"raw\"::jsonb -> 'deployment' ->> 'environment') AS \"deployment.environment\""
+        "(\"loza_events\".\"raw\"::jsonb -> 'deployment' ->> 'environment') AS \"deployment.environment\""
     ));
 
     // 2. Numeric raw field
@@ -1977,7 +1980,7 @@ fn raw_nested_typed_and_null_queries_compile_across_all_targets() {
     ));
     assert!(compile_to_postgres(q_int)
         .unwrap()
-        .contains("CASE WHEN jsonb_typeof(\"events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"events\".\"raw\"::jsonb ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\""));
+        .contains("CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\""));
 
     // 3. Boolean nested raw field
     let q_bool = "from events | where error.retriable = true | project event_id";
@@ -1989,7 +1992,7 @@ fn raw_nested_typed_and_null_queries_compile_across_all_targets() {
     ));
     assert!(compile_to_postgres(q_bool)
         .unwrap()
-        .contains("CASE WHEN jsonb_typeof(\"events\".\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"events\".\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\""));
+        .contains("CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\""));
 
     // 4. Null check on ClickHouse uses Nullable(String) extraction + IS NULL
     let q_null = "from events | where environment = null | project event_id";

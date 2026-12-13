@@ -285,7 +285,10 @@ impl Schema {
             col.field_type = FieldType::String;
             col.is_nested = false;
         }
-        if matches!(target, crate::compiler::Target::ClickHouse) {
+        if matches!(
+            target,
+            crate::compiler::Target::ClickHouse | crate::compiler::Target::PostgreSQL
+        ) {
             schema.table = "loza_events".to_string();
         }
         schema
@@ -1032,7 +1035,23 @@ mod sql_injection_regression_tests {
         let postgres = Schema::loza_v1(crate::compiler::Target::PostgreSQL);
         assert_eq!(
             postgres.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
-            "(\"events\".\"raw\"::jsonb ->> 'collector')"
+            "(\"loza_events\".\"raw\"::jsonb ->> 'collector')"
+        );
+    }
+
+    #[test]
+    fn loza_v1_uses_loza_events_table_for_postgres_and_clickhouse() {
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::DuckDB).table,
+            "events"
+        );
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::PostgreSQL).table,
+            "loza_events"
+        );
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::ClickHouse).table,
+            "loza_events"
         );
     }
 }

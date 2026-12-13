@@ -72,12 +72,9 @@ fn run_serve(args: &[String], command_index: usize) {
 }
 
 fn parse_cli_target(value: &str, json_output: bool) -> lql::Target {
-    match value.to_ascii_lowercase().as_str() {
-        "duckdb" => lql::Target::DuckDB,
-        "clickhouse" => lql::Target::ClickHouse,
-        "postgres" | "postgresql" => lql::Target::PostgreSQL,
-        _ => emit_message_error(json_output, &format!("unsupported target: {value}")),
-    }
+    lql::Target::parse(value).unwrap_or_else(|_| {
+        emit_message_error(json_output, &format!("unsupported target: {value}"))
+    })
 }
 
 fn analysis_options_for_target(target: lql::Target) -> lql::AnalysisOptions {
@@ -133,36 +130,169 @@ fn collect_positional_query(
 }
 
 fn run_offline(command: &str, command_args: &[String], json_output: bool) {
-    let target_override =
-        flag_value(command_args, "--target").map(|value| parse_cli_target(&value, json_output));
-    let input =
-        collect_positional_query(command_args, &["--target"], &[], true, false, json_output);
+    let default_target = if command == "compile-ch" {
+        lql::Target::ClickHouse
+    } else {
+        lql::Target::DuckDB
+    };
+    let (options, query_args) = parse_offline_args(command_args, default_target)
+        .unwrap_or_else(|error| emit_message_error(json_output, &error));
+    let mut input = if query_args.is_empty() {
+        let mut buf = String::new();
+        if let Err(err) = io::stdin().read_to_string(&mut buf) {
+            emit_message_error(json_output, &format!("failed to read stdin: {}", err));
+        }
+        buf
+    } else {
+        query_args.join(" ")
+    };
+    input = input.trim().to_string();
+    if input.is_empty() {
+        emit_message_error(json_output, "empty query");
+    }
     match command {
-        "compile" | "compile-ch" => {
-            let target = target_override.unwrap_or(if command == "compile" {
-                lql::Target::DuckDB
-            } else {
-                lql::Target::ClickHouse
-            });
-            match lql::render_query(&input, target) {
-                Ok(plan) => {
-                    let mut value = serde_json::to_value(&plan).unwrap_or_else(|_| json!({}));
-                    value["ok"] = json!(true);
-                    emit_success(json_output, value, &plan.sql);
-                }
-                Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+        "compile" | "compile-ch" => match lql::compile_with_options(&input, &options) {
+            Ok(plan) => {
+                let mut value = serde_json::to_value(&plan).unwrap_or_else(|_| json!({}));
+                value["ok"] = json!(true);
+                emit_success(json_output, value, &plan.sql);
             }
-        }
-        "check" => {
-            let target = target_override.unwrap_or(lql::Target::DuckDB);
-            match lql::analyze_source(&input, &analysis_options_for_target(target)) {
-                Ok(_) if json_output => println!("{}", json!({"ok": true, "valid": true})),
-                Ok(_) => println!("ok"),
-                Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
-            }
-        }
+            Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+        },
+        "check" => match lql::check_with_options(&input, &options) {
+            Ok(_) if json_output => println!("{}", json!({"ok": true, "valid": true})),
+            Ok(_) => println!("ok"),
+            Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+        },
         _ => unreachable!(),
     }
+}
+
+fn parse_offline_args(
+    args: &[String],
+    default_target: lql::Target,
+) -> Result<(lql::CompileOptions, Vec<String>), String> {
+    let mut options = lql::CompileOptions::new(default_target);
+    let mut params_map = serde_json::Map::new();
+    let mut query_args = Vec::new();
+    let mut index = 0;
+    let mut after_double_dash = false;
+
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if after_double_dash {
+            query_args.push(args[index].clone());
+            index += 1;
+            continue;
+        }
+        match arg {
+            "--" => {
+                after_double_dash = true;
+                index += 1;
+            }
+            "--json" => {
+                index += 1;
+            }
+            "--target" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--target requires a value".to_string())?;
+                options.target = lql::Target::parse(value)?;
+                index += 2;
+            }
+            "--param" | "--param-string" => {
+                let force_string = arg == "--param-string";
+                let raw = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("{arg} requires name=value"))?;
+                let (name, value) = parse_parameter_binding(arg, raw, force_string)?;
+                let encoded = serde_json::to_value(value)
+                    .map_err(|error| format!("parameter serialization failed: {error}"))?;
+                params_map.insert(name, encoded);
+                index += 2;
+            }
+            "--schema" => {
+                let raw = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--schema requires a JSON document or file path".to_string())?;
+                let value = load_json_arg("--schema", raw)?;
+                options.schema = if value.is_null() {
+                    lql::SchemaSource::Default
+                } else {
+                    lql::SchemaSource::Document(value)
+                };
+                index += 2;
+            }
+            "--policy" => {
+                let raw = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--policy requires a JSON document or file path".to_string())?;
+                let value = load_json_arg("--policy", raw)?;
+                options.policy = lql::QueryPolicy::from_value(&value)?;
+                index += 2;
+            }
+            "--scope" => {
+                let raw = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--scope requires a JSON object or file path".to_string())?;
+                options.scope = load_json_arg("--scope", raw)?;
+                index += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option: {flag}"));
+            }
+            _ => {
+                query_args.push(args[index].clone());
+                index += 1;
+            }
+        }
+    }
+
+    if !params_map.is_empty() {
+        options.parameters = serde_json::Value::Object(params_map);
+    }
+    Ok((options, query_args))
+}
+
+fn load_json_arg(flag: &str, raw: &str) -> Result<serde_json::Value, String> {
+    if let Some(path) = raw.strip_prefix('@') {
+        let contents = std::fs::read_to_string(path)
+            .map_err(|error| format!("failed to read {flag} file '{path}': {error}"))?;
+        return serde_json::from_str(&contents)
+            .map_err(|error| format!("invalid {flag} JSON in '{path}': {error}"));
+    }
+    match serde_json::from_str(raw) {
+        Ok(value) => Ok(value),
+        Err(json_error) => {
+            if std::path::Path::new(raw).is_file() {
+                let contents = std::fs::read_to_string(raw)
+                    .map_err(|error| format!("failed to read {flag} file '{raw}': {error}"))?;
+                serde_json::from_str(&contents)
+                    .map_err(|error| format!("invalid {flag} JSON in '{raw}': {error}"))
+            } else {
+                Err(format!("invalid {flag} JSON: {json_error}"))
+            }
+        }
+    }
+}
+
+fn parse_parameter_binding(
+    flag: &str,
+    raw: &str,
+    force_string: bool,
+) -> Result<(String, QueryValue), String> {
+    let (name, value) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("{flag} requires name=value"))?;
+    if name.is_empty() {
+        return Err(format!("{flag} name cannot be empty"));
+    }
+    let value = if force_string {
+        QueryValue::new("string", value)
+    } else {
+        typed_value(value)?
+    };
+    Ok((name.to_string(), value))
 }
 
 fn run_format(command_args: &[String], json_output: bool) {
@@ -301,14 +431,15 @@ fn run_fields(json_output: bool) {
 fn run_query(args: &[String], json_output: bool) {
     let config =
         connection_config(args).unwrap_or_else(|error| emit_message_error(json_output, &error));
+    let limit = query_limit(args).unwrap_or_else(|error| emit_message_error(json_output, &error));
     let source = query_source(args).unwrap_or_else(|error| emit_message_error(json_output, &error));
     let params =
         query_parameters(args).unwrap_or_else(|error| emit_message_error(json_output, &error));
     let client = Client::new(config)
         .unwrap_or_else(|error| emit_message_error(json_output, &error.to_string()));
     let result = client
-        .query(&source, params, query_limit(args))
-        .unwrap_or_else(|error| emit_message_error(json_output, &error.to_string()));
+        .query(&source, params, limit)
+        .unwrap_or_else(|error| emit_query_error(json_output, &error, &source));
     let format = output_format(args, json_output);
     print_result(&result, &format);
 }
@@ -321,9 +452,9 @@ fn connection_config(args: &[String]) -> Result<ConnectionConfig, String> {
     let endpoint = flag_value(args, "--endpoint");
     let collector = flag_value(args, "--collector");
     let database_connection = flag_value(args, "--database-connection");
-    let api_key = flag_value(args, "--api-key-env").and_then(|name| std::env::var(name).ok());
+    let api_key = env_flag_value(args, "--api-key-env")?;
     let username = flag_value(args, "--username");
-    let password = flag_value(args, "--password-env").and_then(|name| std::env::var(name).ok());
+    let password = env_flag_value(args, "--password-env")?;
     let env = flag_value(args, "--env");
     let service = flag_value(args, "--service");
     if flag_value(args, "--password").is_some() {
@@ -353,6 +484,28 @@ fn connection_config(args: &[String]) -> Result<ConnectionConfig, String> {
     })
 }
 
+fn env_flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let Some(name) = flag_value(args, flag) else {
+        if args.last().map(String::as_str) == Some(flag) {
+            return Err(format!("{flag} requires an environment variable name"));
+        }
+        return Ok(None);
+    };
+    if name.trim().is_empty() {
+        return Err(format!("{flag} requires an environment variable name"));
+    }
+    match std::env::var(&name) {
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        Ok(_) => Err(format!("environment variable '{name}' for {flag} is empty")),
+        Err(std::env::VarError::NotPresent) => Err(format!(
+            "environment variable '{name}' for {flag} is not set"
+        )),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "environment variable '{name}' for {flag} is not valid UTF-8"
+        )),
+    }
+}
+
 fn query_source(args: &[String]) -> Result<String, String> {
     if let Some(value) = flag_value(args, "--query") {
         return Ok(value);
@@ -379,18 +532,8 @@ fn query_parameters(args: &[String]) -> Result<HashMap<String, QueryValue>, Stri
             let raw = args
                 .get(index + 1)
                 .ok_or_else(|| format!("{flag} requires name=value"))?;
-            let (name, value) = raw
-                .split_once('=')
-                .ok_or_else(|| format!("{flag} requires name=value"))?;
-            if name.is_empty() {
-                return Err(format!("{flag} name cannot be empty"));
-            }
-            let value = if force_string {
-                QueryValue::new("string", value)
-            } else {
-                typed_value(value)?
-            };
-            result.insert(name.to_string(), value);
+            let (name, value) = parse_parameter_binding(flag, raw, force_string)?;
+            result.insert(name, value);
             index += 2;
         } else {
             index += 1;
@@ -413,16 +556,6 @@ fn typed_value(value: &str) -> Result<QueryValue, String> {
         QueryValue::try_new("string", value)
     };
     result.map_err(|error| format!("parameter serialization failed: {error}"))
-}
-
-/// Point a connection config at a new DSN while preserving every other
-/// setting (endpoint, credentials, env, service, timeouts, ...).
-///
-/// The shell's `\connect` command must not rebuild the config from
-/// `Default`, otherwise explicitly supplied credentials and endpoints are
-/// silently dropped and subsequent queries lose authentication.
-fn apply_connect(config: &mut ConnectionConfig, dsn: &str) {
-    config.dsn = Some(dsn.trim().to_string());
 }
 
 fn statement_terminator(source: &str) -> Option<usize> {
@@ -479,10 +612,10 @@ fn run_shell(args: &[String]) {
         if pending.is_empty() && command.starts_with('\\') {
             match command.split_once(' ') {
                 Some(("\\connect", dsn)) => {
-                    apply_connect(&mut config, dsn);
-                    config = reconnect(&config, dsn);
-                    match Client::new(config.clone()) {
+                    let next_config = reconnect(&config, dsn);
+                    match Client::new(next_config.clone()) {
                         Ok(next) => {
+                            config = next_config;
                             client = next;
                             println!("connected");
                         }
@@ -490,9 +623,11 @@ fn run_shell(args: &[String]) {
                     }
                 }
                 Some(("\\database", name)) => {
-                    config.database_connection = Some(name.trim().to_string());
-                    match Client::new(config.clone()) {
+                    let mut next_config = config.clone();
+                    next_config.database_connection = Some(name.trim().to_string());
+                    match Client::new(next_config.clone()) {
                         Ok(next) => {
+                            config = next_config;
                             client = next;
                             println!("database connection selected");
                         }
@@ -545,7 +680,13 @@ fn run_shell(args: &[String]) {
                         eprintln!("({} ms)", started.elapsed().as_millis());
                     }
                 }
-                Err(error) => eprintln!("{}", error),
+                Err(error) => {
+                    if let Some(rendered) = render_query_error(&error, &source) {
+                        eprintln!("{}", rendered);
+                    } else {
+                        eprintln!("{}", error);
+                    }
+                }
             }
         }
     }
@@ -597,12 +738,23 @@ fn write_csv<W: Write>(result: &lql_client::QueryResult, mut out: W) -> io::Resu
     Ok(())
 }
 
-/// Rebuild the connection for a new DSN without discarding credentials or
-/// other settings the user configured at startup.
+/// Rebuild the connection for a new DSN by resetting target/DSN-derived fields
+/// while preserving session preferences (`api_key`, `database_connection`,
+/// `timeout`, and `max_response_bytes`).
 fn reconnect(config: &ConnectionConfig, dsn: &str) -> ConnectionConfig {
-    let mut next = config.clone();
-    next.dsn = Some(dsn.trim().to_string());
-    next
+    ConnectionConfig {
+        dsn: Some(dsn.trim().to_string()),
+        endpoint: None,
+        collector: None,
+        api_key: config.api_key.clone(),
+        username: None,
+        password: None,
+        env: None,
+        service: None,
+        database_connection: config.database_connection.clone(),
+        timeout: config.timeout,
+        max_response_bytes: config.max_response_bytes,
+    }
 }
 
 fn is_quit_command(command: &str) -> bool {
@@ -655,10 +807,22 @@ fn print_result(result: &lql_client::QueryResult, format: &str) {
     }
 }
 
-fn query_limit(args: &[String]) -> usize {
-    flag_value(args, "--limit")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(1000)
+fn query_limit(args: &[String]) -> Result<usize, String> {
+    let Some(raw) = flag_value(args, "--limit") else {
+        if args.last().map(String::as_str) == Some("--limit") {
+            return Err("--limit requires an integer between 1 and 1000".into());
+        }
+        return Ok(1000);
+    };
+    let limit = raw.parse::<usize>().map_err(|_| {
+        format!("invalid --limit value {raw:?}: expected an integer between 1 and 1000")
+    })?;
+    if !(1..=1000).contains(&limit) {
+        return Err(format!(
+            "invalid --limit value {limit}: expected an integer between 1 and 1000"
+        ));
+    }
+    Ok(limit)
 }
 fn output_format(args: &[String], json_output: bool) -> String {
     if json_output {
@@ -688,6 +852,45 @@ fn emit_message_error(json_output: bool, message: &str) -> ! {
     }
     std::process::exit(1);
 }
+fn render_diagnostics(diagnostics: &[serde_json::Value], source: &str) -> Option<String> {
+    if diagnostics.is_empty() {
+        return None;
+    }
+    let parsed: Vec<lql::Diagnostic> = diagnostics
+        .iter()
+        .cloned()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Some(lql::DiagnosticBundle::new(parsed).render(source))
+}
+
+fn render_query_error(error: &lql_client::QueryError, source: &str) -> Option<String> {
+    render_diagnostics(&error.diagnostics, source)
+}
+
+fn emit_query_error(json_output: bool, error: &lql_client::QueryError, source: &str) -> ! {
+    if json_output {
+        if error.diagnostics.is_empty() {
+            println!("{}", json!({"ok": false, "error": error.message}));
+        } else {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "error": error.message,
+                    "diagnostics": error.diagnostics
+                })
+            );
+        }
+    } else if let Some(rendered) = render_query_error(error, source) {
+        eprintln!("{}", rendered);
+    } else {
+        eprintln!("error: {}", error);
+    }
+    std::process::exit(1);
+}
+
 fn emit_diagnostics(json_output: bool, bundle: &lql::DiagnosticBundle, source: &str) -> ! {
     if json_output {
         println!(
@@ -701,7 +904,7 @@ fn emit_diagnostics(json_output: bool, bundle: &lql::DiagnosticBundle, source: &
 }
 
 fn print_usage() {
-    println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql compile-ch [--json] <query>\n  lql check [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql format [--check] [--json] <query>\n  lql complete [--position <offset>] [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql explain [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql ast [--json] <query>\n  lql functions [--json]\n  lql fields [--json]\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio");
+    println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql compile-ch [--json] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql check [--json] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql format [--check] [--json] <query>\n  lql complete [--position <offset>] [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql explain [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql ast [--json] <query>\n  lql functions [--json]\n  lql fields [--json]\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio");
 }
 
 #[cfg(test)]
@@ -729,38 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_updates_dsn_without_discarding_existing_settings() {
-        let mut config = ConnectionConfig {
-            dsn: Some("loza://old".into()),
-            endpoint: Some("https://old.example.com".into()),
-            collector: Some("old-collector".into()),
-            api_key: Some("old-api-key".into()),
-            username: Some("old-user".into()),
-            password: Some("old-password".into()),
-            env: Some("old-env".into()),
-            service: Some("old-service".into()),
-            database_connection: Some("old-database".into()),
-            timeout: Some(std::time::Duration::from_secs(7)),
-            max_response_bytes: Some(4096),
-        };
-
-        apply_connect(&mut config, "  loza://new  ");
-
-        assert_eq!(config.dsn.as_deref(), Some("loza://new"));
-        assert_eq!(config.endpoint.as_deref(), Some("https://old.example.com"));
-        assert_eq!(config.collector.as_deref(), Some("old-collector"));
-        assert_eq!(config.api_key.as_deref(), Some("old-api-key"));
-        assert_eq!(config.username.as_deref(), Some("old-user"));
-        assert_eq!(config.password.as_deref(), Some("old-password"));
-        assert_eq!(config.env.as_deref(), Some("old-env"));
-        assert_eq!(config.service.as_deref(), Some("old-service"));
-        assert_eq!(config.database_connection.as_deref(), Some("old-database"));
-        assert_eq!(config.timeout, Some(std::time::Duration::from_secs(7)));
-        assert_eq!(config.max_response_bytes, Some(4096));
-    }
-
-    #[test]
-    fn reconnect_only_changes_the_dsn() {
+    fn reconnect_clears_dsn_fields_and_preserves_session_preferences() {
         let config = ConnectionConfig {
             dsn: Some("loza://old-host/collector".into()),
             endpoint: Some("http://old-host:9308".into()),
@@ -778,34 +950,79 @@ mod tests {
         let next = reconnect(&config, "  loza://new-host/other  ");
 
         assert_eq!(next.dsn.as_deref(), Some("loza://new-host/other"));
-        assert_eq!(next.endpoint, config.endpoint);
-        assert_eq!(next.collector, config.collector);
+        assert_eq!(next.endpoint, None);
+        assert_eq!(next.collector, None);
+        assert_eq!(next.username, None);
+        assert_eq!(next.password, None);
+        assert_eq!(next.env, None);
+        assert_eq!(next.service, None);
         assert_eq!(next.api_key, config.api_key);
-        assert_eq!(next.username, config.username);
-        assert_eq!(next.password, config.password);
-        assert_eq!(next.env, config.env);
-        assert_eq!(next.service, config.service);
         assert_eq!(next.database_connection, config.database_connection);
         assert_eq!(next.timeout, config.timeout);
         assert_eq!(next.max_response_bytes, config.max_response_bytes);
     }
 
     #[test]
-    fn connect_leaves_unset_fields_unset_for_dsn_derived_credentials() {
-        let mut config = ConnectionConfig {
-            dsn: Some("loza://old".into()),
-            database_connection: Some("selected".into()),
-            ..Default::default()
-        };
+    fn query_limit_defaults_and_validates_range() {
+        assert_eq!(query_limit(&[]).unwrap(), 1000);
+        assert_eq!(query_limit(&["--limit".into(), "1".into()]).unwrap(), 1);
+        assert_eq!(query_limit(&["--limit".into(), "250".into()]).unwrap(), 250);
+        assert_eq!(
+            query_limit(&["--limit".into(), "1000".into()]).unwrap(),
+            1000
+        );
 
-        apply_connect(&mut config, "loza://new");
+        for invalid in ["0", "1001", "-1", "abc", ""] {
+            let error = query_limit(&["--limit".into(), invalid.into()]).unwrap_err();
+            assert!(
+                error.contains("--limit"),
+                "expected --limit in error for {invalid:?}: {error}"
+            );
+        }
+        assert!(query_limit(&["--limit".into()])
+            .unwrap_err()
+            .contains("--limit"));
+    }
 
-        assert_eq!(config.dsn.as_deref(), Some("loza://new"));
-        assert_eq!(config.endpoint, None);
-        assert_eq!(config.api_key, None);
-        assert_eq!(config.username, None);
-        assert_eq!(config.password, None);
-        assert_eq!(config.database_connection.as_deref(), Some("selected"));
+    #[test]
+    fn connection_config_rejects_unset_credential_env_vars() {
+        let error = connection_config(&[
+            "--dsn".into(),
+            "loza://127.0.0.1:9308/events".into(),
+            "--api-key-env".into(),
+            "LQL_TEST_UNSET_API_KEY_ENV_VAR".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("LQL_TEST_UNSET_API_KEY_ENV_VAR"), "{error}");
+        assert!(error.contains("--api-key-env"), "{error}");
+
+        let error = connection_config(&[
+            "--dsn".into(),
+            "loza://127.0.0.1:9308/events".into(),
+            "--password-env".into(),
+            "LQL_TEST_UNSET_PASSWORD_ENV_VAR".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("LQL_TEST_UNSET_PASSWORD_ENV_VAR"), "{error}");
+        assert!(error.contains("--password-env"), "{error}");
+    }
+
+    #[test]
+    fn render_diagnostics_renders_valid_diagnostics_and_falls_back_on_invalid_json() {
+        let source = "from events | where missing = 1";
+        let valid = vec![json!({
+            "code": "LQL102",
+            "severity": "error",
+            "message": "unknown field 'missing'",
+            "primary_span": {"start": 20, "end": 27}
+        })];
+        let rendered = render_diagnostics(&valid, source).expect("should render diagnostic");
+        assert!(rendered.contains("error[LQL102] at 1:21"), "{rendered}");
+        assert!(rendered.contains("\"missing\""), "{rendered}");
+
+        let malformed = vec![json!({"unexpected": true})];
+        assert!(render_diagnostics(&malformed, source).is_none());
+        assert!(render_diagnostics(&[], source).is_none());
     }
 
     #[test]

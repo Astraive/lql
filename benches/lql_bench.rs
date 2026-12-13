@@ -220,7 +220,7 @@ fn bench_sql_compilation(c: &mut Criterion) {
 
     // Compile-only (pre-parsed AST)
     let pipeline = parse(COMPLEX_QUERY).unwrap();
-    let schema = Schema::duckdb_default();
+    let schema = Schema::default_for(Target::DuckDB);
     c.bench_function("compile_only_duckdb", |b| {
         b.iter(|| {
             let sql =
@@ -230,7 +230,7 @@ fn bench_sql_compilation(c: &mut Criterion) {
     });
 
     let pipeline_ch = parse(COMPLEX_QUERY).unwrap();
-    let schema_ch = Schema::clickhouse_default();
+    let schema_ch = Schema::default_for(Target::ClickHouse);
     c.bench_function("compile_only_clickhouse", |b| {
         b.iter(|| {
             let sql = lql::compiler::compile(

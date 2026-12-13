@@ -1339,6 +1339,128 @@
         "kind": "compile_error",
         "code": "LQL103"
       }
+    },
+    {
+      "id": "opt_dead_extend_elimination",
+      "category": "optimizer",
+      "description": "Chained dead extend stages are eliminated without altering projected results",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms != null | extend a = duration_ms * 2 | extend b = duration_ms * 3 | extend c = a + b | project event_id, a | sort event_id asc | limit 3",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "a"],
+        "rows": [
+          ["evt-01", 240],
+          ["evt-02", 2900],
+          ["evt-03", 700]
+        ]
+      }
+    },
+    {
+      "id": "opt_shadowed_column_extend",
+      "category": "optimizer",
+      "description": "Extend shadowing an existing source column with a constant preserves output values",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | extend service = \"override\" | project event_id, service | sort event_id asc | limit 3",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service"],
+        "rows": [
+          ["evt-01", "override"],
+          ["evt-02", "override"],
+          ["evt-03", "override"]
+        ]
+      }
+    },
+    {
+      "id": "opt_self_referencing_shadowed_extend",
+      "category": "optimizer",
+      "description": "Chained self-referencing extend shadowing preserves source column reads",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | extend service = tolower(service) | extend service = toupper(service) | project event_id, service | sort event_id asc | limit 3",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service"],
+        "rows": [
+          ["evt-01", "CHECKOUT"],
+          ["evt-02", "CHECKOUT"],
+          ["evt-03", "PAYMENTS"]
+        ]
+      }
+    },
+    {
+      "id": "opt_wildcard_project_with_extend",
+      "category": "optimizer",
+      "description": "Wildcard projection followed by extend and filter preserves unoptimized semantics",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | project * | extend custom_tag = \"v1\" | where custom_tag = \"v1\" | project event_id, service, custom_tag | sort event_id asc | limit 3",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service", "custom_tag"],
+        "rows": [
+          ["evt-01", "checkout", "v1"],
+          ["evt-02", "checkout", "v1"],
+          ["evt-03", "payments", "v1"]
+        ]
+      }
+    },
+    {
+      "id": "opt_filtered_timeseries",
+      "category": "optimizer",
+      "description": "Filtered timeseries retains required filter and timestamp columns under projection pruning",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where level = \"error\" | timeseries 1h | sort timestamp asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["timestamp", "count"],
+        "rows": [
+          ["2026-01-15T10:00:00Z", 1],
+          ["2026-01-15T11:00:00Z", 1],
+          ["2026-01-15T12:00:00Z", 1]
+        ]
+      }
+    },
+    {
+      "id": "opt_zero_column_scan_count",
+      "category": "optimizer",
+      "description": "Zero-column scan for count() aggregation matches unoptimized full scan",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | summarize cnt = count()",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["cnt"],
+        "rows": [[10]]
+      }
+    },
+    {
+      "id": "opt_fallible_dead_extend_division",
+      "category": "optimizer",
+      "description": "Unused extend containing fallible division is preserved and matches unoptimized execution",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where duration_ms != null | extend ratio = duration_ms / status_code | project event_id, service | sort event_id asc | limit 3",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "service"],
+        "rows": [
+          ["evt-01", "checkout"],
+          ["evt-02", "checkout"],
+          ["evt-03", "payments"]
+        ]
+      }
     }
   ]
 }

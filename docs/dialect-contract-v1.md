@@ -42,18 +42,19 @@ Every intentional difference below is declared in `conformance/v1/dialect-contra
 ### 3.1 `typeof_labels` — `typeof(expr)` Type Names
 
 - **Rendering:**
-  - DuckDB: `CASE ... LOWER(TYPEOF(expr)) ... END`
-  - ClickHouse: `CASE ... lower(replaceRegexpOne(replaceRegexpOne(toTypeName(expr), ...))) ... END`
-  - PostgreSQL: `CASE ... LOWER(CAST(pg_typeof(expr) AS TEXT)) ... END`
-- **Behavior:** Known engine types are normalized to canonical LQL type labels across all three engines (for example, `string` and `int`), falling back to the lowercased engine-native label for unrecognized types.
-- **Harness Rule:** `per_engine_expected` — asserts `["string", "int"]` on DuckDB, ClickHouse, and PostgreSQL.
+  - DuckDB: `CASE` mapping over `LOWER(TYPEOF(expr))`
+  - ClickHouse: `CASE` mapping over `lower(replaceRegexpOne(replaceRegexpOne(toTypeName(expr), '^LowCardinality\\((.*)\\)$', '\\1'), '^Nullable\\((.*)\\)$', '\\1'))`
+  - PostgreSQL: `CASE` mapping over `LOWER(CAST(pg_typeof(expr) AS TEXT))`
+- **Behavior:** Standard LQL types are normalized across all three engines to canonical LQL type names (`string`, `int`, `float`, `decimal`, `bool`, `timestamp`, `duration`, `array`, `json`, `object`, `unknown`), falling back to the lowercase engine-native type name for unmapped types.
+- **Harness Rule:** `per_engine_expected` — asserts canonical normalized type strings (`string`, `int`) across all three engines.
 
 ### 3.2 `integer_division` — `/` on Integer Operands
 
-- **Rendering:**
-  - DuckDB & ClickHouse: `left / right`
-  - PostgreSQL: `CAST(left AS DOUBLE PRECISION) / right`
-- **Behavior:** Floating-point division (`250 / 100` -> `2.5`) across all three engines.
+- **Rendering:** `left / right` on DuckDB and ClickHouse; `CAST(left AS DOUBLE PRECISION) / right` on PostgreSQL.
+- **Behavior:**
+  - DuckDB: floating-point division (`250 / 100` -> `2.5`)
+  - ClickHouse: floating-point division (`250 / 100` -> `2.5`)
+  - PostgreSQL: floating-point division (`250 / 100` -> `2.5`)
 - **Harness Rule:** `per_engine_expected` — asserts `2.5` on DuckDB, ClickHouse, and PostgreSQL.
 
 ### 3.3 `null_sort_order` — Default `NULL` Placement in `sort`

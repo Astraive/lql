@@ -1294,7 +1294,8 @@ mod tests {
         let mut options = crate::ir::AnalysisOptions::duckdb();
         options.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
-        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+        let optimized = crate::optimize::optimize(&typed);
+        let sql = render(&optimized, Target::DuckDB).unwrap().sql;
 
         assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.message') AS \"message\""));
         assert!(!sql.contains("\"events\".\"ts\""));

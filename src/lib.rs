@@ -103,7 +103,9 @@ pub fn parse_diagnostics_with_max_depth(
     input: &str,
     max_depth: usize,
 ) -> Result<Pipeline, DiagnosticBundle> {
-    parse_with_max_depth(input, max_depth).map_err(|error| structured_error(input, error))
+    parse_spanned_with_max_depth(input, max_depth)
+        .map(|parsed| parsed.pipeline)
+        .map_err(|error| structured_error(input, error))
 }
 
 /// Analyze an AST against explicit schema, target and policy options.
@@ -167,6 +169,16 @@ pub fn render_query_with_context(
     )
 }
 
+/// Controls whether IR optimization passes run before SQL rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptimizationLevel {
+    /// Skip IR optimization passes and render the analyzed pipeline directly.
+    Disabled,
+    /// Run the default IR optimization passes before rendering.
+    #[default]
+    Default,
+}
+
 pub fn render_query_with_options(
     input: &str,
     target: Target,
@@ -174,6 +186,28 @@ pub fn render_query_with_options(
     scope: &serde_json::Value,
     schema: Schema,
     policy: QueryPolicy,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    render_query_with_compile_options(
+        input,
+        target,
+        parameters,
+        scope,
+        schema,
+        policy,
+        OptimizationLevel::Default,
+    )
+}
+
+/// Parse, bind parameters, apply trusted scope, analyze, optionally optimize,
+/// and render a parameterized query plan.
+pub fn render_query_with_compile_options(
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+    optimization: OptimizationLevel,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
     let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
     let mut pipeline = parsed.pipeline;
@@ -205,9 +239,14 @@ pub fn render_query_with_options(
         &node_spans,
         synthetic_statement_index,
     )?;
-    let optimized = optimizer::optimize(typed);
-    let optimized = optimize::optimize(&optimized);
-    compiler::render(&optimized, target)
+    match optimization {
+        OptimizationLevel::Disabled => compiler::render(&typed, target),
+        OptimizationLevel::Default => {
+            let optimized = optimizer::optimize(typed);
+            let optimized = optimize::optimize(&optimized);
+            compiler::render(&optimized, target)
+        }
+    }
 }
 fn prepare_pipeline(
     pipeline: &mut Pipeline,
@@ -1227,6 +1266,32 @@ mod tests {
     }
 
     #[test]
+    fn parse_diagnostics_reports_utf8_byte_spans_for_unexpected_char_and_token() {
+        for (input, bad_char) in [
+            ("from events | where message = \"a\" and é", "é"),
+            ("from events | where message = \"a\" and 日", "日"),
+            ("from events | where message = \"a\" and 💡", "💡"),
+        ] {
+            let bundle = parse_diagnostics(input).unwrap_err();
+            let span = bundle.diagnostics[0].primary_span.unwrap();
+            assert!(input.is_char_boundary(span.start));
+            assert!(input.is_char_boundary(span.end));
+            assert_eq!(&input[span.start..span.end], bad_char);
+        }
+
+        let input = "from events | where message = \"café💡\" | limit \"bad\"";
+        let expected_start = input.find("\"bad\"").unwrap();
+        let bundle = parse_diagnostics_with_max_depth(input, DEFAULT_MAX_DEPTH).unwrap_err();
+        let span = bundle.diagnostics[0].primary_span.unwrap();
+        assert!(input.is_char_boundary(span.start));
+        assert!(input.is_char_boundary(span.end));
+        assert_eq!(
+            span,
+            Span::new(expected_start, expected_start + "\"bad\"".len())
+        );
+    }
+
+    #[test]
     fn public_tooling_apis_work_across_all_targets() {
         let fields = known_fields();
         let mut sorted_fields = fields.clone();
@@ -1371,5 +1436,86 @@ mod tests {
             diag.render(&overflowing),
             format!("error[LQL001] at 1:51: invalid numeric literal '{huge}' (\"{huge}\")")
         );
+    }
+
+    #[test]
+    fn render_query_with_compile_options_disables_optimization_while_binding_params_and_scope() {
+        let query = r#"from events | where service = $svc | extend unused_col = duration_ms * 2 | project event_id, service"#;
+        let params = serde_json::json!({ "svc": { "type": "string", "value": "checkout" } });
+        let scope = serde_json::json!({ "collector": "col-a", "environment": "prod" });
+
+        for target in Target::ALL {
+            let unopt = render_query_with_compile_options(
+                query,
+                target,
+                &params,
+                &scope,
+                Schema::loza_v1(target),
+                QueryPolicy::default(),
+                OptimizationLevel::Disabled,
+            )
+            .expect("unoptimized compile should succeed");
+            let opt = render_query_with_compile_options(
+                query,
+                target,
+                &params,
+                &scope,
+                Schema::loza_v1(target),
+                QueryPolicy::default(),
+                OptimizationLevel::Default,
+            )
+            .expect("optimized compile should succeed");
+
+            assert_eq!(unopt.output_schema, opt.output_schema);
+            let unopt_values: Vec<&serde_json::Value> =
+                unopt.parameters.iter().map(|b| &b.value).collect();
+            let opt_values: Vec<&serde_json::Value> =
+                opt.parameters.iter().map(|b| &b.value).collect();
+            assert_eq!(
+                unopt_values,
+                vec![
+                    &serde_json::json!(2),
+                    &serde_json::json!("col-a"),
+                    &serde_json::json!("prod"),
+                    &serde_json::json!("checkout"),
+                ]
+            );
+            assert_eq!(
+                opt_values,
+                vec![
+                    &serde_json::json!("col-a"),
+                    &serde_json::json!("prod"),
+                    &serde_json::json!("checkout"),
+                ]
+            );
+            assert!(
+                unopt.sql.contains("unused_col"),
+                "unoptimized SQL should retain dead extend on {target:?}: {}",
+                unopt.sql
+            );
+            assert!(
+                !opt.sql.contains("unused_col"),
+                "optimized SQL should eliminate dead extend on {target:?}: {}",
+                opt.sql
+            );
+            assert!(
+                unopt.sql.contains("collector") && unopt.sql.contains("environment"),
+                "unoptimized SQL should still apply scope filters on {target:?}: {}",
+                unopt.sql
+            );
+            assert_eq!(
+                opt.sql,
+                render_query_with_options(
+                    query,
+                    target,
+                    &params,
+                    &scope,
+                    Schema::loza_v1(target),
+                    QueryPolicy::default(),
+                )
+                .unwrap()
+                .sql
+            );
+        }
     }
 }

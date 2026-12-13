@@ -127,7 +127,7 @@ impl Schema {
             physical_columns: HashMap::new(),
             columns,
             raw_column: "raw".to_string(),
-            ts_column: "ts".to_string(),
+            ts_column: "timestamp".to_string(),
             inject_synthetic_columns: true,
         }
     }
@@ -312,7 +312,7 @@ impl Schema {
     pub fn clickhouse_default() -> Self {
         let mut schema = Self::duckdb_default();
         schema.table = "loza_events".to_string();
-        schema.ts_column = "ts".to_string();
+        schema.ts_column = "timestamp".to_string();
         schema.raw_column = "raw".to_string();
         schema
     }
@@ -767,6 +767,70 @@ mod tests {
             schema.column_expr("service", crate::compiler::Target::ClickHouse),
             "`svc_name`"
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn default_schemas_set_ts_column_to_declared_timestamp() {
+        let duckdb = Schema::duckdb_default();
+        assert_eq!(duckdb.ts_column, "timestamp");
+
+        let clickhouse = Schema::clickhouse_default();
+        assert_eq!(clickhouse.ts_column, "timestamp");
+
+        let loza = Schema::loza_v1(crate::compiler::Target::DuckDB);
+        assert!(!loza.inject_synthetic_columns());
+        assert!(loza.ts_column.is_empty());
+        assert!(!loza.has_field("ts"));
+    }
+
+    #[test]
+    fn from_document_preserves_explicit_ts_and_omits_undeclared_ts() {
+        // Explicit `ts` field sets ts_column to "ts".
+        let with_custom_ts = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        },
+                        {
+                            "name": "ts",
+                            "field_type": "timestamp",
+                            "physical": { "column": "ts", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&with_custom_ts, "events").unwrap();
+        assert_eq!(schema.ts_column, "ts");
+        assert!(schema.has_field("ts"));
+        assert!(!schema.inject_synthetic_columns());
+
+        // Empty string when `ts` is not declared.
+        let without_ts = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&without_ts, "events").unwrap();
+        assert_eq!(schema.ts_column, "");
+        assert!(!schema.inject_synthetic_columns());
     }
 }
 

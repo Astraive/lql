@@ -8,7 +8,10 @@ use engines::clickhouse::ClickHouseDriver;
 use engines::duckdb::DuckDbDriver;
 use engines::postgres::PostgresDriver;
 use engines::EngineDriver;
-use lql::{render_query_with_options, CompiledQuery, QueryPolicy, Target};
+use lql::{
+    render_query_with_compile_options, render_query_with_options, CompiledQuery, OptimizationLevel,
+    QueryPolicy, Target,
+};
 use normalize::{compare_tables, format_rows, NormValue, QueryResult};
 use serde::Serialize;
 use serde_json::Value;
@@ -305,11 +308,35 @@ fn run_case(
                 }
             }
         }
-        return finalize_case(case, contract, &BTreeMap::new(), &BTreeMap::new(), failures);
+        return finalize_case(
+            case,
+            contract,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            failures,
+        );
     }
 
+    let dialect_rule = case
+        .dialect_rule
+        .as_deref()
+        .and_then(|id| contract.dialect_rule(id));
+
+    let effective_ordering = if dialect_rule
+        .map(|r| r.validation_mode.as_str() == "unordered_rows_when_nullable_sort")
+        .unwrap_or(false)
+    {
+        OrderingRule::Unordered
+    } else {
+        case.ordering
+    };
+
     let mut plans: BTreeMap<String, CompiledQuery> = BTreeMap::new();
+    let mut unopt_plans: BTreeMap<String, CompiledQuery> = BTreeMap::new();
     let mut results: BTreeMap<String, QueryResult> = BTreeMap::new();
+    let mut unopt_results: BTreeMap<String, QueryResult> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
 
     for driver in drivers.iter_mut() {
@@ -321,13 +348,32 @@ fn run_case(
                 continue;
             }
         };
-        let plan = match render_query_with_options(
+        let unopt_plan = match render_query_with_compile_options(
+            &case.lql,
+            driver.target(),
+            &params,
+            &scope,
+            schema.clone(),
+            QueryPolicy::default(),
+            OptimizationLevel::Disabled,
+        ) {
+            Ok(p) => p,
+            Err(bundle) => {
+                failures.push(format!(
+                    "{}: unexpected unoptimized compile error: {}",
+                    engine, bundle
+                ));
+                continue;
+            }
+        };
+        let plan = match render_query_with_compile_options(
             &case.lql,
             driver.target(),
             &params,
             &scope,
             schema,
             QueryPolicy::default(),
+            OptimizationLevel::Default,
         ) {
             Ok(p) => p,
             Err(bundle) => {
@@ -336,8 +382,24 @@ fn run_case(
             }
         };
 
+        let unopt_exec = driver.execute_plan(&unopt_plan);
         let exec_res = driver.execute_plan(&plan);
+        unopt_plans.insert(engine.clone(), unopt_plan);
         plans.insert(engine.clone(), plan);
+
+        if let Err(msg) = compare_optimizer_outcomes(
+            &engine,
+            &unopt_exec,
+            &exec_res,
+            effective_ordering,
+            case.float_tolerance,
+        ) {
+            failures.push(msg);
+        }
+
+        if let Ok(unopt_qr) = unopt_exec {
+            unopt_results.insert(engine.clone(), unopt_qr);
+        }
         match exec_res {
             Ok(qr) => {
                 results.insert(engine, qr);
@@ -347,11 +409,6 @@ fn run_case(
             }
         }
     }
-
-    let dialect_rule = case
-        .dialect_rule
-        .as_deref()
-        .and_then(|id| contract.dialect_rule(id));
 
     if let Some(rule_id) = &case.dialect_rule {
         if dialect_rule.is_none() {
@@ -387,7 +444,15 @@ fn run_case(
                     }
                 }
             }
-            return finalize_case(case, contract, &plans, &results, failures);
+            return finalize_case(
+                case,
+                contract,
+                &plans,
+                &unopt_plans,
+                &results,
+                &unopt_results,
+                failures,
+            );
         }
     }
 
@@ -412,15 +477,6 @@ fn run_case(
     }
 
     // 3. Cross-engine parity check across all engines that executed successfully
-    let effective_ordering = if dialect_rule
-        .map(|r| r.validation_mode.as_str() == "unordered_rows_when_nullable_sort")
-        .unwrap_or(false)
-    {
-        OrderingRule::Unordered
-    } else {
-        case.ordering
-    };
-
     let ordered_engines: Vec<String> = drivers
         .iter()
         .map(|d| d.name().to_string())
@@ -448,14 +504,58 @@ fn run_case(
         }
     }
 
-    finalize_case(case, contract, &plans, &results, failures)
+    finalize_case(
+        case,
+        contract,
+        &plans,
+        &unopt_plans,
+        &results,
+        &unopt_results,
+        failures,
+    )
+}
+
+fn compare_optimizer_outcomes(
+    engine: &str,
+    unopt_exec: &Result<QueryResult, String>,
+    opt_exec: &Result<QueryResult, String>,
+    ordering: OrderingRule,
+    float_tolerance: f64,
+) -> Result<(), String> {
+    match (unopt_exec, opt_exec) {
+        (Ok(unopt_qr), Ok(opt_qr)) => compare_tables(
+            &unopt_qr.columns,
+            &unopt_qr.rows,
+            &opt_qr.columns,
+            &opt_qr.rows,
+            ordering,
+            float_tolerance,
+        )
+        .map_err(|diff| {
+            format!(
+                "{}: optimizer parity mismatch (unoptimized vs optimized): {}",
+                engine, diff
+            )
+        }),
+        (Ok(_), Err(opt_err)) => Err(format!(
+            "{}: optimizer outcome mismatch: unoptimized succeeded, optimized failed with runtime error: {}",
+            engine, opt_err
+        )),
+        (Err(unopt_err), Ok(_)) => Err(format!(
+            "{}: optimizer outcome mismatch: unoptimized failed with runtime error ({}), optimized succeeded",
+            engine, unopt_err
+        )),
+        (Err(_), Err(_)) => Ok(()),
+    }
 }
 
 fn finalize_case(
     case: &ConformanceCase,
     contract: &DialectContract,
     plans: &BTreeMap<String, CompiledQuery>,
+    unopt_plans: &BTreeMap<String, CompiledQuery>,
     results: &BTreeMap<String, QueryResult>,
+    unopt_results: &BTreeMap<String, QueryResult>,
     failures: Vec<String>,
 ) -> CaseReport {
     let known = contract.known_failure(&case.id);
@@ -501,7 +601,10 @@ fn finalize_case(
         eprintln!("  Scope:        {}", s);
     }
     for (engine, plan) in plans {
-        eprintln!("  [{}] SQL: {}", engine, plan.sql);
+        if let Some(unopt_plan) = unopt_plans.get(engine) {
+            eprintln!("  [{}] Unoptimized SQL: {}", engine, unopt_plan.sql);
+        }
+        eprintln!("  [{}] Optimized SQL:   {}", engine, plan.sql);
         let bound_str: Vec<String> = plan
             .parameters
             .iter()
@@ -509,9 +612,19 @@ fn finalize_case(
             .map(|(i, b)| format!("#{}({:?})={}", i, b.logical_type, b.value))
             .collect();
         eprintln!("  [{}] Bound params: [{}]", engine, bound_str.join(", "));
+        if let Some(res) = unopt_results.get(engine) {
+            eprintln!(
+                "  [{}] Unoptimized Result ({} rows, cols={:?}, types={:?}): {}",
+                engine,
+                res.rows.len(),
+                res.columns,
+                res.column_types,
+                format_rows(&res.rows)
+            );
+        }
         if let Some(res) = results.get(engine) {
             eprintln!(
-                "  [{}] Result ({} rows, cols={:?}, types={:?}): {}",
+                "  [{}] Optimized Result   ({} rows, cols={:?}, types={:?}): {}",
                 engine,
                 res.rows.len(),
                 res.columns,
@@ -536,3 +649,70 @@ fn finalize_case(
 
 #[allow(dead_code)]
 fn _ensure_target_used(_: Target) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_result(val: i64) -> QueryResult {
+        QueryResult {
+            columns: vec!["x".to_string()],
+            column_types: vec!["BIGINT".to_string()],
+            rows: vec![vec![NormValue::Int(val)]],
+        }
+    }
+
+    #[test]
+    fn optimizer_outcome_comparison_accepts_matching_results_and_matching_errors() {
+        assert!(compare_optimizer_outcomes(
+            "duckdb",
+            &Ok(sample_result(42)),
+            &Ok(sample_result(42)),
+            OrderingRule::Ordered,
+            1e-6,
+        )
+        .is_ok());
+
+        assert!(compare_optimizer_outcomes(
+            "postgresql",
+            &Err("division by zero".to_string()),
+            &Err("division by zero".to_string()),
+            OrderingRule::Ordered,
+            1e-6,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn optimizer_outcome_comparison_flags_row_and_error_divergences() {
+        let row_err = compare_optimizer_outcomes(
+            "duckdb",
+            &Ok(sample_result(42)),
+            &Ok(sample_result(99)),
+            OrderingRule::Ordered,
+            1e-6,
+        )
+        .unwrap_err();
+        assert!(row_err.contains("optimizer parity mismatch"));
+
+        let opt_failed = compare_optimizer_outcomes(
+            "clickhouse",
+            &Ok(sample_result(42)),
+            &Err("missing column".to_string()),
+            OrderingRule::Ordered,
+            1e-6,
+        )
+        .unwrap_err();
+        assert!(opt_failed.contains("unoptimized succeeded, optimized failed"));
+
+        let unopt_failed = compare_optimizer_outcomes(
+            "postgresql",
+            &Err("division by zero".to_string()),
+            &Ok(sample_result(42)),
+            OrderingRule::Ordered,
+            1e-6,
+        )
+        .unwrap_err();
+        assert!(unopt_failed.contains("unoptimized failed with runtime error"));
+    }
+}

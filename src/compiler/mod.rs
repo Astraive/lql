@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 pub enum Target {
     DuckDB,
     ClickHouse,
+    #[serde(alias = "postgres")]
     PostgreSQL,
 }
 impl Target {
@@ -25,6 +26,16 @@ impl Target {
             Self::DuckDB => "duckdb",
             Self::ClickHouse => "clickhouse",
             Self::PostgreSQL => "postgresql",
+        }
+    }
+
+    /// Parse a target dialect name (`duckdb`, `clickhouse`, `postgres`, `postgresql`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "duckdb" => Ok(Self::DuckDB),
+            "clickhouse" => Ok(Self::ClickHouse),
+            "postgres" | "postgresql" => Ok(Self::PostgreSQL),
+            _ => Err(format!("unsupported target '{value}'")),
         }
     }
 }
@@ -154,6 +165,7 @@ fn render_relation(
             source,
             columns,
             physical_columns,
+            filtered: _,
         } => {
             let table = quote_identifier(source, ctx.target);
             if columns.is_empty() {
@@ -177,7 +189,14 @@ fn render_relation(
                                     Some(Span::empty(0)),
                                 ))
                             })?;
-                            SqlFragment::literal(expression)
+                            if ctx.target == Target::DuckDB {
+                                let raw_col = quote_identifier(&mapping.physical, ctx.target);
+                                SqlFragment::literal(format!(
+                                    "CASE WHEN json_valid({table}.{raw_col}) THEN {expression} END"
+                                ))
+                            } else {
+                                SqlFragment::literal(expression)
+                            }
                         }
                         Some(mapping) => SqlFragment::literal(format!(
                             "{}.{}",
@@ -501,7 +520,11 @@ fn render_expr(
         } else {
             SqlFragment::literal(format!("{}.{}", alias, quote_identifier(name, ctx.target)))
         }),
-        Expr::Parameter(_) => Ok(bind(ctx, ValueType::Dynamic, Value::Null)),
+        Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL103",
+            format!("missing parameter '${name}'"),
+            Some(expr.span),
+        ))),
         Expr::Literal(lit) => Ok(render_literal(lit, &expr.field_type, ctx)),
         Expr::Wildcard => Ok(SqlFragment::literal("*")),
         Expr::UnaryOp { op, expr: inner } => {
@@ -651,14 +674,21 @@ fn render_expr(
             values,
             negated,
         } => {
+            let has_null_literal = values.iter().any(is_null_expr);
             let mut out = render_expr(&typed_child(value), ctx, alias)?;
-            let values = values
+            let rendered_values = values
                 .iter()
                 .map(|v| render_expr(&typed_child(v), ctx, alias))
                 .collect::<Result<Vec<_>, _>>()?;
             out.push_str(if *negated { " NOT IN (" } else { " IN (" });
-            out.push_joined(&values, ", ");
+            out.push_joined(&rendered_values, ", ");
             out.push_str(")");
+            // ClickHouse's default `transform_null_in = 0` treats NULL in an IN/NOT IN
+            // tuple as non-matching instead of applying SQL three-valued logic.
+            if ctx.target == Target::ClickHouse && has_null_literal {
+                let suffix = if *negated { " AND NULL)" } else { " OR NULL)" };
+                out = SqlFragment::wrap("(", out, suffix);
+            }
             Ok(out)
         }
         Expr::Between {
@@ -714,7 +744,14 @@ fn render_expr(
                     out.push_str(" END");
                     out
                 }
-                "ago" => SqlFragment::wrap("NOW() - ", next_arg(), ""),
+                "ago" => match ctx.target {
+                    Target::DuckDB => {
+                        SqlFragment::wrap("CAST(NOW() AS TIMESTAMP) - ", next_arg(), "")
+                    }
+                    Target::ClickHouse | Target::PostgreSQL => {
+                        SqlFragment::wrap("NOW() - ", next_arg(), "")
+                    }
+                },
                 "tolower" => SqlFragment::wrap("LOWER(", next_arg(), ")"),
                 "toupper" => SqlFragment::wrap("UPPER(", next_arg(), ")"),
                 "strlen" => SqlFragment::wrap("LENGTH(", next_arg(), ")"),
@@ -801,7 +838,10 @@ fn render_expr(
                     out.push_str(")");
                     out
                 }
-                "now" => SqlFragment::literal("NOW()"),
+                "now" => match ctx.target {
+                    Target::DuckDB => SqlFragment::literal("CAST(NOW() AS TIMESTAMP)"),
+                    _ => SqlFragment::literal("NOW()"),
+                },
                 "isempty" => {
                     let value = next_arg();
                     let mut out = SqlFragment::literal("(");
@@ -930,7 +970,7 @@ fn render_typeof(expr: &SqlFragment, target: Target) -> SqlFragment {
                  WHEN {t} = 'interval' THEN 'duration' \
                  WHEN {t} = 'json' THEN 'json' \
                  WHEN {t} LIKE 'struct%' OR {t} LIKE 'map%' THEN 'object' \
-                 WHEN {t} = 'sqlnull' THEN 'unknown' \
+                 WHEN {t} IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' \
                  ELSE {t} END",
                 &t,
             )
@@ -979,10 +1019,6 @@ fn render_typeof(expr: &SqlFragment, target: Target) -> SqlFragment {
     }
 }
 
-fn is_wildcard_expr(expression: &Expr) -> bool {
-    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
-}
-
 fn render_projection_values(
     expressions: &[TypedExpr],
     input_column_count: usize,
@@ -993,7 +1029,7 @@ fn render_projection_values(
     let mut column_index = 0usize;
     for expression in expressions {
         let mut rendered = render_expr(expression, ctx, "q")?;
-        if is_wildcard_expr(&expression.expr) {
+        if expression.expr.is_wildcard() {
             values.push(rendered);
             column_index = column_index.saturating_add(input_column_count);
         } else {
@@ -1031,6 +1067,9 @@ fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> Sql
     if let Literal::Duration(duration) = lit {
         return render_duration(duration, ctx);
     }
+    if matches!(lit, Literal::Null) {
+        return SqlFragment::literal("NULL");
+    }
     let (value, inferred) = match lit {
         Literal::String(s) => (json!(s), ValueType::String),
         Literal::Timestamp(s) => (json!(s), ValueType::Timestamp),
@@ -1038,8 +1077,7 @@ fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> Sql
         Literal::Integer(n) => (json!(n), ValueType::Int),
         Literal::Float(n) => (json!(n), ValueType::Float),
         Literal::Bool(b) => (json!(b), ValueType::Bool),
-        Literal::Null => (Value::Null, ValueType::Unknown),
-        Literal::Duration(_) => unreachable!("duration handled above"),
+        Literal::Null | Literal::Duration(_) => unreachable!("null and duration handled above"),
     };
     bind(
         ctx,
@@ -1295,9 +1333,12 @@ mod tests {
         let mut options = crate::ir::AnalysisOptions::duckdb();
         options.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
-        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+        let optimized = crate::optimize::optimize(&typed);
+        let sql = render(&optimized, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.message') AS \"message\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\""
+        ));
         assert!(!sql.contains("\"events\".\"ts\""));
         assert!(!sql.contains("'$.attrs'"));
     }
@@ -1326,7 +1367,9 @@ mod tests {
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.raw') AS \"raw\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.raw') END AS \"raw\""
+        ));
     }
 
     #[test]
@@ -1393,6 +1436,7 @@ mod tests {
                             storage: "column".to_string(),
                             expression: None,
                         }],
+                        filtered: false,
                     }),
                     name: alias.to_string(),
                     expr: TypedExpr {
@@ -1440,6 +1484,7 @@ mod tests {
                     storage: "raw".to_string(),
                     expression: None,
                 }],
+                filtered: false,
             },
             output_schema: columns,
             language_version: "0.1".to_string(),
@@ -1465,5 +1510,186 @@ mod tests {
             .expect_err("out-of-bounds bind index should return a diagnostic bundle");
         assert_eq!(bundle.diagnostics.len(), 1);
         assert_eq!(bundle.diagnostics[0].code, "LQL203");
+    }
+
+    #[test]
+    fn loza_v1_scan_and_extend_do_not_inject_synthetic_ts_column() {
+        for target in Target::ALL {
+            let mut options = match target {
+                Target::DuckDB => crate::ir::AnalysisOptions::duckdb(),
+                Target::ClickHouse => crate::ir::AnalysisOptions::clickhouse(),
+                Target::PostgreSQL => crate::ir::AnalysisOptions::postgres(),
+            };
+            options.schema = crate::schema::Schema::loza_v1(target);
+
+            let scan_pipeline = crate::parse("from events | limit 5").unwrap();
+            let scan_typed = crate::ir::analyze(&scan_pipeline, &options).unwrap();
+            let scan_sql = render(&scan_typed, target).unwrap().sql;
+            let quoted_ts = quote_identifier("ts", target);
+            let quoted_timestamp = quote_identifier("timestamp", target);
+            let quoted_raw = quote_identifier("raw", target);
+
+            assert!(
+                !scan_typed.output_schema.iter().any(|c| c.name == "ts"),
+                "{target:?}: unexpected ts in output_schema"
+            );
+            assert!(
+                !scan_sql.contains(&format!("AS {quoted_ts}")),
+                "{target:?}: unexpected synthetic ts in scan SQL: {scan_sql}"
+            );
+            assert!(
+                scan_sql.contains(&format!("AS {quoted_timestamp}")),
+                "{target:?}: expected timestamp in scan SQL: {scan_sql}"
+            );
+            assert!(
+                !scan_sql.contains(&format!("AS {quoted_raw}")),
+                "{target:?}: unexpected synthetic raw in scan SQL: {scan_sql}"
+            );
+
+            let extend_pipeline =
+                crate::parse("from events | extend slow = duration_ms > 100 | where slow = true")
+                    .unwrap();
+            let extend_typed = crate::ir::analyze(&extend_pipeline, &options).unwrap();
+            let extend_sql = render(&extend_typed, target).unwrap().sql;
+
+            assert!(
+                !extend_typed.output_schema.iter().any(|c| c.name == "ts"),
+                "{target:?}: unexpected ts in extend output_schema"
+            );
+            assert!(
+                !extend_sql.contains(&format!("q.{quoted_ts}")),
+                "{target:?}: unexpected q.ts in extend SQL: {extend_sql}"
+            );
+            assert!(
+                !extend_sql.contains(&format!("AS {quoted_ts}")),
+                "{target:?}: unexpected AS ts in extend SQL: {extend_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn projection_only_document_omits_ts_and_raw_columns() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events_rows",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "svc_name", "storage": "projection" }
+                        },
+                        {
+                            "name": "duration_ms",
+                            "field_type": "float",
+                            "physical": { "column": "duration_ms", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+
+        let pipeline =
+            crate::parse("from events | extend slow = duration_ms > 100 | where slow = true")
+                .unwrap();
+        let typed = crate::ir::analyze(&pipeline, &options).unwrap();
+        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+
+        assert!(!typed
+            .output_schema
+            .iter()
+            .any(|c| c.name == "ts" || c.name == "raw"));
+        assert!(!sql.contains("\"ts\""), "unexpected ts in SQL: {sql}");
+        assert!(!sql.contains("\"raw\""), "unexpected raw in SQL: {sql}");
+        assert!(
+            sql.contains("\"events_rows\".\"svc_name\" AS \"service\""),
+            "expected renamed projection in SQL: {sql}"
+        );
+    }
+
+    #[test]
+    fn custom_document_declaring_ts_preserves_ts_as_normal_column() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "custom_events",
+                    "fields": [
+                        {
+                            "name": "ts",
+                            "field_type": "timestamp",
+                            "physical": { "column": "event_ts", "storage": "projection" }
+                        },
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+
+        let pipeline =
+            crate::parse("from events | extend tag = service | project ts, tag").unwrap();
+        let typed = crate::ir::analyze(&pipeline, &options).unwrap();
+        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+
+        assert!(typed.output_schema.iter().any(|c| c.name == "ts"));
+        assert!(
+            sql.contains("\"custom_events\".\"event_ts\" AS \"ts\""),
+            "expected explicit ts mapping in SQL: {sql}"
+        );
+        assert!(
+            !sql.contains("\"raw\""),
+            "projection-only custom schema should not inject raw: {sql}"
+        );
+    }
+
+    #[test]
+    fn duckdb_ago_uses_timestamp_arithmetic_without_icu() {
+        let duckdb = crate::render_query("from events | where timestamp > ago(5m)", Target::DuckDB)
+            .expect("duckdb ago query");
+        assert!(
+            duckdb
+                .sql
+                .contains("CAST(NOW() AS TIMESTAMP) - (? * INTERVAL '1 minute')"),
+            "unexpected DuckDB ago() SQL: {}",
+            duckdb.sql
+        );
+        assert!(
+            !duckdb.sql.contains("NOW() -"),
+            "DuckDB ago() must not subtract an interval from TIMESTAMPTZ NOW(): {}",
+            duckdb.sql
+        );
+
+        let postgres = crate::render_query(
+            "from events | where timestamp > ago(5m)",
+            Target::PostgreSQL,
+        )
+        .expect("postgres ago query");
+        assert!(
+            postgres.sql.contains("NOW() - ($1 * INTERVAL '1 minute')"),
+            "unexpected PostgreSQL ago() SQL: {}",
+            postgres.sql
+        );
+
+        let clickhouse = crate::render_query(
+            "from events | where timestamp > ago(5m)",
+            Target::ClickHouse,
+        )
+        .expect("clickhouse ago query");
+        assert!(
+            clickhouse
+                .sql
+                .contains("NOW() - toIntervalMinute({p0:Int64})"),
+            "unexpected ClickHouse ago() SQL: {}",
+            clickhouse.sql
+        );
     }
 }

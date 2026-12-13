@@ -38,6 +38,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             source,
             mut columns,
             mut physical_columns,
+            filtered,
         } => {
             if let RequiredColumns::Subset(req) = required {
                 columns.retain(|column| req.contains(&column.name));
@@ -47,6 +48,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                 source,
                 columns,
                 physical_columns,
+                filtered,
             }
         }
         RelationNode::Filter {
@@ -170,7 +172,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             // semantics depend on every projected expression.
             let has_wildcard = expressions
                 .iter()
-                .any(|expression| is_wildcard_expr(&expression.expr));
+                .any(|expression| expression.expr.is_wildcard());
             let child_required = if has_wildcard {
                 RequiredColumns::All
             } else {
@@ -201,7 +203,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
         } => {
             let has_wildcard = expressions
                 .iter()
-                .any(|expression| is_wildcard_expr(&expression.expr));
+                .any(|expression| expression.expr.is_wildcard());
             if has_wildcard {
                 let optimized_input = optimize_node(*input, RequiredColumns::All);
                 return RelationNode::Project {
@@ -304,10 +306,6 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
     }
 }
 
-fn is_wildcard_expr(expression: &Expr) -> bool {
-    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
-}
-
 /// Collect all column names referenced by `expr` into `out`.
 ///
 /// Returns `true` if a wildcard (`*`) was encountered, indicating that all
@@ -370,7 +368,7 @@ fn collect_expr_columns(expr: &Expr, out: &mut HashSet<String>) -> bool {
 /// Expressions containing division/modulo, regex matching, type casts,
 /// domain-restricted math (`log`, `sqrt`), `substring`, `bin`, `round`, or
 /// unknown functions are conservatively treated as fallible and preserved.
-pub(crate) fn is_safe_to_eliminate(expr: &Expr) -> bool {
+fn is_safe_to_eliminate(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_) | Expr::Literal(_) | Expr::Parameter(_) => true,
         Expr::Wildcard => false,

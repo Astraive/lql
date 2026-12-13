@@ -216,6 +216,12 @@ impl Drop for Expr {
     }
 }
 
+impl Expr {
+    pub(crate) fn is_wildcard(&self) -> bool {
+        matches!(self, Expr::Wildcard) || matches!(self, Expr::Column(name) if name == "*")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Literal {
     String(String),

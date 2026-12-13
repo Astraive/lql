@@ -193,7 +193,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                 // semantics depend on every projected expression.
                 let has_wildcard = expressions
                     .iter()
-                    .any(|expression| is_wildcard_expr(&expression.expr));
+                    .any(|expression| expression.expr.is_wildcard());
                 required = if has_wildcard {
                     RequiredColumns::All
                 } else {
@@ -224,7 +224,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
             } => {
                 let has_wildcard = expressions
                     .iter()
-                    .any(|expression| is_wildcard_expr(&expression.expr));
+                    .any(|expression| expression.expr.is_wildcard());
                 if has_wildcard {
                     required = RequiredColumns::All;
                     frames.push(OptimizeFrame::Project {
@@ -257,7 +257,6 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                     }
                     _ => (expressions.clone(), columns.clone()),
                 };
-
                 let mut req = HashSet::new();
                 let mut needs_all = false;
                 for expression in &kept_expressions {
@@ -432,10 +431,6 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
     rebuilt
 }
 
-fn is_wildcard_expr(expression: &Expr) -> bool {
-    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
-}
-
 /// Collect all column names referenced by `expr` into `out`.
 ///
 /// Returns `true` if a wildcard (`*`) was encountered, indicating that all
@@ -494,7 +489,7 @@ fn collect_expr_columns(root: &Expr, out: &mut HashSet<String>) -> bool {
 /// Expressions containing division/modulo, regex matching, type casts,
 /// domain-restricted math (`log`, `sqrt`), `substring`, `bin`, `round`, or
 /// unknown functions are conservatively treated as fallible and preserved.
-pub(crate) fn is_safe_to_eliminate(root: &Expr) -> bool {
+fn is_safe_to_eliminate(root: &Expr) -> bool {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         match expr {

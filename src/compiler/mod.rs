@@ -1121,10 +1121,6 @@ fn render_typeof_into(
     }
 }
 
-fn is_wildcard_expr(expression: &Expr) -> bool {
-    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
-}
-
 fn render_projection_values_into(
     expressions: &[TypedExpr],
     input_column_count: usize,
@@ -1137,7 +1133,7 @@ fn render_projection_values_into(
             ctx.push_str(", ")?;
         }
         render_typed_expr_into(expression, ctx, "q")?;
-        if is_wildcard_expr(&expression.expr) {
+        if expression.expr.is_wildcard() {
             column_index = column_index.saturating_add(input_column_count);
         } else {
             if let Some(column) = columns.get(column_index) {
@@ -1399,7 +1395,8 @@ mod tests {
         let mut options = crate::ir::AnalysisOptions::duckdb();
         options.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
-        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+        let optimized = crate::optimize::optimize(&typed);
+        let sql = render(&optimized, Target::DuckDB).unwrap().sql;
 
         assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.message') AS \"message\""));
         assert!(!sql.contains("\"events\".\"ts\""));

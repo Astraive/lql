@@ -405,4 +405,32 @@ mod tests {
         assert!(rendered.contains("\"events\""));
         assert!(!rendered.contains("..."));
     }
+
+    #[test]
+    fn unexpected_char_span_uses_utf8_byte_width() {
+        let source = "aé日💡z";
+        for (pos, ch) in source.char_indices() {
+            let err = LqlError::UnexpectedChar { char: ch, pos };
+            let span = err.span().expect("UnexpectedChar should have a span");
+            assert_eq!(span, Span::new(pos, pos + ch.len_utf8()));
+            assert!(source.is_char_boundary(span.start));
+            assert!(source.is_char_boundary(span.end));
+            assert_eq!(&source[span.start..span.end], ch.to_string());
+            let rendered = err.diagnostic().render(source);
+            assert!(
+                rendered.contains(&format!("({:?})", ch.to_string())),
+                "rendered diagnostic should include full character snippet: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_token_span_returns_full_token_span() {
+        let err = LqlError::UnexpectedToken {
+            token: "limit".to_string(),
+            expected: "from".to_string(),
+            span: Span::new(12, 17),
+        };
+        assert_eq!(err.span(), Some(Span::new(12, 17)));
+    }
 }

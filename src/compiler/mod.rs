@@ -189,7 +189,14 @@ fn render_relation(
                                     Some(Span::empty(0)),
                                 ))
                             })?;
-                            SqlFragment::literal(expression)
+                            if ctx.target == Target::DuckDB {
+                                let raw_col = quote_identifier(&mapping.physical, ctx.target);
+                                SqlFragment::literal(format!(
+                                    "CASE WHEN json_valid({table}.{raw_col}) THEN {expression} END"
+                                ))
+                            } else {
+                                SqlFragment::literal(expression)
+                            }
                         }
                         Some(mapping) => SqlFragment::literal(format!(
                             "{}.{}",
@@ -824,7 +831,10 @@ fn render_expr(
                     out.push_str(")");
                     out
                 }
-                "now" => SqlFragment::literal("NOW()"),
+                "now" => match ctx.target {
+                    Target::DuckDB => SqlFragment::literal("CAST(NOW() AS TIMESTAMP)"),
+                    _ => SqlFragment::literal("NOW()"),
+                },
                 "isempty" => {
                     let value = next_arg();
                     let mut out = SqlFragment::literal("(");
@@ -1316,7 +1326,9 @@ mod tests {
         let optimized = crate::optimize::optimize(&typed);
         let sql = render(&optimized, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.message') AS \"message\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\""
+        ));
         assert!(!sql.contains("\"events\".\"ts\""));
         assert!(!sql.contains("'$.attrs'"));
     }
@@ -1345,7 +1357,9 @@ mod tests {
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.raw') AS \"raw\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.raw') END AS \"raw\""
+        ));
     }
 
     #[test]

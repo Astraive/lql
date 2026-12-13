@@ -1164,7 +1164,7 @@ fn duration_arithmetic_and_bucketing_use_native_intervals() {
         "from events | where timestamp >= now() - 24h | project bin(timestamp, 5m)",
     )
     .unwrap();
-    assert!(duckdb.contains("NOW() - (24 * INTERVAL '1 hour')"));
+    assert!(duckdb.contains("CAST(NOW() AS TIMESTAMP) - (24 * INTERVAL '1 hour')"));
     assert!(duckdb.contains("time_bucket((5 * INTERVAL '1 minute')"));
 
     let clickhouse = compile_to_clickhouse(

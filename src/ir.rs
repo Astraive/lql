@@ -1111,7 +1111,11 @@ fn schema_columns(schema: &Schema) -> Vec<TypedColumn> {
             (schema.ts_column.as_str(), ValueType::Timestamp),
             (schema.raw_column.as_str(), ValueType::Json),
         ] {
-            if !name.is_empty() && !result.iter().any(|c| c.name == name) {
+            if !name.is_empty()
+                && !result
+                    .iter()
+                    .any(|c| c.name == name || schema.physical_column(&c.name) == Some(name))
+            {
                 result.push(TypedColumn {
                     name: name.to_string(),
                     field_type: ty,

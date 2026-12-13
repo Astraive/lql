@@ -411,11 +411,20 @@ impl Schema {
         target: crate::compiler::Target,
     ) -> String {
         use crate::compiler::Target;
-        let field_type = self
-            .columns
-            .get(field)
-            .map(|info| &info.field_type)
-            .unwrap_or(&FieldType::String);
+        // Trusted scope predicates (`apply_scope_filter`) always compare
+        // `collector` against a bound string literal, even though the canonical
+        // LOZA event schema (`schemas/loza-v1.json`) declares `collector` as
+        // `object`. Extract `collector` as text so scope predicates remain
+        // valid across DuckDB, ClickHouse, and PostgreSQL without diverging
+        // from the generated LOZA schema.
+        let field_type = if field == "collector" {
+            &FieldType::String
+        } else {
+            self.columns
+                .get(field)
+                .map(|info| &info.field_type)
+                .unwrap_or(&FieldType::String)
+        };
         let segments: Vec<String> = field
             .split('.')
             .map(|segment| escape_string_literal(segment, target))

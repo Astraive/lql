@@ -1,7 +1,7 @@
 use crate::ast::*;
 use crate::compiler::Target;
 use crate::error::{Diagnostic, DiagnosticBundle, Span};
-use crate::schema::{FieldType, Schema};
+use crate::schema::{field_paths_overlap, FieldType, Schema};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -73,6 +73,8 @@ pub enum RelationNode {
         source: String,
         columns: Vec<TypedColumn>,
         physical_columns: Vec<PhysicalColumn>,
+        #[serde(default)]
+        filtered: bool,
     },
     Filter {
         input: Box<RelationNode>,
@@ -142,7 +144,7 @@ impl RelationNode {
         match self {
             Self::Project { expressions, .. } | Self::Distinct { expressions, .. } => expressions
                 .iter()
-                .any(|expression| is_wildcard_projection_expr(&expression.expr)),
+                .any(|expression| expression.expr.is_wildcard()),
             Self::Filter { input, .. }
             | Self::Sort { input, .. }
             | Self::Limit { input, .. }
@@ -395,9 +397,11 @@ impl<'a> SourceSpanCursor<'a> {
         self.token_spans
             .iter()
             .rev()
-            .take_while(|span| span.end <= before)
+            .skip_while(|span| span.end > before)
             .find(|span| {
-                self.source.get(span.start..span.end) == Some(operator)
+                self.source
+                    .get(span.start..span.end)
+                    .is_some_and(|text| text.eq_ignore_ascii_case(operator))
                     && self
                         .source
                         .get(span.end..before)
@@ -510,7 +514,36 @@ fn analyze_internal(
         || SourceSpanCursor::new(source, token_spans),
         |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
     );
-    let mut columns = schema_columns(&options.schema);
+    let all_columns = schema_columns(&options.schema);
+    let restricted = has_field_restriction(&options.policy, &options.schema);
+    let permitted_columns = if restricted {
+        all_columns
+            .iter()
+            .filter(|column| is_scan_column_allowed(&column.name, &options.policy, &options.schema))
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        all_columns.clone()
+    };
+    let synthetic_columns = if restricted {
+        synthetic_statement_index
+            .and_then(|index| pipeline.statements.get(index))
+            .map(collect_statement_columns)
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+    let mut columns = if restricted {
+        all_columns
+            .into_iter()
+            .filter(|column| {
+                is_scan_column_allowed(&column.name, &options.policy, &options.schema)
+                    || synthetic_columns.contains(&column.name)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        all_columns
+    };
     let physical_columns = columns
         .iter()
         .filter_map(|column| {
@@ -532,6 +565,7 @@ fn analyze_internal(
         source: options.schema.table.clone(),
         columns: columns.clone(),
         physical_columns,
+        filtered: restricted,
     };
     let mut derived_fields = HashSet::new();
     for (statement_index, statement) in pipeline.statements.iter().enumerate().skip(1) {
@@ -545,12 +579,21 @@ fn analyze_internal(
         } else {
             SourceSpanCursor::new("", &[])
         };
-        let (spans, policy_spans) = if Some(statement_index) == synthetic_statement_index {
+        let is_synthetic = Some(statement_index) == synthetic_statement_index;
+        let (spans, policy_spans) = if is_synthetic {
             (&mut synthetic_spans, &mut synthetic_policy_spans)
         } else {
             (&mut source_spans, &mut source_policy_spans)
         };
-        validate_policy_fields(statement, &derived_fields, &options.policy, policy_spans)?;
+        if !is_synthetic {
+            validate_policy_fields(
+                statement,
+                &derived_fields,
+                &options.policy,
+                &options.schema,
+                policy_spans,
+            )?;
+        }
         root = match statement {
             Statement::Where(expr) => {
                 let typed = type_expr(expr, &columns, options.target, spans)?;
@@ -784,6 +827,24 @@ fn analyze_internal(
                 return Err(type_error_at("source must be the first stage", span));
             }
         };
+        if is_synthetic && restricted && columns.len() != permitted_columns.len() {
+            let expressions = permitted_columns
+                .iter()
+                .map(|column| TypedExpr {
+                    expr: Expr::Column(column.name.clone()),
+                    field_type: column.field_type.clone(),
+                    nullable: column.nullable,
+                    symbol: Some(column.name.clone()),
+                    span: Span::empty(0),
+                })
+                .collect();
+            columns = permitted_columns.clone();
+            root = RelationNode::Project {
+                input: Box::new(root),
+                expressions,
+                columns: columns.clone(),
+            };
+        }
         match statement {
             Statement::Extend { name, .. } => {
                 derived_fields.insert(name.clone());
@@ -803,6 +864,13 @@ fn analyze_internal(
             | Statement::From(_) => {}
         }
     }
+    if restricted && columns.is_empty() {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL121",
+            "no columns are allowed by policy for this source",
+            Some(source_span),
+        )));
+    }
     if let Some(max_rows) = options.policy.max_result_rows {
         root = RelationNode::Limit {
             input: Box::new(root),
@@ -810,7 +878,6 @@ fn analyze_internal(
             columns: columns.clone(),
         };
     }
-    prune_scan_projections(&mut root);
     Ok(TypedPipeline {
         output_schema: columns,
         root,
@@ -818,202 +885,94 @@ fn analyze_internal(
         target: options.target,
     })
 }
-
-#[derive(Debug, Clone)]
-enum NeededColumns {
-    All,
-    Subset(HashSet<String>),
+fn has_field_restriction(policy: &QueryPolicy, schema: &Schema) -> bool {
+    !policy.allowed_fields.is_empty()
+        || !policy.sensitive_fields.is_empty()
+        || schema.has_sensitive_fields()
 }
 
-impl NeededColumns {
-    fn insert_expr(&mut self, expr: &Expr) {
-        if let Self::Subset(cols) = self {
-            collect_expr_columns(expr, cols);
+fn is_field_sensitive(name: &str, policy: &QueryPolicy, schema: &Schema) -> bool {
+    schema.is_sensitive(name)
+        || policy
+            .sensitive_fields
+            .iter()
+            .any(|field| field_paths_overlap(name, field))
+}
+
+fn is_raw_column(name: &str, schema: &Schema) -> bool {
+    !schema.raw_column.is_empty() && field_paths_overlap(name, &schema.raw_column)
+}
+
+fn is_field_allowlisted(name: &str, allowed_fields: &[String]) -> bool {
+    allowed_fields.iter().any(|field| {
+        name == field
+            || name
+                .strip_prefix(field.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+fn is_scan_column_allowed(name: &str, policy: &QueryPolicy, schema: &Schema) -> bool {
+    if !has_field_restriction(policy, schema) {
+        return true;
+    }
+    if is_raw_column(name, schema) {
+        return false;
+    }
+    if is_field_sensitive(name, policy, schema) {
+        return false;
+    }
+    if !policy.allowed_fields.is_empty() && !is_field_allowlisted(name, &policy.allowed_fields) {
+        return false;
+    }
+    true
+}
+
+fn collect_statement_columns(statement: &Statement) -> HashSet<String> {
+    fn collect_expr(expr: &Expr, columns: &mut HashSet<String>) {
+        match expr {
+            Expr::Column(name) => {
+                columns.insert(name.clone());
+            }
+            Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => collect_expr(expr, columns),
+            Expr::BinaryOp { left, right, .. } => {
+                collect_expr(left, columns);
+                collect_expr(right, columns);
+            }
+            Expr::Function { args, .. } => {
+                for arg in args {
+                    collect_expr(arg, columns);
+                }
+            }
+            Expr::InList { expr, values, .. } => {
+                collect_expr(expr, columns);
+                for value in values {
+                    collect_expr(value, columns);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                collect_expr(expr, columns);
+                collect_expr(low, columns);
+                collect_expr(high, columns);
+            }
+            Expr::Parameter(_) | Expr::Literal(_) | Expr::Wildcard => {}
         }
     }
-}
 
-fn collect_expr_columns(expr: &Expr, out: &mut HashSet<String>) {
-    match expr {
-        Expr::Column(name) if name != "*" => {
-            out.insert(name.clone());
-            if let Some(root) = name.split('.').next() {
-                if root == "attrs" {
-                    out.insert("attrs".to_string());
-                }
-            }
-        }
-        Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => collect_expr_columns(expr, out),
-        Expr::BinaryOp { left, right, .. } => {
-            collect_expr_columns(left, out);
-            collect_expr_columns(right, out);
-        }
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_expr_columns(arg, out);
-            }
-        }
-        Expr::InList { expr, values, .. } => {
-            collect_expr_columns(expr, out);
-            for value in values {
-                collect_expr_columns(value, out);
-            }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_columns(expr, out);
-            collect_expr_columns(low, out);
-            collect_expr_columns(high, out);
-        }
-        Expr::Column(_) | Expr::Parameter(_) | Expr::Literal(_) | Expr::Wildcard => {}
+    let mut columns = HashSet::new();
+    if let Statement::Where(expr) = statement {
+        collect_expr(expr, &mut columns);
     }
+    columns
 }
 
-fn prune_scan_projections(root: &mut RelationNode) {
-    prune_node_projections(root, NeededColumns::All);
-}
-
-fn prune_node_projections(node: &mut RelationNode, needed: NeededColumns) {
-    match node {
-        RelationNode::Scan {
-            columns,
-            physical_columns,
-            ..
-        } => {
-            if let NeededColumns::Subset(required) = needed {
-                let mut kept_columns: Vec<TypedColumn> = columns
-                    .iter()
-                    .filter(|column| required.contains(&column.name))
-                    .cloned()
-                    .collect();
-                if kept_columns.is_empty() {
-                    if let Some(fallback) = columns
-                        .iter()
-                        .find(|column| {
-                            physical_columns.iter().any(|mapping| {
-                                mapping.logical == column.name && mapping.storage == "projection"
-                            })
-                        })
-                        .or_else(|| columns.first())
-                    {
-                        kept_columns.push(fallback.clone());
-                    }
-                }
-                let kept_names: HashSet<&str> = kept_columns
-                    .iter()
-                    .map(|column| column.name.as_str())
-                    .collect();
-                physical_columns.retain(|mapping| kept_names.contains(mapping.logical.as_str()));
-                *columns = kept_columns;
-            }
-        }
-        RelationNode::Filter {
-            input, predicate, ..
-        } => {
-            let mut child_needed = needed;
-            child_needed.insert_expr(&predicate.expr);
-            prune_node_projections(input, child_needed);
-        }
-        RelationNode::Sort { input, keys, .. } => {
-            let mut child_needed = needed;
-            for (expr, _) in keys {
-                child_needed.insert_expr(&expr.expr);
-            }
-            prune_node_projections(input, child_needed);
-        }
-        RelationNode::Limit { input, .. } | RelationNode::Offset { input, .. } => {
-            prune_node_projections(input, needed);
-        }
-        RelationNode::Project {
-            input, expressions, ..
-        }
-        | RelationNode::Distinct {
-            input, expressions, ..
-        } => {
-            let has_wildcard = expressions
-                .iter()
-                .any(|expression| is_wildcard_projection_expr(&expression.expr));
-            let child_needed = if has_wildcard {
-                NeededColumns::All
-            } else {
-                let mut set = HashSet::new();
-                for expression in expressions {
-                    collect_expr_columns(&expression.expr, &mut set);
-                }
-                NeededColumns::Subset(set)
-            };
-            prune_node_projections(input, child_needed);
-        }
-        RelationNode::Aggregate {
-            input,
-            aggregations,
-            groups,
-            ..
-        } => {
-            let mut set = HashSet::new();
-            for group in groups {
-                collect_expr_columns(&group.expr, &mut set);
-            }
-            for agg in aggregations {
-                if let Some(arg) = &agg.arg {
-                    collect_expr_columns(&arg.expr, &mut set);
-                }
-            }
-            prune_node_projections(input, NeededColumns::Subset(set));
-        }
-        RelationNode::TimeSeries { input, .. } => {
-            let mut set = HashSet::new();
-            set.insert("timestamp".to_string());
-            prune_node_projections(input, NeededColumns::Subset(set));
-        }
-        RelationNode::Extend {
-            input,
-            name,
-            expr,
-            columns,
-        } => {
-            let child_needed = match needed {
-                NeededColumns::All => NeededColumns::All,
-                NeededColumns::Subset(mut set) => {
-                    if input.preserves_wildcard_output()
-                        && !input.columns().iter().any(|column| column.name == *name)
-                    {
-                        NeededColumns::All
-                    } else {
-                        let is_fallible = !crate::optimize::is_safe_to_eliminate(&expr.expr);
-                        let mut kept: Vec<TypedColumn> = columns
-                            .iter()
-                            .filter(|column| {
-                                set.contains(&column.name) || (is_fallible && column.name == *name)
-                            })
-                            .cloned()
-                            .collect();
-                        if kept.is_empty() {
-                            if let Some(extended) =
-                                columns.iter().find(|column| column.name == *name)
-                            {
-                                kept.push(extended.clone());
-                                set.insert(name.clone());
-                            }
-                        }
-                        *columns = kept;
-                        let needs_extended = set.remove(name.as_str());
-                        if needs_extended || is_fallible {
-                            collect_expr_columns(&expr.expr, &mut set);
-                        }
-                        NeededColumns::Subset(set)
-                    }
-                }
-            };
-            prune_node_projections(input, child_needed);
-        }
-    }
-}
 fn validate_policy_fields(
     statement: &Statement,
     derived_fields: &HashSet<String>,
     policy: &QueryPolicy,
+    schema: &Schema,
     spans: &mut SourceSpanCursor<'_>,
 ) -> Result<(), DiagnosticBundle> {
     let expressions: Vec<&Expr> = match statement {
@@ -1033,7 +992,7 @@ fn validate_policy_fields(
         | Statement::Timeseries { .. } => Vec::new(),
     };
     for expression in expressions {
-        validate_policy_expr(expression, policy, derived_fields, spans)?;
+        validate_policy_expr(expression, policy, schema, derived_fields, spans)?;
     }
     Ok(())
 }
@@ -1041,6 +1000,7 @@ fn validate_policy_fields(
 fn validate_policy_expr(
     expression: &Expr,
     policy: &QueryPolicy,
+    schema: &Schema,
     derived_fields: &HashSet<String>,
     spans: &mut SourceSpanCursor<'_>,
 ) -> Result<(), DiagnosticBundle> {
@@ -1050,10 +1010,24 @@ fn validate_policy_expr(
             || spans.identifier(name),
             |node| node.name.unwrap_or(node.span),
         );
+        if name == "*" {
+            if has_field_restriction(policy, schema) {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL123",
+                    "wildcard projection is not allowed when a field policy is configured",
+                    Some(span),
+                )));
+            }
+            return Ok(());
+        }
         if derived_fields.contains(name) {
             return Ok(());
         }
-        if policy.sensitive_fields.iter().any(|field| field == name) {
+        let has_sensitivity_restriction =
+            !policy.sensitive_fields.is_empty() || schema.has_sensitive_fields();
+        if is_field_sensitive(name, policy, schema)
+            || (has_sensitivity_restriction && is_raw_column(name, schema))
+        {
             return Err(DiagnosticBundle::one(Diagnostic::error(
                 "LQL120",
                 format!("field '{name}' is sensitive and unavailable"),
@@ -1061,10 +1035,7 @@ fn validate_policy_expr(
             )));
         }
         if !policy.allowed_fields.is_empty()
-            && !policy
-                .allowed_fields
-                .iter()
-                .any(|field| name == field || name.starts_with(&format!("{field}.")))
+            && (is_raw_column(name, schema) || !is_field_allowlisted(name, &policy.allowed_fields))
         {
             return Err(DiagnosticBundle::one(Diagnostic::error(
                 "LQL121",
@@ -1079,36 +1050,38 @@ fn validate_policy_expr(
             if node.is_none() {
                 let _ = spans.identifier(name);
             }
-            validate_policy_expr(expr, policy, derived_fields, spans)?
+            validate_policy_expr(expr, policy, schema, derived_fields, spans)?
         }
-        Expr::UnaryOp { expr, .. } => validate_policy_expr(expr, policy, derived_fields, spans)?,
+        Expr::UnaryOp { expr, .. } => {
+            validate_policy_expr(expr, policy, schema, derived_fields, spans)?
+        }
         Expr::BinaryOp { left, right, .. } => {
-            validate_policy_expr(left, policy, derived_fields, spans)?;
-            validate_policy_expr(right, policy, derived_fields, spans)?;
+            validate_policy_expr(left, policy, schema, derived_fields, spans)?;
+            validate_policy_expr(right, policy, schema, derived_fields, spans)?;
         }
         Expr::Function { name, args } => {
             if node.is_none() {
                 let _ = spans.identifier(name);
             }
             for argument in args {
-                validate_policy_expr(argument, policy, derived_fields, spans)?;
+                validate_policy_expr(argument, policy, schema, derived_fields, spans)?;
             }
         }
         Expr::InList { expr, values, .. } => {
-            validate_policy_expr(expr, policy, derived_fields, spans)?;
+            validate_policy_expr(expr, policy, schema, derived_fields, spans)?;
             for value in values {
-                validate_policy_expr(value, policy, derived_fields, spans)?;
+                validate_policy_expr(value, policy, schema, derived_fields, spans)?;
             }
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_policy_expr(expr, policy, derived_fields, spans)?;
-            validate_policy_expr(low, policy, derived_fields, spans)?;
-            validate_policy_expr(high, policy, derived_fields, spans)?;
+            validate_policy_expr(expr, policy, schema, derived_fields, spans)?;
+            validate_policy_expr(low, policy, schema, derived_fields, spans)?;
+            validate_policy_expr(high, policy, schema, derived_fields, spans)?;
         }
         Expr::Wildcard => {
-            if !policy.allowed_fields.is_empty() || !policy.sensitive_fields.is_empty() {
+            if has_field_restriction(policy, schema) {
                 let span = node.map_or_else(|| spans.identifier("*"), |node| node.span);
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL123",
@@ -1138,7 +1111,11 @@ fn schema_columns(schema: &Schema) -> Vec<TypedColumn> {
             (schema.ts_column.as_str(), ValueType::Timestamp),
             (schema.raw_column.as_str(), ValueType::Json),
         ] {
-            if !name.is_empty() && !result.iter().any(|c| c.name == name) {
+            if !name.is_empty()
+                && !result
+                    .iter()
+                    .any(|c| c.name == name || schema.physical_column(&c.name) == Some(name))
+            {
                 result.push(TypedColumn {
                     name: name.to_string(),
                     field_type: ty,
@@ -1481,10 +1458,6 @@ fn duplicate_column_name(columns: &[TypedColumn]) -> Option<&str> {
     })
 }
 
-fn is_wildcard_projection_expr(expression: &Expr) -> bool {
-    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
-}
-
 fn projection_columns(
     expressions: &[TypedExpr],
     input_columns: &[TypedColumn],
@@ -1492,9 +1465,7 @@ fn projection_columns(
 ) -> Vec<TypedColumn> {
     let mut columns = Vec::new();
     for expr in expressions {
-        if matches!(&expr.expr, Expr::Wildcard)
-            || matches!(&expr.expr, Expr::Column(name) if name == "*")
-        {
+        if expr.expr.is_wildcard() {
             columns.extend(input_columns.iter().cloned());
         } else {
             columns.push(TypedColumn {
@@ -1677,6 +1648,120 @@ mod policy_tests {
             .expect("wildcard projection is allowed when no field policy is configured");
     }
 
+    fn schema_with_private_fields(private_fields: &[&str]) -> Schema {
+        let mut document: serde_json::Value =
+            serde_json::from_str(include_str!("../schemas/loza-v1.json")).expect("bundled schema");
+        let fields = document["sources"]["events"]["fields"]
+            .as_array_mut()
+            .expect("events fields array");
+        for field in fields {
+            if let Some(name) = field.get("name").and_then(serde_json::Value::as_str) {
+                if private_fields.contains(&name) {
+                    field["sensitivity"] = serde_json::json!("private");
+                }
+            }
+        }
+        Schema::from_document(&document, "events").expect("modified schema")
+    }
+
+    #[test]
+    fn schema_sensitivity_blocks_explicit_fields_raw_and_wildcards() {
+        let mut options = AnalysisOptions::duckdb();
+        options.schema = schema_with_private_fields(&["message"]);
+
+        let message_err = crate::analyze_source("from events | project message", &options)
+            .expect_err("schema-private field must be rejected");
+        assert_eq!(message_err.diagnostics[0].code, "LQL120");
+
+        let raw_err = crate::analyze_source("from events | project raw", &options)
+            .expect_err("raw must be rejected when schema marks any field sensitive");
+        assert_eq!(raw_err.diagnostics[0].code, "LQL120");
+
+        let wildcard_err = crate::analyze_source("from events | project *", &options)
+            .expect_err("wildcard must be rejected when schema marks any field sensitive");
+        assert_eq!(wildcard_err.diagnostics[0].code, "LQL123");
+    }
+
+    #[test]
+    fn nested_sensitivity_matches_both_parent_and_child_paths() {
+        let mut child_policy = AnalysisOptions::duckdb();
+        child_policy.policy.sensitive_fields = vec!["user.email".to_string()];
+
+        for query in [
+            "from events | project user.email",
+            "from events | project user",
+            "from events | project raw",
+        ] {
+            let err = crate::analyze_source(query, &child_policy)
+                .expect_err(&format!("{query} must fail with LQL120"));
+            assert_eq!(err.diagnostics[0].code, "LQL120", "{query}: {err}");
+        }
+        crate::analyze_source("from events | project user.id, user.plan", &child_policy)
+            .expect("sibling fields under user remain allowed");
+
+        let mut parent_policy = AnalysisOptions::duckdb();
+        parent_policy.policy.sensitive_fields = vec!["user".to_string()];
+
+        for query in [
+            "from events | project user",
+            "from events | project user.email",
+            "from events | where user.email = \"a@b.com\"",
+        ] {
+            let err = crate::analyze_source(query, &parent_policy)
+                .expect_err(&format!("{query} must fail with LQL120"));
+            assert_eq!(err.diagnostics[0].code, "LQL120", "{query}: {err}");
+        }
+
+        let mut attrs_policy = AnalysisOptions::duckdb();
+        attrs_policy.policy.sensitive_fields = vec!["attrs.secret".to_string()];
+        let err = crate::analyze_source("from events | project attrs", &attrs_policy)
+            .expect_err("parent attrs must be blocked when attrs.secret is sensitive");
+        assert_eq!(err.diagnostics[0].code, "LQL120");
+        let err = crate::analyze_source("from events | project attrs.secret", &attrs_policy)
+            .expect_err("attrs.secret must be blocked");
+        assert_eq!(err.diagnostics[0].code, "LQL120");
+        let err = crate::analyze_source("from events | project attrs.public_id", &attrs_policy)
+            .expect_err("dynamic attrs.public_id cannot resolve after attrs is pruned from scan");
+        assert_eq!(err.diagnostics[0].code, "LQL102");
+    }
+
+    #[test]
+    fn scan_prunes_restricted_columns_and_raw() {
+        let mut sensitive_opts = AnalysisOptions::duckdb();
+        sensitive_opts.policy.sensitive_fields =
+            vec!["message".to_string(), "user.email".to_string()];
+        let typed = crate::analyze_source("from events | limit 5", &sensitive_opts)
+            .expect("unprojected query should succeed with pruned scan");
+        let names: Vec<&str> = typed
+            .output_schema
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert!(!names.contains(&"message"));
+        assert!(!names.contains(&"user"));
+        assert!(!names.contains(&"user.email"));
+        assert!(!names.contains(&"raw"));
+        assert!(names.contains(&"service"));
+        assert!(names.contains(&"user.id"));
+
+        let mut allow_opts = AnalysisOptions::duckdb();
+        allow_opts.policy.allowed_fields = vec!["service".to_string()];
+        let typed = crate::analyze_source("from events | limit 5", &allow_opts)
+            .expect("allowlisted unprojected query should succeed");
+        let names: Vec<&str> = typed
+            .output_schema
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["service", "service.name", "service.version"]);
+
+        let mut allow_raw_opts = AnalysisOptions::duckdb();
+        allow_raw_opts.policy.allowed_fields = vec!["service".to_string(), "raw".to_string()];
+        let raw_err = crate::analyze_source("from events | project raw", &allow_raw_opts)
+            .expect_err("raw remains restricted even if listed in allowed_fields");
+        assert_eq!(raw_err.diagnostics[0].code, "LQL121");
+    }
+
     #[test]
     fn max_complexity_rejects_pipeline_before_lowering_stages() {
         let mut statements = Vec::with_capacity(5001);
@@ -1749,6 +1834,71 @@ mod policy_tests {
     }
 
     #[test]
+    fn preceding_operator_matches_unary_not_uppercase_and_minus_before_trailing_tokens() {
+        let cases = [
+            (
+                "# café\nfrom events | where not service | limit 10",
+                "not",
+                "not service",
+            ),
+            (
+                "# café\nfrom events | where NOT service | limit 10",
+                "not",
+                "NOT service",
+            ),
+            (
+                "# café\nfrom events | where -service = 1 | limit 10",
+                "-",
+                "-service",
+            ),
+        ];
+
+        for (input, op, expected_slice) in cases {
+            let parsed = crate::parse_spanned(input).expect("query should parse");
+            let cursor = SourceSpanCursor::new(input, &parsed.token_spans);
+            let service_start = input.find("service").unwrap();
+            let op_span = cursor.preceding_operator(service_start, op);
+            assert!(input.is_char_boundary(op_span.start));
+            assert!(input.is_char_boundary(op_span.end));
+            assert_eq!(
+                &input[op_span.start..service_start + "service".len()],
+                expected_slice
+            );
+
+            let err = analyze_with_spans(
+                &parsed.pipeline,
+                &AnalysisOptions::duckdb(),
+                input,
+                &parsed.token_spans,
+                None,
+            )
+            .expect_err("unary operator on string column should fail type check");
+            let span = err.diagnostics[0]
+                .primary_span
+                .expect("diagnostic should have primary span");
+            assert!(input.is_char_boundary(span.start));
+            assert!(input.is_char_boundary(span.end));
+            assert_eq!(&input[span.start..span.end], expected_slice);
+        }
+    }
+
+    #[test]
+    fn preceding_operator_returns_empty_span_when_absent() {
+        let input = "from events | where service = \"x\" | limit 10";
+        let parsed = crate::parse_spanned(input).expect("query should parse");
+        let cursor = SourceSpanCursor::new(input, &parsed.token_spans);
+        let service_start = input.find("service").unwrap();
+        assert_eq!(
+            cursor.preceding_operator(service_start, "not"),
+            Span::empty(service_start)
+        );
+        assert_eq!(
+            cursor.preceding_operator(service_start, "-"),
+            Span::empty(service_start)
+        );
+    }
+
+    #[test]
     fn scan_projections_are_pruned_to_query_and_scope_columns() {
         let mut options = AnalysisOptions::duckdb();
         options.schema = Schema::loza_v1(Target::DuckDB);
@@ -1773,11 +1923,24 @@ mod policy_tests {
             }
         }
 
+        let expected_schema_cols = schema_columns(&options.schema).len();
+        let RelationNode::Scan {
+            columns: unopt_columns,
+            physical_columns: unopt_physical,
+            ..
+        } = find_scan(&typed.root)
+        else {
+            unreachable!();
+        };
+        assert_eq!(unopt_columns.len(), expected_schema_cols);
+        assert_eq!(unopt_physical.len(), expected_schema_cols);
+
+        let optimized = crate::optimize::optimize(&typed);
         let RelationNode::Scan {
             columns,
             physical_columns,
             ..
-        } = find_scan(&typed.root)
+        } = find_scan(&optimized.root)
         else {
             unreachable!();
         };

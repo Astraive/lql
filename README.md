@@ -81,6 +81,7 @@ The `lql` binary (`src/bin/lql.rs`) supports offline compilation, validation, JS
 | `functions` | `lql functions [--json]` | List scalar function catalog metadata |
 | `ast` | `lql ast [--json] [<query>]` | Parse LQL and emit its serializable `Pipeline` AST |
 | `fields` | `lql fields [--json]` | List known fields from the default `loza-v1` schema |
+| `catalog` | `lql catalog` | Print the structured LQL language catalog JSON |
 | `serve --stdio` | `lql serve --stdio` | Start the line-delimited JSON-RPC compiler service (`protocol_version = 1`, `language_version = "0.1"`) |
 | `query` | `lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value] [--limit N] [--format table\|json\|csv] [--json]` | Run a query against a Collector endpoint (reads stdin if `--query` is omitted) |
 | `connect` | `lql connect [<dsn>] [--database-connection NAME]` | Open an interactive LQL shell against a Collector DSN |
@@ -92,10 +93,13 @@ Additional connection flags for `query`, `connect`, and `shell`: `--endpoint`, `
 
 When compiled for `wasm32-unknown-unknown` (`wasm-pack build . --target web --release`), `src/lib.rs` exports `wasm_bindgen` functions for browser editor integration (never server authorization):
 
-- `compile_to_duckdb(input: &str) -> Result<String, JsValue>` — returns DuckDB SQL with parameters inlined (trusted-tooling-only), or an error message string.
-- `compile_to_clickhouse(input: &str) -> Result<String, JsValue>` — returns ClickHouse SQL with parameters inlined (trusted-tooling-only), or an error message string.
-- `validate(input: &str) -> Result<String, JsValue>` — returns `"{}"` when valid, or a JSON array string of structured `Diagnostic` objects on failure.
-- `known_fields() -> String` — returns a sorted JSON array string of known field names from the default `loza-v1` schema (fallback `"[]"`).
+- `compile(input: &str, options: JsValue) -> Result<JsValue, JsValue>` — compiles LQL using structured `CompileOptions` and returns a structured `CompiledQuery` JS object, or a JS array of `Diagnostic` objects on failure.
+- `check(input: &str, options: JsValue) -> Result<JsValue, JsValue>` — validates LQL using structured `CompileOptions` and returns a structured `CheckResult` JS object, or a JS array of `Diagnostic` objects on failure.
+- `compile_to_duckdb(input: &str) -> Result<String, JsValue>` — returns DuckDB SQL with parameters inlined (trusted-tooling-only), or a JS array of `Diagnostic` objects on failure.
+- `compile_to_clickhouse(input: &str) -> Result<String, JsValue>` — returns ClickHouse SQL with parameters inlined (trusted-tooling-only), or a JS array of `Diagnostic` objects on failure.
+- `compile_to_postgres(input: &str) -> Result<String, JsValue>` — returns PostgreSQL SQL with parameters inlined (trusted-tooling-only), or a JS array of `Diagnostic` objects on failure.
+- `validate(input: &str) -> Result<JsValue, JsValue>` — returns a structured `CheckResult` JS object when valid, or a JS array of `Diagnostic` objects on failure.
+- `known_fields() -> JsValue` — returns a JS array of known field names from the default `loza-v1` schema.
 - `language_catalog() -> String` — returns a pretty-printed JSON `LanguageCatalog` describing LQL keywords, operators, functions, and known fields (fallback `"{}"`).
 - `parse(input: &str) -> Result<String, JsValue>` — parses LQL and returns the serialized `Pipeline` AST JSON, or a JSON array string of `Diagnostic` objects on failure.
 - `ast(input: &str) -> Result<String, JsValue>` — alias for `parse(input)`.

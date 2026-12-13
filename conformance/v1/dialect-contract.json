@@ -73,13 +73,6 @@
       "kind": "row_mismatch",
       "reason": "Schema::column_expr emits single-key JSON extraction for dotted raw paths: ClickHouse JSONExtractString(raw, 'error.code') instead of variadic JSONExtractString(raw, 'error', 'code'), and PostgreSQL raw::jsonb ->> 'error.code' instead of raw::jsonb #>> '{error,code}'.",
       "tracking_note": "Tracked separately from harness introduction; remove once Schema::column_expr splits dotted paths for ClickHouse and PostgreSQL."
-    },
-    {
-      "case_id": "escaping_like_underscore_non_wildcard",
-      "engines": ["postgresql"],
-      "kind": "row_mismatch",
-      "reason": "PostgreSQL startswith/endswith renders LIKE ($1 || '%') without escaping SQL LIKE wildcards ('%' and '_'), so literal '_' matches arbitrary characters.",
-      "tracking_note": "Tracked separately from harness introduction; remove once PostgreSQL renderer uses starts_with() or escapes LIKE wildcards."
     }
   ]
 }

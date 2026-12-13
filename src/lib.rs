@@ -6,8 +6,11 @@
 pub mod ast;
 pub mod catalog;
 pub mod compiler;
+pub mod complete;
 pub mod error;
 pub mod escape;
+pub mod explain;
+pub mod format;
 pub mod functions;
 pub mod ir;
 pub mod lexer;
@@ -26,7 +29,11 @@ pub use catalog::{
     ReturnTypeSpec, CONTRACT_VERSION,
 };
 pub use compiler::{BoundValue, CompiledQuery, Target};
+pub use complete::{CompletionItem, CompletionKind, CompletionResult};
 pub use error::{Diagnostic, DiagnosticBundle, LqlError, Severity, Span};
+pub use explain::{CapabilityDecision, ExplainPlan, ExplainStage, RedactedParameter};
+pub use format::FormatResult;
+pub use functions::FunctionMetadata;
 pub use ir::{
     analyze, AnalysisOptions, QueryPolicy, RelationNode, TypedColumn, TypedExpr, TypedPipeline,
     ValueType,
@@ -158,6 +165,16 @@ pub fn render_query_with_context(
     )
 }
 
+/// Controls whether IR optimization passes run before SQL rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptimizationLevel {
+    /// Skip IR optimization passes and render the analyzed pipeline directly.
+    Disabled,
+    /// Run the default IR optimization passes before rendering.
+    #[default]
+    Default,
+}
+
 pub fn render_query_with_options(
     input: &str,
     target: Target,
@@ -165,6 +182,28 @@ pub fn render_query_with_options(
     scope: &serde_json::Value,
     schema: Schema,
     policy: QueryPolicy,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    render_query_with_compile_options(
+        input,
+        target,
+        parameters,
+        scope,
+        schema,
+        policy,
+        OptimizationLevel::Default,
+    )
+}
+
+/// Parse, bind parameters, apply trusted scope, analyze, optionally optimize,
+/// and render a parameterized query plan.
+pub fn render_query_with_compile_options(
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+    optimization: OptimizationLevel,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
     let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
     let mut pipeline = parsed.pipeline;
@@ -196,8 +235,13 @@ pub fn render_query_with_options(
         &node_spans,
         synthetic_statement_index,
     )?;
-    let optimized = optimize::optimize(&typed);
-    compiler::render(&optimized, target)
+    match optimization {
+        OptimizationLevel::Disabled => compiler::render(&typed, target),
+        OptimizationLevel::Default => {
+            let optimized = optimize::optimize(&typed);
+            compiler::render(&optimized, target)
+        }
+    }
 }
 fn prepare_pipeline(
     pipeline: &mut Pipeline,
@@ -718,6 +762,42 @@ pub fn compile(input: &str, target: Target) -> Result<String, LqlError> {
     compile_compat(input, target)
 }
 
+/// Format a valid LQL query into canonical text and report whether it changed.
+pub fn format(input: &str) -> Result<FormatResult, DiagnosticBundle> {
+    format::format_query(input)
+}
+
+/// Return deterministically sorted, context-aware completion suggestions at
+/// `position` (UTF-8 byte offset).
+pub fn complete(input: &str, position: usize, target: Target, schema: &Schema) -> CompletionResult {
+    complete::complete(input, position, target, schema)
+}
+
+/// Produce a redacted logical explain plan for a query.
+pub fn explain(input: &str, options: &AnalysisOptions) -> Result<ExplainPlan, DiagnosticBundle> {
+    explain::explain_query(input, options)
+}
+
+/// Produce a redacted logical explain plan with optional typed parameter declarations.
+pub fn explain_with_parameters(
+    input: &str,
+    options: &AnalysisOptions,
+    parameters: &serde_json::Value,
+) -> Result<ExplainPlan, DiagnosticBundle> {
+    explain::explain_query_with_parameters(input, options, parameters)
+}
+
+/// Return structured metadata for all built-in scalar functions, sorted by name.
+pub fn functions() -> Vec<FunctionMetadata> {
+    functions::catalog_metadata()
+}
+
+/// Parse LQL source and return its serializable AST [`Pipeline`].
+pub fn ast(input: &str) -> Result<Pipeline, DiagnosticBundle> {
+    parse_with_node_spans(input)
+        .map(|parsed| parsed.pipeline)
+        .map_err(|error| structured_error(input, error))
+}
 /// Get all known field names for autocomplete, sorted deterministically.
 pub fn known_fields() -> Vec<String> {
     let schema = Schema::default_for(Target::DuckDB);
@@ -756,27 +836,151 @@ fn compile_for_wasm(input: &str, target: Target) -> Result<String, String> {
 mod wasm {
     use wasm_bindgen::prelude::*;
 
+    fn parse_target_opt(target: Option<String>) -> Result<super::Target, JsValue> {
+        match target
+            .as_deref()
+            .unwrap_or("duckdb")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "duckdb" => Ok(super::Target::DuckDB),
+            "clickhouse" => Ok(super::Target::ClickHouse),
+            "postgres" | "postgresql" => Ok(super::Target::PostgreSQL),
+            other => {
+                let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
+                    "LQL200",
+                    format!("unsupported target '{other}'"),
+                    None,
+                ));
+                Err(diagnostics_error(&diag))
+            }
+        }
+    }
+
+    fn analysis_options(target: super::Target) -> super::AnalysisOptions {
+        match target {
+            super::Target::DuckDB => super::AnalysisOptions::duckdb(),
+            super::Target::ClickHouse => super::AnalysisOptions::clickhouse(),
+            super::Target::PostgreSQL => super::AnalysisOptions::postgres(),
+        }
+    }
+
+    fn diagnostics_error(bundle: &super::DiagnosticBundle) -> JsValue {
+        JsValue::from_str(&super::format_diagnostics_json(bundle))
+    }
+
+    fn to_json_result<T: serde::Serialize>(value: &T) -> Result<String, JsValue> {
+        serde_json::to_string(value).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     #[wasm_bindgen]
     pub fn compile_to_duckdb(input: &str) -> Result<String, JsValue> {
         super::compile_for_wasm(input, super::Target::DuckDB).map_err(|e| JsValue::from_str(&e))
     }
+
     #[wasm_bindgen]
     pub fn compile_to_clickhouse(input: &str) -> Result<String, JsValue> {
         super::compile_for_wasm(input, super::Target::ClickHouse).map_err(|e| JsValue::from_str(&e))
     }
+
     #[wasm_bindgen]
     pub fn validate(input: &str) -> Result<String, JsValue> {
         super::validate_query_diagnostics(input)
             .map(|_| "{}".to_string())
-            .map_err(|bundle| JsValue::from_str(&super::format_diagnostics_json(&bundle)))
+            .map_err(|bundle| diagnostics_error(&bundle))
     }
+
     #[wasm_bindgen]
     pub fn known_fields() -> String {
         serde_json::to_string(&super::known_fields()).unwrap_or_else(|_| "[]".to_string())
     }
+
     #[wasm_bindgen]
     pub fn language_catalog() -> String {
         super::language_catalog_json()
+    }
+
+    #[wasm_bindgen]
+    pub fn parse(input: &str) -> Result<String, JsValue> {
+        let pipeline = super::ast(input).map_err(|bundle| diagnostics_error(&bundle))?;
+        to_json_result(&pipeline)
+    }
+
+    #[wasm_bindgen]
+    pub fn ast(input: &str) -> Result<String, JsValue> {
+        parse(input)
+    }
+
+    #[wasm_bindgen]
+    pub fn analyze(input: &str, target: Option<String>) -> Result<String, JsValue> {
+        let target = parse_target_opt(target)?;
+        let typed = super::analyze_source(input, &analysis_options(target))
+            .map_err(|bundle| diagnostics_error(&bundle))?;
+        to_json_result(&typed)
+    }
+
+    #[wasm_bindgen]
+    pub fn format(input: &str) -> Result<String, JsValue> {
+        let formatted = super::format(input).map_err(|bundle| diagnostics_error(&bundle))?;
+        to_json_result(&formatted)
+    }
+
+    #[wasm_bindgen]
+    pub fn complete(
+        input: &str,
+        position: usize,
+        target: Option<String>,
+        schema_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let target = parse_target_opt(target)?;
+        let schema = match schema_json {
+            Some(raw) if !raw.trim().is_empty() => {
+                let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+                    let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
+                        "LQL200",
+                        format!("invalid schema json: {err}"),
+                        None,
+                    ));
+                    diagnostics_error(&diag)
+                })?;
+                super::protocol::schema_for_completion(input, &doc, target).map_err(|err| {
+                    let diag =
+                        super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", err, None));
+                    diagnostics_error(&diag)
+                })?
+            }
+            _ => super::Schema::default_for(target),
+        };
+        let result = super::complete(input, position, target, &schema);
+        to_json_result(&result)
+    }
+
+    #[wasm_bindgen]
+    pub fn explain(
+        input: &str,
+        target: Option<String>,
+        parameters_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        let target = parse_target_opt(target)?;
+        let parameters = match parameters_json {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(|err| {
+                let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
+                    "LQL200",
+                    format!("invalid parameters json: {err}"),
+                    None,
+                ));
+                diagnostics_error(&diag)
+            })?,
+            _ => serde_json::Value::Null,
+        };
+        let plan = super::explain_with_parameters(input, &analysis_options(target), &parameters)
+            .map_err(|bundle| diagnostics_error(&bundle))?;
+        to_json_result(&plan)
+    }
+
+    #[wasm_bindgen]
+    pub fn functions() -> String {
+        serde_json::to_string(&super::functions()).unwrap_or_else(|_| "[]".to_string())
     }
 }
 
@@ -1110,6 +1314,62 @@ mod tests {
     }
 
     #[test]
+    fn public_tooling_apis_work_across_all_targets() {
+        let fields = known_fields();
+        let mut sorted_fields = fields.clone();
+        sorted_fields.sort();
+        assert_eq!(fields, sorted_fields);
+        assert!(!fields.is_empty());
+
+        let funcs = functions();
+        let mut func_names: Vec<&str> = funcs.iter().map(|f| f.name.as_str()).collect();
+        let mut sorted_names = func_names.clone();
+        sorted_names.sort();
+        assert_eq!(func_names, sorted_names);
+        assert_eq!(funcs.len(), functions::FUNCTION_CATALOG.len());
+        func_names.retain(|name| *name == "tolower");
+        assert_eq!(func_names.len(), 1);
+
+        let parsed = ast(r#"from events | where level = "error" | take 5"#).unwrap();
+        assert_eq!(parsed.statements.len(), 3);
+        let ast_json = serde_json::to_value(&parsed).unwrap();
+        assert!(ast_json["statements"].is_array());
+
+        let fmt = format(r#"FROM events | WHERE level = 'error' | TAKE 5"#).unwrap();
+        assert!(fmt.changed);
+        assert_eq!(
+            fmt.formatted,
+            "from events\n| where level = \"error\"\n| limit 5"
+        );
+        let fmt2 = format(&fmt.formatted).unwrap();
+        assert!(!fmt2.changed);
+        assert_eq!(fmt2.formatted, fmt.formatted);
+
+        for target in Target::ALL {
+            let schema = Schema::default_for(target);
+            let q = "from events | extend latency_s = duration_ms / 1000.0 | where lat";
+            let completion = complete(q, q.len(), target, &schema);
+            assert!(completion
+                .items
+                .iter()
+                .any(|item| item.label == "latency_s" && item.kind == CompletionKind::Alias));
+
+            let options = match target {
+                Target::DuckDB => AnalysisOptions::duckdb(),
+                Target::ClickHouse => AnalysisOptions::clickhouse(),
+                Target::PostgreSQL => AnalysisOptions::postgres(),
+            };
+            let plan = explain(
+                r#"from events | where level = "secret-val" | summarize p95(duration_ms) by service | limit 5"#,
+                &options,
+            )
+            .unwrap();
+            assert_eq!(plan.target, target);
+            assert!(!serde_json::to_string(&plan).unwrap().contains("secret-val"));
+        }
+    }
+
+    #[test]
     fn syntax_diagnostics_report_exact_utf8_spans_and_lql_tokens_across_entry_points() {
         // Missing `|` before `where` on line 2 after multi-byte UTF-8 comment & string.
         let missing_pipe = "from events # café\nwhere message = \"é\"";
@@ -1198,5 +1458,86 @@ mod tests {
             diag.render(&overflowing),
             format!("error[LQL001] at 1:51: invalid numeric literal '{huge}' (\"{huge}\")")
         );
+    }
+
+    #[test]
+    fn render_query_with_compile_options_disables_optimization_while_binding_params_and_scope() {
+        let query = r#"from events | where service = $svc | extend unused_col = duration_ms * 2 | project event_id, service"#;
+        let params = serde_json::json!({ "svc": { "type": "string", "value": "checkout" } });
+        let scope = serde_json::json!({ "collector": "col-a", "environment": "prod" });
+
+        for target in Target::ALL {
+            let unopt = render_query_with_compile_options(
+                query,
+                target,
+                &params,
+                &scope,
+                Schema::loza_v1(target),
+                QueryPolicy::default(),
+                OptimizationLevel::Disabled,
+            )
+            .expect("unoptimized compile should succeed");
+            let opt = render_query_with_compile_options(
+                query,
+                target,
+                &params,
+                &scope,
+                Schema::loza_v1(target),
+                QueryPolicy::default(),
+                OptimizationLevel::Default,
+            )
+            .expect("optimized compile should succeed");
+
+            assert_eq!(unopt.output_schema, opt.output_schema);
+            let unopt_values: Vec<&serde_json::Value> =
+                unopt.parameters.iter().map(|b| &b.value).collect();
+            let opt_values: Vec<&serde_json::Value> =
+                opt.parameters.iter().map(|b| &b.value).collect();
+            assert_eq!(
+                unopt_values,
+                vec![
+                    &serde_json::json!(2),
+                    &serde_json::json!("col-a"),
+                    &serde_json::json!("prod"),
+                    &serde_json::json!("checkout"),
+                ]
+            );
+            assert_eq!(
+                opt_values,
+                vec![
+                    &serde_json::json!("col-a"),
+                    &serde_json::json!("prod"),
+                    &serde_json::json!("checkout"),
+                ]
+            );
+            assert!(
+                unopt.sql.contains("unused_col"),
+                "unoptimized SQL should retain dead extend on {target:?}: {}",
+                unopt.sql
+            );
+            assert!(
+                !opt.sql.contains("unused_col"),
+                "optimized SQL should eliminate dead extend on {target:?}: {}",
+                opt.sql
+            );
+            assert!(
+                unopt.sql.contains("collector") && unopt.sql.contains("environment"),
+                "unoptimized SQL should still apply scope filters on {target:?}: {}",
+                unopt.sql
+            );
+            assert_eq!(
+                opt.sql,
+                render_query_with_options(
+                    query,
+                    target,
+                    &params,
+                    &scope,
+                    Schema::loza_v1(target),
+                    QueryPolicy::default(),
+                )
+                .unwrap()
+                .sql
+            );
+        }
     }
 }

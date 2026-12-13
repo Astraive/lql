@@ -82,12 +82,9 @@ mod cli {
     }
 
     fn parse_cli_target(value: &str, json_output: bool) -> lql::Target {
-        match value.to_ascii_lowercase().as_str() {
-            "duckdb" => lql::Target::DuckDB,
-            "clickhouse" => lql::Target::ClickHouse,
-            "postgres" | "postgresql" => lql::Target::PostgreSQL,
-            _ => emit_message_error(json_output, &format!("unsupported target: {value}")),
-        }
+        lql::Target::parse(value).unwrap_or_else(|_| {
+            emit_message_error(json_output, &format!("unsupported target: {value}"))
+        })
     }
 
     fn analysis_options_for_target(target: lql::Target) -> lql::AnalysisOptions {
@@ -143,36 +140,169 @@ mod cli {
     }
 
     fn run_offline(command: &str, command_args: &[String], json_output: bool) {
-        let target_override =
-            flag_value(command_args, "--target").map(|value| parse_cli_target(&value, json_output));
-        let input =
-            collect_positional_query(command_args, &["--target"], &[], true, false, json_output);
+        let default_target = if command == "compile-ch" {
+            lql::Target::ClickHouse
+        } else {
+            lql::Target::DuckDB
+        };
+        let (options, query_args) = parse_offline_args(command_args, default_target)
+            .unwrap_or_else(|error| emit_message_error(json_output, &error));
+        let mut input = if query_args.is_empty() {
+            let mut buf = String::new();
+            if let Err(err) = io::stdin().read_to_string(&mut buf) {
+                emit_message_error(json_output, &format!("failed to read stdin: {}", err));
+            }
+            buf
+        } else {
+            query_args.join(" ")
+        };
+        input = input.trim().to_string();
+        if input.is_empty() {
+            emit_message_error(json_output, "empty query");
+        }
         match command {
-            "compile" | "compile-ch" => {
-                let target = target_override.unwrap_or(if command == "compile" {
-                    lql::Target::DuckDB
-                } else {
-                    lql::Target::ClickHouse
-                });
-                match lql::render_query(&input, target) {
-                    Ok(plan) => {
-                        let mut value = serde_json::to_value(&plan).unwrap_or_else(|_| json!({}));
-                        value["ok"] = json!(true);
-                        emit_success(json_output, value, &plan.sql);
-                    }
-                    Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+            "compile" | "compile-ch" => match lql::compile_with_options(&input, &options) {
+                Ok(plan) => {
+                    let mut value = serde_json::to_value(&plan).unwrap_or_else(|_| json!({}));
+                    value["ok"] = json!(true);
+                    emit_success(json_output, value, &plan.sql);
                 }
-            }
-            "check" => {
-                let target = target_override.unwrap_or(lql::Target::DuckDB);
-                match lql::analyze_source(&input, &analysis_options_for_target(target)) {
-                    Ok(_) if json_output => println!("{}", json!({"ok": true, "valid": true})),
-                    Ok(_) => println!("ok"),
-                    Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
-                }
-            }
+                Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+            },
+            "check" => match lql::check_with_options(&input, &options) {
+                Ok(_) if json_output => println!("{}", json!({"ok": true, "valid": true})),
+                Ok(_) => println!("ok"),
+                Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+            },
             _ => unreachable!(),
         }
+    }
+
+    fn parse_offline_args(
+        args: &[String],
+        default_target: lql::Target,
+    ) -> Result<(lql::CompileOptions, Vec<String>), String> {
+        let mut options = lql::CompileOptions::new(default_target);
+        let mut params_map = serde_json::Map::new();
+        let mut query_args = Vec::new();
+        let mut index = 0;
+        let mut after_double_dash = false;
+
+        while index < args.len() {
+            let arg = args[index].as_str();
+            if after_double_dash {
+                query_args.push(args[index].clone());
+                index += 1;
+                continue;
+            }
+            match arg {
+                "--" => {
+                    after_double_dash = true;
+                    index += 1;
+                }
+                "--json" => {
+                    index += 1;
+                }
+                "--target" => {
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| "--target requires a value".to_string())?;
+                    options.target = lql::Target::parse(value)?;
+                    index += 2;
+                }
+                "--param" | "--param-string" => {
+                    let force_string = arg == "--param-string";
+                    let raw = args
+                        .get(index + 1)
+                        .ok_or_else(|| format!("{arg} requires name=value"))?;
+                    let (name, value) = parse_parameter_binding(arg, raw, force_string)?;
+                    let encoded = serde_json::to_value(value)
+                        .map_err(|error| format!("parameter serialization failed: {error}"))?;
+                    params_map.insert(name, encoded);
+                    index += 2;
+                }
+                "--schema" => {
+                    let raw = args.get(index + 1).ok_or_else(|| {
+                        "--schema requires a JSON document or file path".to_string()
+                    })?;
+                    let value = load_json_arg("--schema", raw)?;
+                    options.schema = if value.is_null() {
+                        lql::SchemaSource::Default
+                    } else {
+                        lql::SchemaSource::Document(value)
+                    };
+                    index += 2;
+                }
+                "--policy" => {
+                    let raw = args.get(index + 1).ok_or_else(|| {
+                        "--policy requires a JSON document or file path".to_string()
+                    })?;
+                    let value = load_json_arg("--policy", raw)?;
+                    options.policy = lql::QueryPolicy::from_value(&value)?;
+                    index += 2;
+                }
+                "--scope" => {
+                    let raw = args
+                        .get(index + 1)
+                        .ok_or_else(|| "--scope requires a JSON object or file path".to_string())?;
+                    options.scope = load_json_arg("--scope", raw)?;
+                    index += 2;
+                }
+                flag if flag.starts_with('-') => {
+                    return Err(format!("unknown option: {flag}"));
+                }
+                _ => {
+                    query_args.push(args[index].clone());
+                    index += 1;
+                }
+            }
+        }
+
+        if !params_map.is_empty() {
+            options.parameters = serde_json::Value::Object(params_map);
+        }
+        Ok((options, query_args))
+    }
+
+    fn load_json_arg(flag: &str, raw: &str) -> Result<serde_json::Value, String> {
+        if let Some(path) = raw.strip_prefix('@') {
+            let contents = std::fs::read_to_string(path)
+                .map_err(|error| format!("failed to read {flag} file '{path}': {error}"))?;
+            return serde_json::from_str(&contents)
+                .map_err(|error| format!("invalid {flag} JSON in '{path}': {error}"));
+        }
+        match serde_json::from_str(raw) {
+            Ok(value) => Ok(value),
+            Err(json_error) => {
+                if std::path::Path::new(raw).is_file() {
+                    let contents = std::fs::read_to_string(raw)
+                        .map_err(|error| format!("failed to read {flag} file '{raw}': {error}"))?;
+                    serde_json::from_str(&contents)
+                        .map_err(|error| format!("invalid {flag} JSON in '{raw}': {error}"))
+                } else {
+                    Err(format!("invalid {flag} JSON: {json_error}"))
+                }
+            }
+        }
+    }
+
+    fn parse_parameter_binding(
+        flag: &str,
+        raw: &str,
+        force_string: bool,
+    ) -> Result<(String, QueryValue), String> {
+        let (name, value) = raw
+            .split_once('=')
+            .ok_or_else(|| format!("{flag} requires name=value"))?;
+        if name.is_empty() {
+            return Err(format!("{flag} name cannot be empty"));
+        }
+        let value = if force_string {
+            QueryValue::new("string", value)
+        } else {
+            typed_value(value)?
+        };
+        Ok((name.to_string(), value))
     }
 
     fn run_format(command_args: &[String], json_output: bool) {
@@ -390,18 +520,8 @@ mod cli {
                 let raw = args
                     .get(index + 1)
                     .ok_or_else(|| format!("{flag} requires name=value"))?;
-                let (name, value) = raw
-                    .split_once('=')
-                    .ok_or_else(|| format!("{flag} requires name=value"))?;
-                if name.is_empty() {
-                    return Err(format!("{flag} name cannot be empty"));
-                }
-                let value = if force_string {
-                    QueryValue::new("string", value)
-                } else {
-                    typed_value(value)?
-                };
-                result.insert(name.to_string(), value);
+                let (name, value) = parse_parameter_binding(flag, raw, force_string)?;
+                result.insert(name, value);
                 index += 2;
             } else {
                 index += 1;
@@ -537,8 +657,8 @@ mod cli {
                             }
                         } else {
                             println!(
-                                "\\connect <dsn>  \\database <name>  \\fields  \\timing  \\format table|json|csv  \\q"
-                            );
+                            "\\connect <dsn>  \\database <name>  \\fields  \\timing  \\format table|json|csv  \\q"
+                        );
                         }
                     }
                     _ => eprintln!("unknown shell command"),
@@ -714,7 +834,7 @@ mod cli {
     }
 
     fn print_usage() {
-        println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql compile-ch [--json] <query>\n  lql check [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql format [--check] [--json] <query>\n  lql complete [--position <offset>] [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql explain [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql ast [--json] <query>\n  lql functions [--json]\n  lql fields [--json]\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio");
+        println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql compile-ch [--json] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql check [--json] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql format [--check] [--json] <query>\n  lql complete [--position <offset>] [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql explain [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql ast [--json] <query>\n  lql functions [--json]\n  lql fields [--json]\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio");
     }
 
     #[cfg(test)]

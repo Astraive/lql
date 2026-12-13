@@ -3,9 +3,9 @@
 use serde_json::Value;
 use wasm_bindgen_test::*;
 
-fn assert_diagnostic_json_spans_valid(input: &str, json_str: &str) {
-    let parsed: Value = serde_json::from_str(json_str)
-        .unwrap_or_else(|e| panic!("expected JSON diagnostics, got {json_str:?}: {e}"));
+fn assert_diagnostic_js_spans_valid(input: &str, js_val: wasm_bindgen::JsValue) {
+    let parsed: Value = serde_wasm_bindgen::from_value(js_val)
+        .unwrap_or_else(|e| panic!("expected JS diagnostics value for {input:?}: {e}"));
     let arr = parsed
         .as_array()
         .unwrap_or_else(|| panic!("expected JSON array of diagnostics, got {parsed:?}"));
@@ -55,19 +55,23 @@ fn wasm_compile_to_clickhouse_valid_matches_native() {
 fn wasm_validate_valid_and_invalid_queries() {
     let ok = lql::wasm::validate(r#"from events | where level = "info" | limit 10"#)
         .expect("valid query should validate");
-    assert_eq!(ok, "{}");
+    let parsed: Value =
+        serde_wasm_bindgen::from_value(ok).expect("validate should return serializable result");
+    assert!(
+        parsed.is_object(),
+        "expected CheckResult object, got {parsed:?}"
+    );
 
     let invalid = "from events | where nonexistent_field = 1";
     let err = lql::wasm::validate(invalid).expect_err("unknown field should fail validation");
-    let msg = err.as_string().expect("error should be a JS string");
-    assert_diagnostic_json_spans_valid(invalid, &msg);
+    assert_diagnostic_js_spans_valid(invalid, err);
 }
 
 #[wasm_bindgen_test]
 fn wasm_known_fields_matches_native() {
     let raw = lql::wasm::known_fields();
     let mut wasm_fields: Vec<String> =
-        serde_json::from_str(&raw).expect("known_fields should return valid JSON array");
+        serde_wasm_bindgen::from_value(raw).expect("known_fields should return valid JS array");
     let mut native_fields = lql::known_fields();
     wasm_fields.sort();
     native_fields.sort();
@@ -103,8 +107,7 @@ fn wasm_exports_handle_adversarial_inputs_without_trapping() {
         let _ = lql::wasm::compile_to_duckdb(input);
         let _ = lql::wasm::compile_to_clickhouse(input);
         if let Err(js_err) = lql::wasm::validate(input) {
-            let msg = js_err.as_string().expect("validate error should be string");
-            assert_diagnostic_json_spans_valid(input, &msg);
+            assert_diagnostic_js_spans_valid(input, js_err);
         }
     }
 }

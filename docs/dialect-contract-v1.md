@@ -39,8 +39,6 @@ All LQL literals and bound `$name` parameters are emitted as ordered bind parame
 
 Every intentional difference below is declared in `conformance/v1/dialect-contract.json` under `dialect_differences` and automatically validated by `lql-diff-harness`.
 
-*(Note: `typeof(expr)` and integer `/` division are normalized by the compiler across DuckDB, ClickHouse, and PostgreSQL—returning canonical LQL type names and floating-point division results respectively—and are therefore enforced as full cross-engine parity cases in `conformance/v1/corpus.json`.)*
-
 ### 3.1 `null_sort_order` — Default `NULL` Placement in `sort`
 
 - **Rendering:** `ORDER BY expr ASC|DESC` without explicit `NULLS FIRST`/`NULLS LAST`.
@@ -60,6 +58,8 @@ Every intentional difference below is declared in `conformance/v1/dialect-contra
 
 - **Behavior:** PostgreSQL returns `NUMERIC` for `AVG(bigint)` and `SUM(bigint)`, whereas DuckDB and ClickHouse return `DOUBLE`/`Float64` or `Int64`/`UInt64`.
 - **Harness Normalization:** Numeric values are compared semantically within each case's declared `float_tolerance` (default `1e-6`), while compiled `CompiledQuery.output_schema` types are locked per target in `conformance/v1/golden_plans.json`.
+
+> **Note:** `typeof(expr)` (canonical LQL type labels) and `/` on integer operands (floating-point division across DuckDB, ClickHouse, and PostgreSQL) are normalized at SQL lowering time and verified for cross-engine parity.
 
 ---
 

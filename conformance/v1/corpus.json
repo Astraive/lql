@@ -1054,7 +1054,7 @@
     {
       "id": "arith_integer_division_dialect",
       "category": "arithmetic",
-      "description": "Integer / integer division produces floating-point results across DuckDB, ClickHouse, and PostgreSQL",
+      "description": "Integer / integer division produces floating-point results consistently across all engines",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id = \"evt-10\" | project ratio = duration_ms / 100",
@@ -1223,7 +1223,7 @@
     {
       "id": "builtin_typeof_dialect",
       "category": "builtins",
-      "description": "typeof() returns normalized canonical LQL type names across DuckDB, ClickHouse, and PostgreSQL",
+      "description": "typeof() returns normalized canonical LQL type names consistently across all engines",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id = \"evt-01\" | project t_str = typeof(service), t_int = typeof(duration_ms)",

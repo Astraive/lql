@@ -127,7 +127,7 @@ impl Schema {
             physical_columns: HashMap::new(),
             columns,
             raw_column: "raw".to_string(),
-            ts_column: "ts".to_string(),
+            ts_column: "timestamp".to_string(),
             inject_synthetic_columns: true,
         }
     }
@@ -321,7 +321,7 @@ impl Schema {
     pub fn clickhouse_default() -> Self {
         let mut schema = Self::duckdb_default();
         schema.table = "loza_events".to_string();
-        schema.ts_column = "ts".to_string();
+        schema.ts_column = "timestamp".to_string();
         schema.raw_column = "raw".to_string();
         schema
     }
@@ -336,7 +336,13 @@ impl Schema {
     }
 
     pub fn is_sensitive(&self, name: &str) -> bool {
-        self.sensitivity.contains(name)
+        self.sensitivity
+            .iter()
+            .any(|field| field_paths_overlap(name, field))
+    }
+
+    pub fn has_sensitive_fields(&self) -> bool {
+        !self.sensitivity.is_empty()
     }
 
     /// Get the SQL expression for a field. Identifiers are quoted and field
@@ -411,6 +417,15 @@ fn raw_json_extract_expr(column: &str, field: &str, target: crate::compiler::Tar
             }
         }
     }
+}
+
+/// Returns true when two dot-delimited field paths are identical or one is a
+/// parent/child path of the other (e.g. `user` and `user.email`), without
+/// matching unrelated shared prefixes (e.g. `user` and `user_id`).
+pub(crate) fn field_paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('.'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
 }
 
 fn parse_field_type(name: &str) -> Result<FieldType, String> {
@@ -633,6 +648,70 @@ mod tests {
             r#"("raw"::jsonb #>> ARRAY['error', 'code'' OR ''1''=''1\'])"#
         );
     }
+
+    #[test]
+    #[allow(deprecated)]
+    fn default_schemas_set_ts_column_to_declared_timestamp() {
+        let duckdb = Schema::duckdb_default();
+        assert_eq!(duckdb.ts_column, "timestamp");
+
+        let clickhouse = Schema::clickhouse_default();
+        assert_eq!(clickhouse.ts_column, "timestamp");
+
+        let loza = Schema::loza_v1(crate::compiler::Target::DuckDB);
+        assert!(!loza.inject_synthetic_columns());
+        assert!(loza.ts_column.is_empty());
+        assert!(!loza.has_field("ts"));
+    }
+
+    #[test]
+    fn from_document_preserves_explicit_ts_and_omits_undeclared_ts() {
+        // Explicit `ts` field sets ts_column to "ts".
+        let with_custom_ts = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        },
+                        {
+                            "name": "ts",
+                            "field_type": "timestamp",
+                            "physical": { "column": "ts", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&with_custom_ts, "events").unwrap();
+        assert_eq!(schema.ts_column, "ts");
+        assert!(schema.has_field("ts"));
+        assert!(!schema.inject_synthetic_columns());
+
+        // Empty string when `ts` is not declared.
+        let without_ts = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&without_ts, "events").unwrap();
+        assert_eq!(schema.ts_column, "");
+        assert!(!schema.inject_synthetic_columns());
+    }
 }
 
 #[cfg(test)]
@@ -670,6 +749,50 @@ mod revisioned_document_tests {
         );
         assert!(!schema.nullable("message"));
         assert!(schema.is_sensitive("message"));
+        assert!(schema.has_sensitive_fields());
+    }
+
+    #[test]
+    fn sensitivity_matches_parent_and_child_paths_without_prefix_collisions() {
+        let document = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "user.email",
+                            "field_type": "string",
+                            "sensitivity": "private",
+                            "physical": { "column": "raw", "storage": "raw" }
+                        },
+                        {
+                            "name": "http",
+                            "field_type": "object",
+                            "sensitivity": "pii",
+                            "physical": { "column": "raw", "storage": "raw" }
+                        },
+                        {
+                            "name": "user_id",
+                            "field_type": "string",
+                            "sensitivity": "public",
+                            "physical": { "column": "user_id", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&document, "events").expect("schema document");
+        assert!(schema.has_sensitive_fields());
+        assert!(schema.is_sensitive("user.email"));
+        assert!(schema.is_sensitive("user"));
+        assert!(schema.is_sensitive("user.email.domain"));
+        assert!(!schema.is_sensitive("user.id"));
+        assert!(!schema.is_sensitive("user_id"));
+        assert!(schema.is_sensitive("http"));
+        assert!(schema.is_sensitive("http.client_ip"));
+        assert!(!schema.is_sensitive("http_status"));
+        assert!(!Schema::default_for(crate::compiler::Target::DuckDB).has_sensitive_fields());
     }
 
     fn document_with_names(name: &str, column: &str, table: &str) -> serde_json::Value {

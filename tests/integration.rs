@@ -544,6 +544,143 @@ fn clickhouse_grouping_uses_expressions_not_ordinals() {
 }
 
 #[test]
+fn summarize_bin_sort_aliases_group_column_across_dialects() {
+    let query =
+        "from events | summarize event_count = count() by bin(timestamp, 5m) | sort bin asc";
+
+    let duckdb = compile_to_duckdb(query).unwrap();
+    assert!(
+        duckdb.contains(
+            "SELECT time_bucket((5 * INTERVAL '1 minute'), q.\"timestamp\") AS \"bin\", COUNT(*) AS \"event_count\""
+        ),
+        "DuckDB SQL: {duckdb}"
+    );
+    assert!(duckdb.contains("GROUP BY 1"), "DuckDB SQL: {duckdb}");
+    assert!(
+        duckdb.contains("ORDER BY q.\"bin\" ASC"),
+        "DuckDB SQL: {duckdb}"
+    );
+
+    let postgres = compile_to_postgres(query).unwrap();
+    assert!(
+        postgres.contains(
+            "SELECT date_bin((5 * INTERVAL '1 minute'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"bin\", COUNT(*) AS \"event_count\""
+        ),
+        "PostgreSQL SQL: {postgres}"
+    );
+    assert!(
+        postgres.contains("GROUP BY 1"),
+        "PostgreSQL SQL: {postgres}"
+    );
+    assert!(
+        postgres.contains("ORDER BY q.\"bin\" ASC"),
+        "PostgreSQL SQL: {postgres}"
+    );
+
+    let clickhouse = compile_to_clickhouse(query).unwrap();
+    assert!(
+        clickhouse.contains(
+            "SELECT toStartOfInterval(q.`timestamp`, toIntervalMinute(5)) AS `bin`, COUNT(*) AS `event_count`"
+        ),
+        "ClickHouse SQL: {clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute(5)))"),
+        "ClickHouse GROUP BY must use unaliased expression: {clickhouse}"
+    );
+    assert!(
+        !clickhouse.contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute(5)) AS"),
+        "ClickHouse GROUP BY must not contain AS alias: {clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("ORDER BY q.`bin` ASC"),
+        "ClickHouse SQL: {clickhouse}"
+    );
+}
+
+#[test]
+fn summarize_multi_group_aliases_all_group_columns_across_dialects() {
+    let query =
+        "from events | summarize total = count() by bin(timestamp, 5m), service | sort bin asc";
+
+    for target in [Target::DuckDB, Target::PostgreSQL] {
+        let rendered = render_query(query, target).unwrap();
+        assert!(
+            rendered
+                .sql
+                .contains("AS \"bin\", q.\"service\" AS \"service\", COUNT(*) AS \"total\""),
+            "{target:?}: {}",
+            rendered.sql
+        );
+        assert!(
+            rendered.sql.contains("GROUP BY 1, 2"),
+            "{target:?}: {}",
+            rendered.sql
+        );
+        assert!(
+            rendered.sql.contains("ORDER BY q.\"bin\" ASC"),
+            "{target:?}: {}",
+            rendered.sql
+        );
+        assert_eq!(rendered.parameters.len(), 1, "{target:?}");
+    }
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse
+            .sql
+            .contains("AS `bin`, q.`service` AS `service`, COUNT(*) AS `total`"),
+        "ClickHouse SQL: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse
+            .sql
+            .contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute("),
+        "ClickHouse SQL: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse
+            .sql
+            .contains(", q.`service`) AS q ORDER BY q.`bin` ASC"),
+        "ClickHouse GROUP BY must keep unaliased expressions: {}",
+        clickhouse.sql
+    );
+    assert!(
+        !clickhouse.sql.contains("GROUP BY 1"),
+        "ClickHouse SQL: {}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 2);
+}
+
+#[test]
+fn summarize_function_group_expression_aliases_column() {
+    let query = "from events | summarize count() by tolower(service) | sort tolower asc";
+
+    let duckdb = compile_to_duckdb(query).unwrap();
+    assert!(
+        duckdb.contains("SELECT LOWER(q.\"service\") AS \"tolower\", COUNT(*) AS \"count\""),
+        "DuckDB SQL: {duckdb}"
+    );
+    assert!(
+        duckdb.contains("ORDER BY q.\"tolower\" ASC"),
+        "DuckDB SQL: {duckdb}"
+    );
+
+    let clickhouse = compile_to_clickhouse(query).unwrap();
+    assert!(
+        clickhouse.contains("SELECT LOWER(q.`service`) AS `tolower`, COUNT(*) AS `count`"),
+        "ClickHouse SQL: {clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("GROUP BY LOWER(q.`service`)) AS q ORDER BY q.`tolower` ASC"),
+        "ClickHouse SQL: {clickhouse}"
+    );
+}
+
+#[test]
 fn clickhouse_output() {
     let sql = compile_to_clickhouse(r#"from events | where level = "error" | limit 5"#).unwrap();
     assert!(sql.contains("LIMIT 5"));
@@ -1063,12 +1200,104 @@ fn null_comparisons_use_sql_null_predicates() {
 }
 
 #[test]
+fn non_equality_null_literals_emit_sql_null_without_bind_parameters() {
+    let cases = [
+        (
+            "from events | project msg = coalesce(null, message)",
+            "COALESCE(NULL,",
+            0usize,
+        ),
+        (
+            "from events | project lowered = tolower(null)",
+            "LOWER(NULL)",
+            0usize,
+        ),
+        (
+            "from events | where service not in (\"auth\", null) | project event_id",
+            ", NULL)",
+            1usize,
+        ),
+        (
+            "from events | where status_code not in (2, null) | project event_id",
+            ", NULL)",
+            1usize,
+        ),
+        (
+            "from events | project x = if(level = \"error\", duration_ms, null)",
+            "ELSE NULL END",
+            1usize,
+        ),
+        (
+            "from events | extend x = null | project event_id, x",
+            "NULL AS",
+            0usize,
+        ),
+        (
+            "from events | where isempty(null) and not isnotempty(null) | project event_id",
+            "(COALESCE(NULL, '') = '') AND NOT ((COALESCE(NULL, '') != ''))",
+            0usize,
+        ),
+        ("from events | project t = typeof(null)", "(NULL)", 0usize),
+    ];
+
+    for target in Target::ALL {
+        for (query, expected_sql_fragment, expected_param_count) in &cases {
+            let plan = render_query(query, target)
+                .unwrap_or_else(|err| panic!("failed on {target:?} for `{query}`: {err}"));
+            assert!(
+                plan.sql.contains(expected_sql_fragment),
+                "expected `{expected_sql_fragment}` in SQL on {target:?} for `{query}`, got: {}",
+                plan.sql
+            );
+            assert_eq!(
+                plan.parameters.len(),
+                *expected_param_count,
+                "unexpected bind parameter count on {target:?} for `{query}`: {:?}",
+                plan.parameters
+            );
+        }
+
+        // Named parameter with `"type": "null"` lowers identically to SQL NULL.
+        let named_null = render_query_with_parameters(
+            "from events | project x = coalesce($p, service)",
+            target,
+            &serde_json::json!({
+                "p": {"type": "null", "value": null}
+            }),
+        )
+        .unwrap();
+        assert!(
+            named_null.sql.contains("COALESCE(NULL,"),
+            "expected COALESCE(NULL, ...) on {target:?}, got: {}",
+            named_null.sql
+        );
+        assert!(
+            named_null.parameters.is_empty(),
+            "expected zero bind parameters for named null parameter on {target:?}, got: {:?}",
+            named_null.parameters
+        );
+
+        // Non-null dynamic parameter must remain bound as a parameter.
+        let dynamic_param = render_query_with_parameters(
+            "from events | project x = $payload",
+            target,
+            &serde_json::json!({
+                "payload": {"type": "dynamic", "value": {"ok": true}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dynamic_param.parameters.len(), 1);
+        assert_eq!(dynamic_param.parameters[0].logical_type, ValueType::Dynamic);
+    }
+}
+
+#[test]
 fn duration_arithmetic_and_bucketing_use_native_intervals() {
     let duckdb = compile_to_duckdb(
         "from events | where timestamp >= now() - 24h | project bin(timestamp, 5m)",
     )
     .unwrap();
-    assert!(duckdb.contains("NOW() - (24 * INTERVAL '1 hour')"));
+    assert!(duckdb.contains("CAST(NOW() AS TIMESTAMP) - (24 * INTERVAL '1 hour')"));
     assert!(duckdb.contains("time_bucket((5 * INTERVAL '1 minute')"));
 
     let clickhouse = compile_to_clickhouse(
@@ -1867,6 +2096,367 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     let shallow = "from events | where (((((1)))))";
     assert!(lql::parse_with_max_depth(shallow, 3).is_err());
     assert!(lql::parse_with_max_depth(shallow, 10).is_ok());
+}
+
+fn loza_schema_with_private_fields(target: Target, private_fields: &[&str]) -> Schema {
+    let mut document: serde_json::Value =
+        serde_json::from_str(include_str!("../schemas/loza-v1.json")).expect("bundled schema");
+    let fields = document["sources"]["events"]["fields"]
+        .as_array_mut()
+        .expect("events fields");
+    for field in fields {
+        if let Some(name) = field.get("name").and_then(serde_json::Value::as_str) {
+            if private_fields.contains(&name) {
+                field["sensitivity"] = serde_json::json!("private");
+            }
+        }
+    }
+    let mut schema = Schema::from_document(&document, "events").expect("valid schema");
+    if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
+        schema.table = "loza_events".to_string();
+    }
+    schema
+}
+
+#[test]
+fn unprojected_queries_prune_sensitive_and_raw_columns_across_all_targets() {
+    for target in Target::ALL {
+        let policy = QueryPolicy {
+            sensitive_fields: vec!["message".to_string(), "user.email".to_string()],
+            ..QueryPolicy::default()
+        };
+        let plan = lql::render_query_with_options(
+            "from events | limit 5",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::default_for(target),
+            policy,
+        )
+        .expect("unprojected query under sensitive policy should compile");
+
+        let output_names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
+        assert!(
+            !output_names.contains(&"message"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            !output_names.contains(&"user"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            !output_names.contains(&"user.email"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            !output_names.contains(&"raw"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            output_names.contains(&"service"),
+            "{target:?}: {output_names:?}"
+        );
+        assert!(
+            output_names.contains(&"user.id"),
+            "{target:?}: {output_names:?}"
+        );
+
+        let quote = |name: &str| match target {
+            Target::ClickHouse => format!("`{name}`"),
+            Target::DuckDB | Target::PostgreSQL => format!("\"{name}\""),
+        };
+        assert!(
+            !plan.sql.contains(&format!("AS {}", quote("message"))),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains(&format!("AS {}", quote("user"))),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains(&format!("AS {}", quote("user.email"))),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains(&format!("AS {}", quote("raw"))),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains(&format!(
+                "SELECT * FROM {}",
+                quote(
+                    if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
+                        "loza_events"
+                    } else {
+                        "events"
+                    }
+                )
+            )),
+            "{target:?}: {}",
+            plan.sql
+        );
+
+        // Same behavior when sensitivity comes from the schema instead of QueryPolicy.
+        let schema_plan = lql::render_query_with_options(
+            "from events | limit 5",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            loza_schema_with_private_fields(target, &["message", "user.email"]),
+            QueryPolicy::default(),
+        )
+        .expect("unprojected query under sensitive schema should compile");
+        let schema_names: Vec<&str> = schema_plan
+            .output_schema
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(schema_names, output_names, "{target:?}");
+        assert_eq!(schema_plan.sql, plan.sql, "{target:?}");
+    }
+}
+
+#[test]
+fn unprojected_queries_with_allowed_fields_render_explicit_select_across_all_targets() {
+    for target in Target::ALL {
+        let policy = QueryPolicy {
+            allowed_fields: vec!["level".to_string()],
+            ..QueryPolicy::default()
+        };
+        let plan = lql::render_query_with_options(
+            "from events | limit 5",
+            target,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::default_for(target),
+            policy,
+        )
+        .expect("allowlisted unprojected query should compile");
+
+        let output_names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(output_names, vec!["level"], "{target:?}");
+
+        let expected_scan = match target {
+            Target::DuckDB => r#"SELECT "events"."level" AS "level" FROM "events""#,
+            Target::PostgreSQL => r#"SELECT "loza_events"."level" AS "level" FROM "loza_events""#,
+            Target::ClickHouse => "SELECT `loza_events`.`level` AS `level` FROM `loza_events`",
+        };
+        assert!(
+            plan.sql.contains(expected_scan),
+            "{target:?}: expected {expected_scan} in {}",
+            plan.sql
+        );
+        assert!(
+            !plan.sql.contains("SELECT * FROM \"events\"")
+                && !plan.sql.contains("SELECT * FROM \"loza_events\"")
+                && !plan.sql.contains("SELECT * FROM `loza_events`"),
+            "{target:?}: must not fall back to SELECT * on base table: {}",
+            plan.sql
+        );
+    }
+}
+
+#[test]
+fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_targets() {
+    for target in Target::ALL {
+        let policy = QueryPolicy {
+            allowed_fields: vec!["service".to_string(), "duration_ms".to_string()],
+            ..QueryPolicy::default()
+        };
+        let scope = serde_json::json!({
+            "collector": "collector-a",
+            "environment": "prod"
+        });
+        let plan = lql::render_query_with_options(
+            "from events | limit 5",
+            target,
+            &serde_json::Value::Null,
+            &scope,
+            Schema::default_for(target),
+            policy.clone(),
+        )
+        .expect("scoped query with restrictive allowlist should compile");
+
+        let output_names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            output_names,
+            vec!["duration_ms", "service", "service.name", "service.version"],
+            "{target:?}"
+        );
+        assert!(plan.sql.contains("WHERE"), "{target:?}: {}", plan.sql);
+        assert!(
+            plan.parameters
+                .iter()
+                .any(|p| p.value == serde_json::json!("collector-a")),
+            "{target:?}: {:?}",
+            plan.parameters
+        );
+        assert!(
+            plan.parameters
+                .iter()
+                .any(|p| p.value == serde_json::json!("prod")),
+            "{target:?}: {:?}",
+            plan.parameters
+        );
+
+        let quote = |name: &str| match target {
+            Target::ClickHouse => format!("`{name}`"),
+            Target::DuckDB | Target::PostgreSQL => format!("\"{name}\""),
+        };
+        assert!(
+            plan.sql.contains(&format!(
+                "SELECT q.{} AS {}, q.{} AS {}, q.{} AS {}, q.{} AS {} FROM",
+                quote("duration_ms"),
+                quote("duration_ms"),
+                quote("service"),
+                quote("service"),
+                quote("service.name"),
+                quote("service.name"),
+                quote("service.version"),
+                quote("service.version"),
+            )),
+            "{target:?}: outer projection should prune scope columns: {}",
+            plan.sql
+        );
+
+        // User-authored references to non-allowlisted scope columns are still rejected.
+        let err = lql::render_query_with_options(
+            "from events | project collector",
+            target,
+            &serde_json::Value::Null,
+            &scope,
+            Schema::default_for(target),
+            policy,
+        )
+        .expect_err("explicit reference to non-allowlisted scope column must fail");
+        assert_eq!(err.diagnostics[0].code, "LQL121", "{target:?}: {err}");
+    }
+}
+
+#[test]
+fn canonical_loza_v1_scan_and_extend_then_where_omit_synthetic_ts() {
+    let queries = [
+        "from events | limit 5",
+        "from events | extend slow = duration_ms > 100 | where slow = true",
+    ];
+    for query in queries {
+        let duckdb = compile_to_duckdb(query).unwrap();
+        assert!(!duckdb.contains("\"ts\""), "DuckDB ({query}): {duckdb}");
+
+        let clickhouse = compile_to_clickhouse(query).unwrap();
+        assert!(
+            !clickhouse.contains("`ts`"),
+            "ClickHouse ({query}): {clickhouse}"
+        );
+
+        let postgres = compile_to_postgres(query).unwrap();
+        assert!(
+            !postgres.contains("\"ts\""),
+            "PostgreSQL ({query}): {postgres}"
+        );
+    }
+}
+
+#[test]
+fn projection_only_schema_rejects_undeclared_ts_and_raw() {
+    let document = serde_json::json!({
+        "schema_version": "v1",
+        "sources": {
+            "events": {
+                "physical": "metrics_rows",
+                "fields": [
+                    {
+                        "name": "service",
+                        "field_type": "string",
+                        "physical": { "column": "svc", "storage": "projection" }
+                    },
+                    {
+                        "name": "duration_ms",
+                        "field_type": "float",
+                        "physical": { "column": "duration_ms", "storage": "projection" }
+                    }
+                ]
+            }
+        }
+    });
+    let schema = Schema::from_document(&document, "events").unwrap();
+    let policy = QueryPolicy {
+        allowed_sources: vec!["events".to_string()],
+        ..QueryPolicy::default()
+    };
+
+    let sql = compile_with_policy(
+        "from events | extend slow = duration_ms > 50 | where slow = true",
+        Target::DuckDB,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema.clone(),
+        policy.clone(),
+    )
+    .unwrap();
+    assert!(!sql.contains("\"ts\""), "{sql}");
+    assert!(!sql.contains("\"raw\""), "{sql}");
+
+    for undeclared in ["ts", "raw"] {
+        let err = compile_with_policy(
+            &format!("from events | project {undeclared}"),
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            schema.clone(),
+            policy.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{undeclared}: {err}"
+        );
+    }
+}
+
+#[test]
+fn custom_schema_with_declared_ts_compiles_cleanly() {
+    let document = serde_json::json!({
+        "schema_version": "v1",
+        "sources": {
+            "events": {
+                "physical": "events",
+                "fields": [
+                    {
+                        "name": "ts",
+                        "field_type": "timestamp",
+                        "physical": { "column": "ts", "storage": "projection" }
+                    },
+                    {
+                        "name": "service",
+                        "field_type": "string",
+                        "physical": { "column": "service", "storage": "projection" }
+                    }
+                ]
+            }
+        }
+    });
+    let schema = Schema::from_document(&document, "events").unwrap();
+    let policy = QueryPolicy {
+        allowed_sources: vec!["events".to_string()],
+        ..QueryPolicy::default()
+    };
+
+    let sql = compile_with_policy(
+        "from events | extend svc = service | where svc = \"api\" | project ts, svc",
+        Target::PostgreSQL,
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+        schema,
+        policy,
+    )
+    .unwrap();
+    assert!(sql.contains("\"ts\""), "{sql}");
+    assert!(!sql.contains("\"raw\""), "{sql}");
 }
 
 #[test]

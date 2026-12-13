@@ -25,7 +25,7 @@ This contract documents:
 
 ## 2. Parameter Binding Protocol
 
-All LQL literals and bound `$name` parameters are emitted as ordered bind parameters in `CompiledQuery.parameters` rather than string-interpolated SQL:
+All non-null LQL literals and bound `$name` parameters are emitted as ordered bind parameters in `CompiledQuery.parameters` rather than string-interpolated SQL. `null` literals and `"type": "null"` named parameters compile directly to SQL `NULL` without adding a bind parameter:
 
 | Target | Placeholder Syntax | Native Binding Mechanism |
 | --- | --- | --- |
@@ -58,6 +58,8 @@ Every intentional difference below is declared in `conformance/v1/dialect-contra
 
 - **Behavior:** PostgreSQL returns `NUMERIC` for `AVG(bigint)` and `SUM(bigint)`, whereas DuckDB and ClickHouse return `DOUBLE`/`Float64` or `Int64`/`UInt64`.
 - **Harness Normalization:** Numeric values are compared semantically within each case's declared `float_tolerance` (default `1e-6`), while compiled `CompiledQuery.output_schema` types are locked per target in `conformance/v1/golden_plans.json`.
+
+> **Note:** `typeof(expr)` (canonical LQL type labels) and `/` on integer operands (floating-point division across DuckDB, ClickHouse, and PostgreSQL) are normalized at SQL lowering time and verified for cross-engine parity.
 
 ---
 

@@ -985,7 +985,10 @@ fn parameter_order_follows_generated_sql_text() {
         Target::DuckDB,
     )
     .unwrap();
-    assert!(plan.sql.find("quantile_cont(").unwrap() < plan.sql.find("NOW() -").unwrap());
+    assert!(
+        plan.sql.find("quantile_cont(").unwrap()
+            < plan.sql.find("CAST(NOW() AS TIMESTAMP) -").unwrap()
+    );
     assert_eq!(plan.parameters[0].value, serde_json::json!(0.95));
     assert_eq!(plan.parameters[1].value, serde_json::json!(24));
 }

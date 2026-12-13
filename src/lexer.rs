@@ -674,6 +674,47 @@ mod tests {
     }
 
     #[test]
+    fn read_number_overflow_with_unknown_suffix_reports_utf8_byte_offset() {
+        // 9223372036854775808 is i64::MAX + 1 (valid u64, overflows i64), hitting
+        // the unknown-duration-suffix fallback branch in Lexer::read_number.
+        let num = "9223372036854775808";
+        let input = format!("from events | where message = \"café💡\" and duration_ms = {num}xyz");
+        let expected_byte_pos = input.find(num).unwrap();
+        let err = Lexer::new(&input).tokenize_spanned().unwrap_err();
+        match &err {
+            LqlError::InvalidNumber { literal, span } => {
+                assert_eq!(literal, num);
+                assert_eq!(
+                    *span,
+                    Span::new(expected_byte_pos, expected_byte_pos + num.len())
+                );
+            }
+            other => panic!("expected InvalidNumber for suffix overflow, got {other:?}"),
+        }
+        let span = err.span().unwrap();
+        assert!(input.is_char_boundary(span.start));
+        assert!(input.is_char_boundary(span.end));
+        assert_eq!(&input[span.start..span.end], num);
+    }
+
+    #[test]
+    fn multibyte_unexpected_char_span_matches_char_boundaries() {
+        let input = "from events | where message = \"é\" and 💡";
+        let expected_byte_pos = input.find('💡').unwrap();
+        let err = Lexer::new(input).tokenize_spanned().unwrap_err();
+        match &err {
+            LqlError::UnexpectedChar { char: '💡', pos } => {
+                assert_eq!(*pos, expected_byte_pos);
+            }
+            other => panic!("expected UnexpectedChar for emoji, got {other:?}"),
+        }
+        let span = err.span().unwrap();
+        assert!(input.is_char_boundary(span.start));
+        assert!(input.is_char_boundary(span.end));
+        assert_eq!(&input[span.start..span.end], "💡");
+    }
+
+    #[test]
     fn token_display_formats_every_variant_as_lql_without_debug_names() {
         let cases: Vec<(Token, &str)> = vec![
             (Token::StringLit("hello".into()), "\"hello\""),

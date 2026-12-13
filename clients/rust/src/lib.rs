@@ -31,8 +31,31 @@ pub struct QueryError {
 
 impl fmt::Display for QueryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.message)?;
+        for diagnostic in &self.diagnostics {
+            write!(f, "\n{}", format_diagnostic(diagnostic))?;
+        }
+        Ok(())
     }
+}
+
+fn format_diagnostic(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_string();
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(message) = object.get("message").and_then(Value::as_str) {
+            let severity = object.get("severity").and_then(Value::as_str);
+            let code = object.get("code").and_then(Value::as_str);
+            return match (severity, code) {
+                (Some(severity), Some(code)) => format!("{severity}[{code}]: {message}"),
+                (None, Some(code)) => format!("[{code}]: {message}"),
+                (Some(severity), None) => format!("{severity}: {message}"),
+                (None, None) => message.to_string(),
+            };
+        }
+    }
+    value.to_string()
 }
 impl std::error::Error for QueryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
@@ -535,5 +558,46 @@ mod response_column_tests {
             let error = decode_columns(&payload).unwrap_err();
             assert_eq!(error.category, ErrorCategory::MalformedResponse);
         }
+    }
+}
+
+#[cfg(test)]
+mod query_error_display_tests {
+    use super::{decode_http_error, ErrorCategory, QueryError};
+    use serde_json::json;
+
+    #[test]
+    fn display_without_diagnostics_writes_only_message() {
+        let error = QueryError {
+            category: ErrorCategory::Execution,
+            status: Some(500),
+            message: "query failed".into(),
+            diagnostics: vec![],
+            source: None,
+        };
+        assert_eq!(error.to_string(), "query failed");
+    }
+
+    #[test]
+    fn display_appends_structured_and_fallback_diagnostics() {
+        let payload = json!({
+            "error": "invalid query",
+            "diagnostics": [
+                {
+                    "code": "LQL102",
+                    "severity": "error",
+                    "message": "unknown field 'missing'",
+                    "primary_span": {"start": 20, "end": 27}
+                },
+                {"detail": "raw-object"},
+                "plain text diagnostic"
+            ]
+        });
+        let error = decode_http_error(400, payload.to_string().as_bytes());
+        assert_eq!(error.category, ErrorCategory::Diagnostics);
+        assert_eq!(
+            error.to_string(),
+            "invalid query\nerror[LQL102]: unknown field 'missing'\n{\"detail\":\"raw-object\"}\nplain text diagnostic"
+        );
     }
 }

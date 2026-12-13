@@ -1559,7 +1559,6 @@ mod policy_tests {
             &options,
         )
         .unwrap();
-        let optimized = crate::optimize::optimize(&typed);
 
         fn find_scan(node: &RelationNode) -> &RelationNode {
             match node {

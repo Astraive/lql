@@ -1432,4 +1432,36 @@ mod tests {
             assert!(largest.is_err());
         }
     }
+
+    #[test]
+    fn unexpected_token_uses_utf8_byte_offset_when_spanned() {
+        let input = "from events | where message = \"café💡\" | limit \"bad\"";
+        let expected_byte_pos = input.find("\"bad\"").unwrap();
+        let expected_span = Span::new(expected_byte_pos, expected_byte_pos + "\"bad\"".len());
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens).parse().unwrap_err();
+        match &err {
+            LqlError::UnexpectedToken { span, .. } => {
+                assert_eq!(*span, expected_span);
+            }
+            other => panic!("expected UnexpectedToken, got {other:?}"),
+        }
+        let span = err.span().unwrap();
+        assert!(input.is_char_boundary(span.start));
+        assert!(input.is_char_boundary(span.end));
+        assert_eq!(&input[span.start..span.end], "\"bad\"");
+    }
+
+    #[test]
+    fn unexpected_token_falls_back_to_empty_span_without_spans() {
+        let input = "from events | limit \"bad\"";
+        let tokens = Lexer::new(input).tokenize().unwrap();
+        let err = Parser::new(tokens).parse().unwrap_err();
+        match err {
+            LqlError::UnexpectedToken { span, .. } => {
+                assert_eq!(span, Span::empty(0));
+            }
+            other => panic!("expected UnexpectedToken, got {other:?}"),
+        }
+    }
 }

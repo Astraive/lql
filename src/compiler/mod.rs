@@ -815,7 +815,10 @@ fn render_expr_into(
                     ctx.push_str(" END")
                 }
                 "ago" => {
-                    ctx.push_str("NOW() - ")?;
+                    match ctx.target {
+                        Target::DuckDB => ctx.push_str("CAST(NOW() AS TIMESTAMP) - ")?,
+                        Target::ClickHouse | Target::PostgreSQL => ctx.push_str("NOW() - ")?,
+                    }
                     render_expr_into(&args[0], None, Span::empty(0), ctx, alias)
                 }
                 "tolower" => render_unary_fn_into("LOWER(", &args[0], ")", ctx, alias),
@@ -1551,5 +1554,186 @@ mod tests {
             .expect_err("missing raw schema expression should return a diagnostic bundle");
         assert_eq!(bundle.diagnostics.len(), 1);
         assert_eq!(bundle.diagnostics[0].code, "LQL202");
+    }
+
+    #[test]
+    fn loza_v1_scan_and_extend_do_not_inject_synthetic_ts_column() {
+        for target in Target::ALL {
+            let mut options = match target {
+                Target::DuckDB => crate::ir::AnalysisOptions::duckdb(),
+                Target::ClickHouse => crate::ir::AnalysisOptions::clickhouse(),
+                Target::PostgreSQL => crate::ir::AnalysisOptions::postgres(),
+            };
+            options.schema = crate::schema::Schema::loza_v1(target);
+
+            let scan_pipeline = crate::parse("from events | limit 5").unwrap();
+            let scan_typed = crate::ir::analyze(&scan_pipeline, &options).unwrap();
+            let scan_sql = render(&scan_typed, target).unwrap().sql;
+            let quoted_ts = quote_identifier("ts", target);
+            let quoted_timestamp = quote_identifier("timestamp", target);
+            let quoted_raw = quote_identifier("raw", target);
+
+            assert!(
+                !scan_typed.output_schema.iter().any(|c| c.name == "ts"),
+                "{target:?}: unexpected ts in output_schema"
+            );
+            assert!(
+                !scan_sql.contains(&format!("AS {quoted_ts}")),
+                "{target:?}: unexpected synthetic ts in scan SQL: {scan_sql}"
+            );
+            assert!(
+                scan_sql.contains(&format!("AS {quoted_timestamp}")),
+                "{target:?}: expected timestamp in scan SQL: {scan_sql}"
+            );
+            assert!(
+                !scan_sql.contains(&format!("AS {quoted_raw}")),
+                "{target:?}: unexpected synthetic raw in scan SQL: {scan_sql}"
+            );
+
+            let extend_pipeline =
+                crate::parse("from events | extend slow = duration_ms > 100 | where slow = true")
+                    .unwrap();
+            let extend_typed = crate::ir::analyze(&extend_pipeline, &options).unwrap();
+            let extend_sql = render(&extend_typed, target).unwrap().sql;
+
+            assert!(
+                !extend_typed.output_schema.iter().any(|c| c.name == "ts"),
+                "{target:?}: unexpected ts in extend output_schema"
+            );
+            assert!(
+                !extend_sql.contains(&format!("q.{quoted_ts}")),
+                "{target:?}: unexpected q.ts in extend SQL: {extend_sql}"
+            );
+            assert!(
+                !extend_sql.contains(&format!("AS {quoted_ts}")),
+                "{target:?}: unexpected AS ts in extend SQL: {extend_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn projection_only_document_omits_ts_and_raw_columns() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events_rows",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "svc_name", "storage": "projection" }
+                        },
+                        {
+                            "name": "duration_ms",
+                            "field_type": "float",
+                            "physical": { "column": "duration_ms", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+
+        let pipeline =
+            crate::parse("from events | extend slow = duration_ms > 100 | where slow = true")
+                .unwrap();
+        let typed = crate::ir::analyze(&pipeline, &options).unwrap();
+        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+
+        assert!(!typed
+            .output_schema
+            .iter()
+            .any(|c| c.name == "ts" || c.name == "raw"));
+        assert!(!sql.contains("\"ts\""), "unexpected ts in SQL: {sql}");
+        assert!(!sql.contains("\"raw\""), "unexpected raw in SQL: {sql}");
+        assert!(
+            sql.contains("\"events_rows\".\"svc_name\" AS \"service\""),
+            "expected renamed projection in SQL: {sql}"
+        );
+    }
+
+    #[test]
+    fn custom_document_declaring_ts_preserves_ts_as_normal_column() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "custom_events",
+                    "fields": [
+                        {
+                            "name": "ts",
+                            "field_type": "timestamp",
+                            "physical": { "column": "event_ts", "storage": "projection" }
+                        },
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+
+        let pipeline =
+            crate::parse("from events | extend tag = service | project ts, tag").unwrap();
+        let typed = crate::ir::analyze(&pipeline, &options).unwrap();
+        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+
+        assert!(typed.output_schema.iter().any(|c| c.name == "ts"));
+        assert!(
+            sql.contains("\"custom_events\".\"event_ts\" AS \"ts\""),
+            "expected explicit ts mapping in SQL: {sql}"
+        );
+        assert!(
+            !sql.contains("\"raw\""),
+            "projection-only custom schema should not inject raw: {sql}"
+        );
+    }
+
+    #[test]
+    fn duckdb_ago_uses_timestamp_arithmetic_without_icu() {
+        let duckdb = crate::render_query("from events | where timestamp > ago(5m)", Target::DuckDB)
+            .expect("duckdb ago query");
+        assert!(
+            duckdb
+                .sql
+                .contains("CAST(NOW() AS TIMESTAMP) - (? * INTERVAL '1 minute')"),
+            "unexpected DuckDB ago() SQL: {}",
+            duckdb.sql
+        );
+        assert!(
+            !duckdb.sql.contains("NOW() -"),
+            "DuckDB ago() must not subtract an interval from TIMESTAMPTZ NOW(): {}",
+            duckdb.sql
+        );
+
+        let postgres = crate::render_query(
+            "from events | where timestamp > ago(5m)",
+            Target::PostgreSQL,
+        )
+        .expect("postgres ago query");
+        assert!(
+            postgres.sql.contains("NOW() - ($1 * INTERVAL '1 minute')"),
+            "unexpected PostgreSQL ago() SQL: {}",
+            postgres.sql
+        );
+
+        let clickhouse = crate::render_query(
+            "from events | where timestamp > ago(5m)",
+            Target::ClickHouse,
+        )
+        .expect("clickhouse ago query");
+        assert!(
+            clickhouse
+                .sql
+                .contains("NOW() - toIntervalMinute({p0:Int64})"),
+            "unexpected ClickHouse ago() SQL: {}",
+            clickhouse.sql
+        );
     }
 }

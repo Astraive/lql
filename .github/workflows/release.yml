@@ -27,15 +27,32 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Read version from Cargo.toml
+      - name: Read and validate version from Cargo.toml
         id: read
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          GIT_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           version="$(awk -F '"' '/^version =/{print $2; exit}' Cargo.toml)"
+          if [[ -z "${version}" ]]; then
+            echo "ERROR: failed to read version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" == "push" && "${GIT_REF}" == refs/tags/* ]]; then
+            expected_tag="v${version}"
+            if [[ "${GIT_REF_NAME}" != "${expected_tag}" ]]; then
+              echo "ERROR: pushed git tag '${GIT_REF_NAME}' does not match Cargo.toml version '${expected_tag}'" >&2
+              exit 1
+            fi
+          fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "Resolved LQL version: ${version}"
 
   binaries:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -117,6 +134,7 @@ jobs:
           set -euo pipefail
           test "$(awk -F '\"' '/^version =/{print $2; exit}' Cargo.toml)" = "$LQL_VERSION"
           test "$(awk -F '\"' '/^version =/{print $2; exit}' clients/rust/Cargo.toml)" = "$LQL_VERSION"
+          test "$(awk -F ': *' '/^version:/{gsub(/^["'\'']|["'\'']$/, "", $2); print $2; exit}' lql.yaml)" = "$LQL_VERSION"
           cargo fmt --all -- --check
           cargo test --workspace
           cargo build --locked --release --target wasm32-unknown-unknown --lib
@@ -135,6 +153,7 @@ jobs:
           cargo build --locked --release --bin lql
           cp target/release/lql dist/lql
           docker build -t ghcr.io/astraive/lql:${LQL_VERSION} .
+          test "$(docker run --rm --entrypoint /usr/bin/id ghcr.io/astraive/lql:${LQL_VERSION} -u)" != "0"
           response="$(printf '%s\n' '{"id":1,"method":"handshake","protocol_version":1,"language_version":"0.1","params":{}}' | docker run --rm -i --entrypoint /usr/local/bin/lql ghcr.io/astraive/lql:${LQL_VERSION} serve --stdio)"
           LQL_HANDSHAKE="$response" python -c 'import json, os; assert json.loads(os.environ["LQL_HANDSHAKE"])["result"]["compiler_version"] == os.environ["LQL_VERSION"]'
 
@@ -155,6 +174,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     env:
       LQL_VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -169,13 +190,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Publish LQL runtime image
+        id: push
         shell: bash
         run: |
           set -euo pipefail
+          (cd artifacts/lql-linux-x64 && sha256sum -c lql-linux-x64.sha256)
           mkdir -p dist
           cp "artifacts/lql-linux-x64/lql-linux-x64" dist/lql
-          docker build -t "ghcr.io/astraive/lql:${LQL_VERSION}" .
-          docker push "ghcr.io/astraive/lql:${LQL_VERSION}"
+          image="ghcr.io/astraive/lql:${LQL_VERSION}"
+          docker build -t "$image" .
+          docker push "$image"
+          repo_digest="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "$image" | awk -F '@' '/^ghcr\.io\/astraive\/lql@sha256:/{print $2; exit}')"
+          if [[ ! "$repo_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: failed to resolve pushed image digest for ${image} (got '${repo_digest}')" >&2
+            exit 1
+          fi
+          echo "digest=${repo_digest}" >> "$GITHUB_OUTPUT"
+          echo "Published ${image} with digest ${repo_digest}"
+      - name: Attest container image provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ghcr.io/astraive/lql
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   publish-release:
     if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.publish == true }}

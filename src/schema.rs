@@ -276,7 +276,10 @@ impl Schema {
             .expect("valid bundled LOZA schema");
         let mut schema =
             Self::from_document(&document, "events").expect("valid bundled LOZA events schema");
-        if matches!(target, crate::compiler::Target::ClickHouse) {
+        if matches!(
+            target,
+            crate::compiler::Target::ClickHouse | crate::compiler::Target::PostgreSQL
+        ) {
             schema.table = "loza_events".to_string();
         }
         schema
@@ -763,6 +766,22 @@ mod sql_injection_regression_tests {
         assert_eq!(
             schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),
             "(\"events\".\"raw\"::jsonb ->> 'message')"
+        );
+    }
+
+    #[test]
+    fn loza_v1_uses_loza_events_table_for_postgres_and_clickhouse() {
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::DuckDB).table,
+            "events"
+        );
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::PostgreSQL).table,
+            "loza_events"
+        );
+        assert_eq!(
+            Schema::loza_v1(crate::compiler::Target::ClickHouse).table,
+            "loza_events"
         );
     }
 }

@@ -978,7 +978,10 @@ fn parameter_order_follows_generated_sql_text() {
         Target::DuckDB,
     )
     .unwrap();
-    assert!(plan.sql.find("quantile_cont(").unwrap() < plan.sql.find("NOW() -").unwrap());
+    assert!(
+        plan.sql.find("quantile_cont(").unwrap()
+            < plan.sql.find("CAST(NOW() AS TIMESTAMP) -").unwrap()
+    );
     assert_eq!(plan.parameters[0].value, serde_json::json!(0.95));
     assert_eq!(plan.parameters[1].value, serde_json::json!(24));
 }
@@ -1830,7 +1833,7 @@ fn loza_schema_with_private_fields(target: Target, private_fields: &[&str]) -> S
         }
     }
     let mut schema = Schema::from_document(&document, "events").expect("valid schema");
-    if matches!(target, Target::ClickHouse) {
+    if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
         schema.table = "loza_events".to_string();
     }
     schema
@@ -1906,11 +1909,13 @@ fn unprojected_queries_prune_sensitive_and_raw_columns_across_all_targets() {
         assert!(
             !plan.sql.contains(&format!(
                 "SELECT * FROM {}",
-                quote(if matches!(target, Target::ClickHouse) {
-                    "loza_events"
-                } else {
-                    "events"
-                })
+                quote(
+                    if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
+                        "loza_events"
+                    } else {
+                        "events"
+                    }
+                )
             )),
             "{target:?}: {}",
             plan.sql
@@ -1957,9 +1962,8 @@ fn unprojected_queries_with_allowed_fields_render_explicit_select_across_all_tar
         assert_eq!(output_names, vec!["level"], "{target:?}");
 
         let expected_scan = match target {
-            Target::DuckDB | Target::PostgreSQL => {
-                r#"SELECT "events"."level" AS "level" FROM "events""#
-            }
+            Target::DuckDB => r#"SELECT "events"."level" AS "level" FROM "events""#,
+            Target::PostgreSQL => r#"SELECT "loza_events"."level" AS "level" FROM "loza_events""#,
             Target::ClickHouse => "SELECT `loza_events`.`level` AS `level` FROM `loza_events`",
         };
         assert!(
@@ -1969,6 +1973,7 @@ fn unprojected_queries_with_allowed_fields_render_explicit_select_across_all_tar
         );
         assert!(
             !plan.sql.contains("SELECT * FROM \"events\"")
+                && !plan.sql.contains("SELECT * FROM \"loza_events\"")
                 && !plan.sql.contains("SELECT * FROM `loza_events`"),
             "{target:?}: must not fall back to SELECT * on base table: {}",
             plan.sql

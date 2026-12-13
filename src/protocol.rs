@@ -1,4 +1,6 @@
-use crate::{Diagnostic, DiagnosticBundle, QueryPolicy, Schema, Source, Target};
+use crate::{
+    CompileOptions, Diagnostic, DiagnosticBundle, QueryPolicy, Schema, SchemaSource, Source, Target,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -54,13 +56,6 @@ pub struct CompileParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct CheckParams {
-    query: String,
-    #[serde(default = "default_target")]
-    target: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 struct FormatParams {
     query: String,
     #[serde(default)]
@@ -99,21 +94,52 @@ fn default_target() -> String {
     "duckdb".to_string()
 }
 
-fn parse_target(target: &str) -> Result<Target, ()> {
-    match target.to_ascii_lowercase().as_str() {
-        "duckdb" => Ok(Target::DuckDB),
-        "clickhouse" => Ok(Target::ClickHouse),
-        "postgres" | "postgresql" => Ok(Target::PostgreSQL),
-        _ => Err(()),
-    }
-}
-
-fn analysis_options(target: Target) -> crate::AnalysisOptions {
-    match target {
-        Target::DuckDB => crate::AnalysisOptions::duckdb(),
-        Target::ClickHouse => crate::AnalysisOptions::clickhouse(),
-        Target::PostgreSQL => crate::AnalysisOptions::postgres(),
-    }
+fn parse_compile_request(
+    id: Value,
+    params: Value,
+) -> Result<(String, CompileOptions), Box<RpcResponse>> {
+    let params = match serde_json::from_value::<CompileParams>(params) {
+        Ok(params) => params,
+        Err(error) => {
+            return Err(Box::new(failure(
+                id,
+                "invalid_params",
+                &error.to_string(),
+                None,
+            )))
+        }
+    };
+    let target = match Target::parse(&params.target) {
+        Ok(target) => target,
+        Err(_) => {
+            return Err(Box::new(failure(
+                id,
+                "invalid_target",
+                "unsupported target",
+                None,
+            )))
+        }
+    };
+    let policy = match QueryPolicy::from_value(&params.policy) {
+        Ok(policy) => policy,
+        Err(error) => return Err(Box::new(failure(id, "invalid_policy", &error, None))),
+    };
+    let schema = if params.schema.is_null() {
+        SchemaSource::Default
+    } else {
+        SchemaSource::Document(params.schema)
+    };
+    Ok((
+        params.query,
+        CompileOptions {
+            target,
+            schema,
+            policy,
+            parameters: params.parameters,
+            scope: params.scope,
+            language_version: LANGUAGE_VERSION.to_string(),
+        },
+    ))
 }
 
 /// Outcome of reading one bounded line from the stdio stream.
@@ -264,30 +290,11 @@ fn handle(request: RpcRequest) -> RpcResponse {
 }
 
 fn compile(id: Value, params: Value) -> RpcResponse {
-    let params = match serde_json::from_value::<CompileParams>(params) {
-        Ok(params) => params,
-        Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
+    let (query, options) = match parse_compile_request(id.clone(), params) {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
     };
-    let target = match parse_target(&params.target) {
-        Ok(target) => target,
-        Err(()) => return failure(id, "invalid_target", "unsupported target", None),
-    };
-    let policy = match QueryPolicy::from_value(&params.policy) {
-        Ok(policy) => policy,
-        Err(error) => return failure(id, "invalid_policy", &error, None),
-    };
-    let schema = match schema_for_query(&params.query, &params.schema, target) {
-        Ok(schema) => schema,
-        Err(error) => return failure(id, "invalid_schema", &error, None),
-    };
-    match crate::render_query_with_options(
-        &params.query,
-        target,
-        &params.parameters,
-        &params.scope,
-        schema,
-        policy,
-    ) {
+    match crate::compile_with_options(&query, &options) {
         Ok(plan) => success(id, json!({ "plan": plan })),
         Err(bundle) => failure(id, "compile_failed", "LQL compilation failed", Some(bundle)),
     }
@@ -381,9 +388,9 @@ fn complete_rpc(id: Value, params: Value) -> RpcResponse {
             Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
         }
     };
-    let target = match parse_target(&params.target) {
+    let target = match Target::parse(&params.target) {
         Ok(target) => target,
-        Err(()) => return failure(id, "invalid_target", "unsupported target", None),
+        Err(_) => return failure(id, "invalid_target", "unsupported target", None),
     };
     let schema = match schema_for_completion(&params.query, &params.schema, target) {
         Ok(schema) => schema,
@@ -402,9 +409,9 @@ fn explain_rpc(id: Value, params: Value) -> RpcResponse {
         Ok(params) => params,
         Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
     };
-    let target = match parse_target(&params.target) {
+    let target = match Target::parse(&params.target) {
         Ok(target) => target,
-        Err(()) => return failure(id, "invalid_target", "unsupported target", None),
+        Err(_) => return failure(id, "invalid_target", "unsupported target", None),
     };
     let policy = match QueryPolicy::from_value(&params.policy) {
         Ok(policy) => policy,
@@ -437,15 +444,11 @@ fn ast_rpc(id: Value, params: Value) -> RpcResponse {
     }
 }
 fn check(id: Value, params: Value) -> RpcResponse {
-    let params = match serde_json::from_value::<CheckParams>(params) {
-        Ok(params) => params,
-        Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
+    let (query, options) = match parse_compile_request(id.clone(), params) {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
     };
-    let target = match parse_target(&params.target) {
-        Ok(target) => target,
-        Err(()) => return failure(id, "invalid_target", "unsupported target", None),
-    };
-    match crate::analyze_source(&params.query, &analysis_options(target)) {
+    match crate::check_with_options(&query, &options) {
         Ok(_) => success(id, json!({ "ok": true })),
         Err(bundle) => failure(id, "check_failed", "LQL check failed", Some(bundle)),
     }
@@ -666,6 +669,120 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("\"audit_rows\""));
+    }
+
+    #[test]
+    fn stdio_compile_wraps_raw_columns_with_raw_decrypt_function_and_omits_empty_env_scope() {
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": 6, "method": "compile", "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "from events | where error.type = \"TimeoutError\" | project event_id, message",
+                    "target": "duckdb",
+                    "scope": { "collector": "acme", "environment": "" },
+                    "schema": {
+                        "schema_version": "v1",
+                        "sources": {
+                            "events": {
+                                "physical": "events",
+                                "raw_decrypt_function": "loza_decrypt_raw",
+                                "fields": [
+                                    {
+                                        "name": "event_id",
+                                        "field_type": "string",
+                                        "physical": { "column": "event_id", "storage": "projection" }
+                                    },
+                                    {
+                                        "name": "collector",
+                                        "field_type": "string",
+                                        "physical": { "column": "collector", "storage": "projection" }
+                                    },
+                                    {
+                                        "name": "environment",
+                                        "field_type": "string",
+                                        "physical": { "column": "environment", "storage": "projection" }
+                                    },
+                                    {
+                                        "name": "message",
+                                        "field_type": "string",
+                                        "physical": { "column": "raw", "storage": "raw" }
+                                    },
+                                    {
+                                        "name": "error.type",
+                                        "field_type": "string",
+                                        "physical": { "column": "raw", "storage": "raw" }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    "policy": {"allowed_sources": ["events"]}
+                }
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert!(response["error"].is_null(), "unexpected error: {response}");
+        let sql = response["result"]["plan"]["sql"].as_str().unwrap();
+        assert!(
+            sql.contains("json_extract_string(loza_decrypt_raw(\"events\".\"raw\"), '$.message')"),
+            "sql: {sql}"
+        );
+        assert!(
+            sql.contains(
+                "json_extract_string(loza_decrypt_raw(\"events\".\"raw\"), '$.error.type')"
+            ),
+            "sql: {sql}"
+        );
+        assert!(sql.contains("\"events\".\"collector\""), "sql: {sql}");
+        assert!(
+            !sql.contains("\"environment\""),
+            "empty env scope should be omitted: {sql}"
+        );
+    }
+
+    #[test]
+    fn stdio_compile_rejects_invalid_raw_decrypt_function() {
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": 7, "method": "compile", "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "from events | project message",
+                    "target": "duckdb",
+                    "schema": {
+                        "schema_version": "v1",
+                        "sources": {
+                            "events": {
+                                "physical": "events",
+                                "raw_decrypt_function": "bad(); DROP TABLE events",
+                                "fields": [{
+                                    "name": "message",
+                                    "field_type": "string",
+                                    "physical": { "column": "raw", "storage": "raw" }
+                                }]
+                            }
+                        }
+                    },
+                    "policy": {"allowed_sources": ["events"]}
+                }
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["error"]["code"], "compile_failed");
+        assert!(
+            response["error"]["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid raw_decrypt_function"),
+            "unexpected error response: {response}"
+        );
     }
 
     fn check_response(id: u32, target: &str) -> Value {

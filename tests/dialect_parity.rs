@@ -116,32 +116,32 @@ fn nested_and_typed_raw_json_fields_render_golden_sql_across_targets() {
     )
     .unwrap();
     assert!(duckdb.sql.contains(
-        r#"json_extract_string("events"."raw", '$.deployment.environment') AS "deployment.environment""#
+        r#"CASE WHEN json_valid("events"."raw") THEN json_extract_string("events"."raw", '$.deployment.environment') END AS "deployment.environment""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CAST(json_extract("events"."raw", '$.delivery_attempts') AS BIGINT) AS "delivery_attempts""#
+        r#"CASE WHEN json_valid("events"."raw") THEN CAST(json_extract("events"."raw", '$.delivery_attempts') AS BIGINT) END AS "delivery_attempts""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CAST(json_extract("events"."raw", '$.latency.p99_ms') AS DOUBLE) AS "latency.p99_ms""#
+        r#"CASE WHEN json_valid("events"."raw") THEN CAST(json_extract("events"."raw", '$.latency.p99_ms') AS DOUBLE) END AS "latency.p99_ms""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CAST(json_extract("events"."raw", '$.billing.amount') AS DECIMAL(38, 10)) AS "billing.amount""#
+        r#"CASE WHEN json_valid("events"."raw") THEN CAST(json_extract("events"."raw", '$.billing.amount') AS DECIMAL(38, 10)) END AS "billing.amount""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CAST(json_extract("events"."raw", '$.error.retriable') AS BOOLEAN) AS "error.retriable""#
+        r#"CASE WHEN json_valid("events"."raw") THEN CAST(json_extract("events"."raw", '$.error.retriable') AS BOOLEAN) END AS "error.retriable""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CAST(json_extract_string("events"."raw", '$.meta.ingested_at') AS TIMESTAMP) AS "meta.ingested_at""#
+        r#"CASE WHEN json_valid("events"."raw") THEN CAST(json_extract_string("events"."raw", '$.meta.ingested_at') AS TIMESTAMP) END AS "meta.ingested_at""#
     ));
-    assert!(duckdb
-        .sql
-        .contains(r#"json_extract("events"."raw", '$.attrs') AS "attrs""#));
-    assert!(duckdb
-        .sql
-        .contains(r#"json_extract("events"."raw", '$.checkpoints') AS "checkpoints""#));
-    assert!(duckdb
-        .sql
-        .contains(r#"json_extract("events"."raw", '$.source.sdk') AS "source.sdk""#));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN json_extract("events"."raw", '$.attrs') END AS "attrs""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN json_extract("events"."raw", '$.checkpoints') END AS "checkpoints""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN json_extract("events"."raw", '$.source.sdk') END AS "source.sdk""#
+    ));
 
     let clickhouse = render_query_with_options(
         r#"from events | where deployment.environment = "prod" and delivery_attempts >= 2 | project deployment.environment, delivery_attempts, latency.p99_ms, billing.amount, error.retriable, meta.ingested_at, attrs, checkpoints, source.sdk"#,

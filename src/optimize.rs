@@ -170,7 +170,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             // semantics depend on every projected expression.
             let has_wildcard = expressions
                 .iter()
-                .any(|expression| is_wildcard_expr(&expression.expr));
+                .any(|expression| expression.expr.is_wildcard());
             let child_required = if has_wildcard {
                 RequiredColumns::All
             } else {
@@ -201,7 +201,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
         } => {
             let has_wildcard = expressions
                 .iter()
-                .any(|expression| is_wildcard_expr(&expression.expr));
+                .any(|expression| expression.expr.is_wildcard());
             if has_wildcard {
                 let optimized_input = optimize_node(*input, RequiredColumns::All);
                 return RelationNode::Project {
@@ -302,10 +302,6 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             }
         },
     }
-}
-
-fn is_wildcard_expr(expression: &Expr) -> bool {
-    matches!(expression, Expr::Wildcard) || matches!(expression, Expr::Column(name) if name == "*")
 }
 
 /// Collect all column names referenced by `expr` into `out`.

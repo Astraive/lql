@@ -27,7 +27,7 @@ fn table_ident(target: Target) -> &'static str {
     match target {
         Target::DuckDB => "\"events\"",
         Target::ClickHouse => "`loza_events`",
-        Target::PostgreSQL => "\"events\"",
+        Target::PostgreSQL => "\"loza_events\"",
     }
 }
 

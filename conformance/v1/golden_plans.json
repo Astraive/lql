@@ -4189,6 +4189,615 @@
         "language_version": "0.1"
       }
     },
+    "opt_dead_extend_elimination": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`a` AS `a` FROM (SELECT q.`event_id` AS `event_id`, (q.`duration_ms` * {p0:Int64}) AS `a` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p1:Int64}",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "a",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"a\" AS \"a\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * ?) AS \"a\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "a",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"a\" AS \"a\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * $1) AS \"a\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $2",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "a",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_fallible_dead_extend_division": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service`, (q.`duration_ms` / q.`status_code`) AS `ratio` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service`, `loza_events`.`status_code` AS `status_code` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p0:Int64}",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", (q.\"duration_ms\" / q.\"status_code\") AS \"ratio\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", (CAST(q.\"duration_ms\" AS DOUBLE PRECISION) / q.\"status_code\") AS \"ratio\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $1",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_filtered_timeseries": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT toStartOfInterval(q.\"timestamp\", toIntervalHour({p0:Int64})) AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT `loza_events`.`level` AS `level`, `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q WHERE (q.`level` = {p1:String})) AS q GROUP BY toStartOfInterval(q.\"timestamp\", toIntervalHour({p2:Int64}))) AS q ORDER BY q.`timestamp` ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 1
+          },
+          {
+            "logical_type": "string",
+            "value": "error"
+          },
+          {
+            "logical_type": "duration",
+            "value": 1
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT \"events\".\"level\" AS \"level\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"level\" = ?)) AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 1
+          },
+          {
+            "logical_type": "string",
+            "value": "error"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT \"events\".\"level\" AS \"level\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"level\" = $2)) AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 1
+          },
+          {
+            "logical_type": "string",
+            "value": "error"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_self_referencing_shadowed_extend": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.`event_id` AS `event_id`, UPPER(q.`service`) AS `service` FROM (SELECT q.`event_id` AS `event_id`, LOWER(q.`service`) AS `service` FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q) AS q) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p0:Int64}",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", UPPER(q.\"service\") AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", LOWER(q.\"service\") AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", UPPER(q.\"service\") AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", LOWER(q.\"service\") AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $1",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_shadowed_column_extend": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.`event_id` AS `event_id`, {p0:String} AS `service` FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p1:Int64}",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "override"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", ? AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "override"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", $1 AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $2",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "override"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_wildcard_project_with_extend": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service`, q.`custom_tag` AS `custom_tag` FROM (SELECT * FROM (SELECT q.*, {p0:String} AS `custom_tag` FROM (SELECT * FROM (SELECT JSONExtractString(`loza_events`.`raw`, 'attrs') AS `attrs`, JSONExtractString(`loza_events`.`raw`, 'checkpoints') AS `checkpoints`, JSONExtractString(`loza_events`.`raw`, 'collector') AS `collector`, JSONExtractString(`loza_events`.`raw`, 'delivery_attempts') AS `delivery_attempts`, JSONExtractString(`loza_events`.`raw`, 'deployment') AS `deployment`, JSONExtractString(`loza_events`.`raw`, 'deployment.environment') AS `deployment.environment`, `loza_events`.`region` AS `deployment.region`, `loza_events`.`duration_ms` AS `duration_ms`, JSONExtractString(`loza_events`.`raw`, 'environment') AS `environment`, JSONExtractString(`loza_events`.`raw`, 'error') AS `error`, JSONExtractString(`loza_events`.`raw`, 'error.cause') AS `error.cause`, JSONExtractString(`loza_events`.`raw`, 'error.code') AS `error.code`, JSONExtractString(`loza_events`.`raw`, 'error.message') AS `error.message`, JSONExtractString(`loza_events`.`raw`, 'error.retriable') AS `error.retriable`, JSONExtractString(`loza_events`.`raw`, 'error.stack') AS `error.stack`, JSONExtractString(`loza_events`.`raw`, 'error.type') AS `error.type`, JSONExtractString(`loza_events`.`raw`, 'errors') AS `errors`, `loza_events`.`event_name` AS `event`, `loza_events`.`event_id` AS `event_id`, JSONExtractString(`loza_events`.`raw`, 'event_state') AS `event_state`, JSONExtractString(`loza_events`.`raw`, 'event_version') AS `event_version`, JSONExtractString(`loza_events`.`raw`, 'finished_at') AS `finished_at`, JSONExtractString(`loza_events`.`raw`, 'groups') AS `groups`, JSONExtractString(`loza_events`.`raw`, 'http') AS `http`, JSONExtractString(`loza_events`.`raw`, 'http.client_ip') AS `http.client_ip`, `loza_events`.`host` AS `http.host`, JSONExtractString(`loza_events`.`raw`, 'http.method') AS `http.method`, JSONExtractString(`loza_events`.`raw`, 'http.path') AS `http.path`, JSONExtractString(`loza_events`.`raw`, 'http.route') AS `http.route`, `loza_events`.`http_status` AS `http.status_code`, JSONExtractString(`loza_events`.`raw`, 'http.url') AS `http.url`, JSONExtractString(`loza_events`.`raw`, 'http.user_agent') AS `http.user_agent`, `loza_events`.`incident_id` AS `incident_id`, JSONExtractString(`loza_events`.`raw`, 'kind') AS `kind`, `loza_events`.`level` AS `level`, JSONExtractString(`loza_events`.`raw`, 'links') AS `links`, JSONExtractString(`loza_events`.`raw`, 'message') AS `message`, `loza_events`.`http_method` AS `method`, JSONExtractString(`loza_events`.`raw`, 'organization') AS `organization`, JSONExtractString(`loza_events`.`raw`, 'organization.id') AS `organization.id`, `loza_events`.`outcome` AS `outcome`, JSONExtractString(`loza_events`.`raw`, 'parent_span_id') AS `parent_span_id`, JSONExtractString(`loza_events`.`raw`, 'partial') AS `partial`, JSONExtractString(`loza_events`.`raw`, 'partial_reason') AS `partial_reason`, `loza_events`.`http_path` AS `path`, JSONExtractString(`loza_events`.`raw`, 'pii') AS `pii`, JSONExtractString(`loza_events`.`raw`, 'pii.classification') AS `pii.classification`, JSONExtractString(`loza_events`.`raw`, 'pii.redacted') AS `pii.redacted`, JSONExtractString(`loza_events`.`raw`, 'pii.redaction_policy') AS `pii.redaction_policy`, JSONExtractString(`loza_events`.`raw`, 'processes') AS `processes`, JSONExtractString(`loza_events`.`raw`, 'redaction') AS `redaction`, JSONExtractString(`loza_events`.`raw`, 'release') AS `release`, `loza_events`.`request_id` AS `request_id`, JSONExtractString(`loza_events`.`raw`, 'resource') AS `resource`, JSONExtractString(`loza_events`.`raw`, 'route') AS `route`, JSONExtractString(`loza_events`.`raw`, 'sampling') AS `sampling`, JSONExtractString(`loza_events`.`raw`, 'schema_version') AS `schema_version`, JSONExtractString(`loza_events`.`raw`, 'sdk') AS `sdk`, JSONExtractString(`loza_events`.`raw`, 'sdk.language') AS `sdk.language`, JSONExtractString(`loza_events`.`raw`, 'sdk.name') AS `sdk.name`, JSONExtractString(`loza_events`.`raw`, 'sdk.version') AS `sdk.version`, `loza_events`.`service` AS `service`, JSONExtractString(`loza_events`.`raw`, 'service.name') AS `service.name`, JSONExtractString(`loza_events`.`raw`, 'service.version') AS `service.version`, JSONExtractString(`loza_events`.`raw`, 'source') AS `source`, JSONExtractString(`loza_events`.`raw`, 'source.instance_id') AS `source.instance_id`, JSONExtractString(`loza_events`.`raw`, 'source.sdk') AS `source.sdk`, JSONExtractString(`loza_events`.`raw`, 'source.sdk.name') AS `source.sdk.name`, JSONExtractString(`loza_events`.`raw`, 'source.sdk.version') AS `source.sdk.version`, `loza_events`.`span_id` AS `span_id`, JSONExtractString(`loza_events`.`raw`, 'started_at') AS `started_at`, `loza_events`.`status_code` AS `status_code`, JSONExtractString(`loza_events`.`raw`, 'tenant') AS `tenant`, JSONExtractString(`loza_events`.`raw`, 'tenant.id') AS `tenant.id`, JSONExtractString(`loza_events`.`raw`, 'timers') AS `timers`, `loza_events`.`timestamp` AS `timestamp`, JSONExtractString(`loza_events`.`raw`, 'trace_flags') AS `trace_flags`, `loza_events`.`trace_id` AS `trace_id`, JSONExtractString(`loza_events`.`raw`, 'user') AS `user`, JSONExtractString(`loza_events`.`raw`, 'user.email') AS `user.email`, JSONExtractString(`loza_events`.`raw`, 'user.id') AS `user.id`, JSONExtractString(`loza_events`.`raw`, 'user.plan') AS `user.plan`, JSONExtractString(`loza_events`.`raw`, 'version') AS `version`, JSONExtractString(`loza_events`.`raw`, 'workspace') AS `workspace`, JSONExtractString(`loza_events`.`raw`, 'workspace.id') AS `workspace.id` FROM `loza_events`) AS q) AS q) AS q WHERE (q.`custom_tag` = {p1:String})) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p2:Int64}",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "custom_tag",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"custom_tag\" AS \"custom_tag\" FROM (SELECT * FROM (SELECT q.*, ? AS \"custom_tag\" FROM (SELECT * FROM (SELECT json_extract_string(\"events\".\"raw\", '$.attrs') AS \"attrs\", json_extract_string(\"events\".\"raw\", '$.checkpoints') AS \"checkpoints\", json_extract_string(\"events\".\"raw\", '$.collector') AS \"collector\", json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS \"delivery_attempts\", json_extract_string(\"events\".\"raw\", '$.deployment') AS \"deployment\", json_extract_string(\"events\".\"raw\", '$.deployment.environment') AS \"deployment.environment\", \"events\".\"region\" AS \"deployment.region\", \"events\".\"duration_ms\" AS \"duration_ms\", json_extract_string(\"events\".\"raw\", '$.environment') AS \"environment\", json_extract_string(\"events\".\"raw\", '$.error') AS \"error\", json_extract_string(\"events\".\"raw\", '$.error.cause') AS \"error.cause\", json_extract_string(\"events\".\"raw\", '$.error.code') AS \"error.code\", json_extract_string(\"events\".\"raw\", '$.error.message') AS \"error.message\", json_extract_string(\"events\".\"raw\", '$.error.retriable') AS \"error.retriable\", json_extract_string(\"events\".\"raw\", '$.error.stack') AS \"error.stack\", json_extract_string(\"events\".\"raw\", '$.error.type') AS \"error.type\", json_extract_string(\"events\".\"raw\", '$.errors') AS \"errors\", \"events\".\"event_name\" AS \"event\", \"events\".\"event_id\" AS \"event_id\", json_extract_string(\"events\".\"raw\", '$.event_state') AS \"event_state\", json_extract_string(\"events\".\"raw\", '$.event_version') AS \"event_version\", json_extract_string(\"events\".\"raw\", '$.finished_at') AS \"finished_at\", json_extract_string(\"events\".\"raw\", '$.groups') AS \"groups\", json_extract_string(\"events\".\"raw\", '$.http') AS \"http\", json_extract_string(\"events\".\"raw\", '$.http.client_ip') AS \"http.client_ip\", \"events\".\"host\" AS \"http.host\", json_extract_string(\"events\".\"raw\", '$.http.method') AS \"http.method\", json_extract_string(\"events\".\"raw\", '$.http.path') AS \"http.path\", json_extract_string(\"events\".\"raw\", '$.http.route') AS \"http.route\", \"events\".\"http_status\" AS \"http.status_code\", json_extract_string(\"events\".\"raw\", '$.http.url') AS \"http.url\", json_extract_string(\"events\".\"raw\", '$.http.user_agent') AS \"http.user_agent\", \"events\".\"incident_id\" AS \"incident_id\", json_extract_string(\"events\".\"raw\", '$.kind') AS \"kind\", \"events\".\"level\" AS \"level\", json_extract_string(\"events\".\"raw\", '$.links') AS \"links\", json_extract_string(\"events\".\"raw\", '$.message') AS \"message\", \"events\".\"http_method\" AS \"method\", json_extract_string(\"events\".\"raw\", '$.organization') AS \"organization\", json_extract_string(\"events\".\"raw\", '$.organization.id') AS \"organization.id\", \"events\".\"outcome\" AS \"outcome\", json_extract_string(\"events\".\"raw\", '$.parent_span_id') AS \"parent_span_id\", json_extract_string(\"events\".\"raw\", '$.partial') AS \"partial\", json_extract_string(\"events\".\"raw\", '$.partial_reason') AS \"partial_reason\", \"events\".\"http_path\" AS \"path\", json_extract_string(\"events\".\"raw\", '$.pii') AS \"pii\", json_extract_string(\"events\".\"raw\", '$.pii.classification') AS \"pii.classification\", json_extract_string(\"events\".\"raw\", '$.pii.redacted') AS \"pii.redacted\", json_extract_string(\"events\".\"raw\", '$.pii.redaction_policy') AS \"pii.redaction_policy\", json_extract_string(\"events\".\"raw\", '$.processes') AS \"processes\", json_extract_string(\"events\".\"raw\", '$.redaction') AS \"redaction\", json_extract_string(\"events\".\"raw\", '$.release') AS \"release\", \"events\".\"request_id\" AS \"request_id\", json_extract_string(\"events\".\"raw\", '$.resource') AS \"resource\", json_extract_string(\"events\".\"raw\", '$.route') AS \"route\", json_extract_string(\"events\".\"raw\", '$.sampling') AS \"sampling\", json_extract_string(\"events\".\"raw\", '$.schema_version') AS \"schema_version\", json_extract_string(\"events\".\"raw\", '$.sdk') AS \"sdk\", json_extract_string(\"events\".\"raw\", '$.sdk.language') AS \"sdk.language\", json_extract_string(\"events\".\"raw\", '$.sdk.name') AS \"sdk.name\", json_extract_string(\"events\".\"raw\", '$.sdk.version') AS \"sdk.version\", \"events\".\"service\" AS \"service\", json_extract_string(\"events\".\"raw\", '$.service.name') AS \"service.name\", json_extract_string(\"events\".\"raw\", '$.service.version') AS \"service.version\", json_extract_string(\"events\".\"raw\", '$.source') AS \"source\", json_extract_string(\"events\".\"raw\", '$.source.instance_id') AS \"source.instance_id\", json_extract_string(\"events\".\"raw\", '$.source.sdk') AS \"source.sdk\", json_extract_string(\"events\".\"raw\", '$.source.sdk.name') AS \"source.sdk.name\", json_extract_string(\"events\".\"raw\", '$.source.sdk.version') AS \"source.sdk.version\", \"events\".\"span_id\" AS \"span_id\", json_extract_string(\"events\".\"raw\", '$.started_at') AS \"started_at\", \"events\".\"status_code\" AS \"status_code\", json_extract_string(\"events\".\"raw\", '$.tenant') AS \"tenant\", json_extract_string(\"events\".\"raw\", '$.tenant.id') AS \"tenant.id\", json_extract_string(\"events\".\"raw\", '$.timers') AS \"timers\", \"events\".\"timestamp\" AS \"timestamp\", json_extract_string(\"events\".\"raw\", '$.trace_flags') AS \"trace_flags\", \"events\".\"trace_id\" AS \"trace_id\", json_extract_string(\"events\".\"raw\", '$.user') AS \"user\", json_extract_string(\"events\".\"raw\", '$.user.email') AS \"user.email\", json_extract_string(\"events\".\"raw\", '$.user.id') AS \"user.id\", json_extract_string(\"events\".\"raw\", '$.user.plan') AS \"user.plan\", json_extract_string(\"events\".\"raw\", '$.version') AS \"version\", json_extract_string(\"events\".\"raw\", '$.workspace') AS \"workspace\", json_extract_string(\"events\".\"raw\", '$.workspace.id') AS \"workspace.id\" FROM \"events\") AS q) AS q) AS q WHERE (q.\"custom_tag\" = ?)) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "custom_tag",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"custom_tag\" AS \"custom_tag\" FROM (SELECT * FROM (SELECT q.*, $1 AS \"custom_tag\" FROM (SELECT * FROM (SELECT (\"events\".\"raw\"::jsonb ->> 'attrs') AS \"attrs\", (\"events\".\"raw\"::jsonb ->> 'checkpoints') AS \"checkpoints\", (\"events\".\"raw\"::jsonb ->> 'collector') AS \"collector\", (\"events\".\"raw\"::jsonb ->> 'delivery_attempts') AS \"delivery_attempts\", (\"events\".\"raw\"::jsonb ->> 'deployment') AS \"deployment\", (\"events\".\"raw\"::jsonb ->> 'deployment.environment') AS \"deployment.environment\", \"events\".\"region\" AS \"deployment.region\", \"events\".\"duration_ms\" AS \"duration_ms\", (\"events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", (\"events\".\"raw\"::jsonb ->> 'error') AS \"error\", (\"events\".\"raw\"::jsonb ->> 'error.cause') AS \"error.cause\", (\"events\".\"raw\"::jsonb ->> 'error.code') AS \"error.code\", (\"events\".\"raw\"::jsonb ->> 'error.message') AS \"error.message\", (\"events\".\"raw\"::jsonb ->> 'error.retriable') AS \"error.retriable\", (\"events\".\"raw\"::jsonb ->> 'error.stack') AS \"error.stack\", (\"events\".\"raw\"::jsonb ->> 'error.type') AS \"error.type\", (\"events\".\"raw\"::jsonb ->> 'errors') AS \"errors\", \"events\".\"event_name\" AS \"event\", \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'event_state') AS \"event_state\", (\"events\".\"raw\"::jsonb ->> 'event_version') AS \"event_version\", (\"events\".\"raw\"::jsonb ->> 'finished_at') AS \"finished_at\", (\"events\".\"raw\"::jsonb ->> 'groups') AS \"groups\", (\"events\".\"raw\"::jsonb ->> 'http') AS \"http\", (\"events\".\"raw\"::jsonb ->> 'http.client_ip') AS \"http.client_ip\", \"events\".\"host\" AS \"http.host\", (\"events\".\"raw\"::jsonb ->> 'http.method') AS \"http.method\", (\"events\".\"raw\"::jsonb ->> 'http.path') AS \"http.path\", (\"events\".\"raw\"::jsonb ->> 'http.route') AS \"http.route\", \"events\".\"http_status\" AS \"http.status_code\", (\"events\".\"raw\"::jsonb ->> 'http.url') AS \"http.url\", (\"events\".\"raw\"::jsonb ->> 'http.user_agent') AS \"http.user_agent\", \"events\".\"incident_id\" AS \"incident_id\", (\"events\".\"raw\"::jsonb ->> 'kind') AS \"kind\", \"events\".\"level\" AS \"level\", (\"events\".\"raw\"::jsonb ->> 'links') AS \"links\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\", \"events\".\"http_method\" AS \"method\", (\"events\".\"raw\"::jsonb ->> 'organization') AS \"organization\", (\"events\".\"raw\"::jsonb ->> 'organization.id') AS \"organization.id\", \"events\".\"outcome\" AS \"outcome\", (\"events\".\"raw\"::jsonb ->> 'parent_span_id') AS \"parent_span_id\", (\"events\".\"raw\"::jsonb ->> 'partial') AS \"partial\", (\"events\".\"raw\"::jsonb ->> 'partial_reason') AS \"partial_reason\", \"events\".\"http_path\" AS \"path\", (\"events\".\"raw\"::jsonb ->> 'pii') AS \"pii\", (\"events\".\"raw\"::jsonb ->> 'pii.classification') AS \"pii.classification\", (\"events\".\"raw\"::jsonb ->> 'pii.redacted') AS \"pii.redacted\", (\"events\".\"raw\"::jsonb ->> 'pii.redaction_policy') AS \"pii.redaction_policy\", (\"events\".\"raw\"::jsonb ->> 'processes') AS \"processes\", (\"events\".\"raw\"::jsonb ->> 'redaction') AS \"redaction\", (\"events\".\"raw\"::jsonb ->> 'release') AS \"release\", \"events\".\"request_id\" AS \"request_id\", (\"events\".\"raw\"::jsonb ->> 'resource') AS \"resource\", (\"events\".\"raw\"::jsonb ->> 'route') AS \"route\", (\"events\".\"raw\"::jsonb ->> 'sampling') AS \"sampling\", (\"events\".\"raw\"::jsonb ->> 'schema_version') AS \"schema_version\", (\"events\".\"raw\"::jsonb ->> 'sdk') AS \"sdk\", (\"events\".\"raw\"::jsonb ->> 'sdk.language') AS \"sdk.language\", (\"events\".\"raw\"::jsonb ->> 'sdk.name') AS \"sdk.name\", (\"events\".\"raw\"::jsonb ->> 'sdk.version') AS \"sdk.version\", \"events\".\"service\" AS \"service\", (\"events\".\"raw\"::jsonb ->> 'service.name') AS \"service.name\", (\"events\".\"raw\"::jsonb ->> 'service.version') AS \"service.version\", (\"events\".\"raw\"::jsonb ->> 'source') AS \"source\", (\"events\".\"raw\"::jsonb ->> 'source.instance_id') AS \"source.instance_id\", (\"events\".\"raw\"::jsonb ->> 'source.sdk') AS \"source.sdk\", (\"events\".\"raw\"::jsonb ->> 'source.sdk.name') AS \"source.sdk.name\", (\"events\".\"raw\"::jsonb ->> 'source.sdk.version') AS \"source.sdk.version\", \"events\".\"span_id\" AS \"span_id\", (\"events\".\"raw\"::jsonb ->> 'started_at') AS \"started_at\", \"events\".\"status_code\" AS \"status_code\", (\"events\".\"raw\"::jsonb ->> 'tenant') AS \"tenant\", (\"events\".\"raw\"::jsonb ->> 'tenant.id') AS \"tenant.id\", (\"events\".\"raw\"::jsonb ->> 'timers') AS \"timers\", \"events\".\"timestamp\" AS \"timestamp\", (\"events\".\"raw\"::jsonb ->> 'trace_flags') AS \"trace_flags\", \"events\".\"trace_id\" AS \"trace_id\", (\"events\".\"raw\"::jsonb ->> 'user') AS \"user\", (\"events\".\"raw\"::jsonb ->> 'user.email') AS \"user.email\", (\"events\".\"raw\"::jsonb ->> 'user.id') AS \"user.id\", (\"events\".\"raw\"::jsonb ->> 'user.plan') AS \"user.plan\", (\"events\".\"raw\"::jsonb ->> 'version') AS \"version\", (\"events\".\"raw\"::jsonb ->> 'workspace') AS \"workspace\", (\"events\".\"raw\"::jsonb ->> 'workspace.id') AS \"workspace.id\" FROM \"events\") AS q) AS q) AS q WHERE (q.\"custom_tag\" = $2)) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $3",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "custom_tag",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_zero_column_scan_count": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT COUNT(*) AS `cnt` FROM (SELECT 1 FROM `loza_events`) AS q",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT COUNT(*) AS \"cnt\" FROM (SELECT 1 FROM \"events\") AS q",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT COUNT(*) AS \"cnt\" FROM (SELECT 1 FROM \"events\") AS q",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
     "params_bound_special_chars_sqli": {
       "clickhouse": {
         "status": "compiled",

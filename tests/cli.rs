@@ -423,6 +423,144 @@ fn command_option_value_matching_action_flag_does_not_intercept_dispatch() {
     );
 }
 
+#[test]
+fn cli_format_and_check_mode_work_in_text_and_json() {
+    let unformatted = "FROM events | WHERE level = 'error' | TAKE 5";
+    let expected = "from events\n| where level = \"error\"\n| limit 5";
+
+    let text_out = run(&["format", unformatted]);
+    assert!(text_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&text_out.stdout).trim_end_matches('\n'),
+        expected
+    );
+
+    let json_out = run(&["format", "--json", unformatted]);
+    assert!(json_out.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["formatted"], expected);
+    assert_eq!(body["changed"], true);
+
+    let check_fail = run(&["format", "--check", unformatted]);
+    assert!(!check_fail.status.success());
+
+    let check_fail_json = run(&["format", "--check", "--json", unformatted]);
+    assert!(!check_fail_json.status.success());
+    let fail_body: serde_json::Value = serde_json::from_slice(&check_fail_json.stdout).unwrap();
+    assert_eq!(fail_body["ok"], false);
+    assert_eq!(fail_body["changed"], true);
+
+    let check_pass = run(&["format", "--check", expected]);
+    assert!(check_pass.status.success());
+
+    let check_pass_json = run(&["format", "--check", "--json", expected]);
+    assert!(check_pass_json.status.success());
+    let pass_body: serde_json::Value = serde_json::from_slice(&check_pass_json.stdout).unwrap();
+    assert_eq!(pass_body["ok"], true);
+    assert_eq!(pass_body["changed"], false);
+}
+
+#[test]
+fn cli_complete_explain_functions_ast_and_fields_work() {
+    let query = "from events | extend latency_s = duration_ms / 1000.0 | where lat";
+    let pos = query.len().to_string();
+
+    let comp_json = run(&["complete", "--position", &pos, "--json", query]);
+    assert!(comp_json.status.success());
+    let comp_body: serde_json::Value = serde_json::from_slice(&comp_json.stdout).unwrap();
+    assert_eq!(comp_body["ok"], true);
+    assert!(comp_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["label"] == "latency_s" && item["kind"] == "alias"));
+
+    let comp_text = run(&["complete", "--position", &pos, query]);
+    assert!(comp_text.status.success());
+    assert!(String::from_utf8_lossy(&comp_text.stdout).contains("latency_s"));
+
+    let explain_query = r#"from events | where message = "do-not-leak" | summarize p95(duration_ms) by service | limit 5"#;
+    let explain_json = run(&["explain", "--target", "postgres", "--json", explain_query]);
+    assert!(explain_json.status.success());
+    let explain_raw = String::from_utf8_lossy(&explain_json.stdout);
+    assert!(!explain_raw.contains("do-not-leak"));
+    let explain_body: serde_json::Value = serde_json::from_str(&explain_raw).unwrap();
+    assert_eq!(explain_body["ok"], true);
+    assert_eq!(explain_body["target"], "postgresql");
+    assert!(explain_body["stages"].is_array());
+    assert!(explain_body["output_schema"].is_array());
+    assert!(explain_body["capabilities"].is_array());
+    assert!(explain_body["parameters"].is_array());
+
+    let explain_text = run(&["explain", explain_query]);
+    assert!(explain_text.status.success());
+    let explain_text_str = String::from_utf8_lossy(&explain_text.stdout);
+    assert!(explain_text_str.contains("Target: duckdb"));
+    assert!(!explain_text_str.contains("do-not-leak"));
+
+    let funcs_json = run(&["functions", "--json"]);
+    assert!(funcs_json.status.success());
+    let funcs_body: serde_json::Value = serde_json::from_slice(&funcs_json.stdout).unwrap();
+    assert_eq!(funcs_body["ok"], true);
+    assert!(!funcs_body["functions"].as_array().unwrap().is_empty());
+
+    let funcs_text = run(&["functions"]);
+    assert!(funcs_text.status.success());
+    assert!(String::from_utf8_lossy(&funcs_text.stdout).contains("tolower"));
+
+    let ast_json = run(&["ast", "--json", "from events | limit 5"]);
+    assert!(ast_json.status.success());
+    let ast_body: serde_json::Value = serde_json::from_slice(&ast_json.stdout).unwrap();
+    assert_eq!(ast_body["ok"], true);
+    assert_eq!(ast_body["ast"]["statements"].as_array().unwrap().len(), 2);
+
+    let ast_text = run(&["ast", "from events | limit 5"]);
+    assert!(ast_text.status.success());
+    let ast_text_body: serde_json::Value = serde_json::from_slice(&ast_text.stdout).unwrap();
+    assert_eq!(ast_text_body["statements"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn shell_fields_prints_sorted_fields_matching_cli_fields() {
+    let cli_fields = run(&["fields"]);
+    assert!(cli_fields.status.success());
+    let expected: Vec<String> = String::from_utf8_lossy(&cli_fields.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    let mut sorted = expected.clone();
+    sorted.sort();
+    assert_eq!(expected, sorted);
+    assert!(!expected.is_empty());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["shell", "loza://127.0.0.1:1/events"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        write!(stdin, "\\fields\n\\q\n").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("unknown shell command"),
+        "\\fields must be handled in shell, stderr: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let shell_lines: Vec<String> = stdout
+        .lines()
+        .map(|line| line.trim_start_matches("lql> ").to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(shell_lines, expected);
+}
+
 fn diagnostic_error_payload() -> String {
     serde_json::json!({
         "error": "invalid LQL query",

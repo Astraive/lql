@@ -4,6 +4,44 @@
   "description": "Machine-readable dialect-difference contract and auditable known-failure manifest for LQL conformance v1",
   "dialect_differences": [
     {
+      "id": "typeof_labels",
+      "summary": "typeof() normalizes engine-native type inspection (TYPEOF / toTypeName / pg_typeof) to canonical LQL type names (string, int, float, decimal, bool, timestamp, duration, array, json, object, unknown), falling back to lowercase engine-native names for unmapped types.",
+      "validation_mode": "per_engine_expected",
+      "per_engine_expected": {
+        "duckdb": {
+          "columns": ["t_str", "t_int"],
+          "rows": [["string", "int"]]
+        },
+        "clickhouse": {
+          "columns": ["t_str", "t_int"],
+          "rows": [["string", "int"]]
+        },
+        "postgresql": {
+          "columns": ["t_str", "t_int"],
+          "rows": [["string", "int"]]
+        }
+      }
+    },
+    {
+      "id": "integer_division",
+      "summary": "The `/` operator performs floating-point division across all three engines (DuckDB and ClickHouse natively; PostgreSQL casts the dividend to DOUBLE PRECISION), so 250 / 100 evaluates to 2.5 on all targets.",
+      "validation_mode": "per_engine_expected",
+      "per_engine_expected": {
+        "duckdb": {
+          "columns": ["ratio"],
+          "rows": [[2.5]]
+        },
+        "clickhouse": {
+          "columns": ["ratio"],
+          "rows": [[2.5]]
+        },
+        "postgresql": {
+          "columns": ["ratio"],
+          "rows": [[2.5]]
+        }
+      }
+    },
+    {
       "id": "null_sort_order",
       "summary": "Default NULL placement in ORDER BY ASC differs across engines when NULLS FIRST/LAST is unspecified: DuckDB/PostgreSQL place NULLs last in ASC, ClickHouse places NULLs last in ASC by default (configurable via nulls_direction).",
       "validation_mode": "unordered_rows_when_nullable_sort"
@@ -35,6 +73,13 @@
       "kind": "row_mismatch",
       "reason": "Schema::column_expr emits single-key JSON extraction for dotted raw paths: ClickHouse JSONExtractString(raw, 'error.code') instead of variadic JSONExtractString(raw, 'error', 'code'), and PostgreSQL raw::jsonb ->> 'error.code' instead of raw::jsonb #>> '{error,code}'.",
       "tracking_note": "Tracked separately from harness introduction; remove once Schema::column_expr splits dotted paths for ClickHouse and PostgreSQL."
+    },
+    {
+      "case_id": "escaping_like_underscore_non_wildcard",
+      "engines": ["postgresql"],
+      "kind": "row_mismatch",
+      "reason": "PostgreSQL startswith/endswith renders LIKE ($1 || '%') without escaping SQL LIKE wildcards ('%' and '_'), so literal '_' matches arbitrary characters.",
+      "tracking_note": "Tracked separately from harness introduction; remove once PostgreSQL renderer uses starts_with() or escapes LIKE wildcards."
     }
   ]
 }

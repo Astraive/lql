@@ -7,7 +7,7 @@ LQL is a small, typed-by-validation, Kusto-inspired query language that compiles
 - Crate: `lql`
 - Version: `0.5.1`
 - Library and Collector targets: DuckDB, ClickHouse, and PostgreSQL
-- Offline `lql` CLI targets: DuckDB (`compile`) and ClickHouse (`compile-ch`); PostgreSQL is supported via the Rust library and Collector-managed connections (`--database-connection`)
+- Offline `lql` CLI targets: DuckDB (`compile`, default), ClickHouse (`compile-ch` or `compile --target clickhouse`), and PostgreSQL (`compile --target postgres`)
 - Inputs: pipeline queries beginning with `from`
 
 ## Quick start
@@ -18,7 +18,7 @@ Example LQL query:
 from events | where level = "error" | summarize count() by service | sort count desc | limit 10
 ```
 
-Offline CLI commands (`compile` for DuckDB, `compile-ch` for ClickHouse, `check` for validation):
+Offline CLI commands (`compile` defaulting to DuckDB with optional `--target <duckdb|clickhouse|postgres>`, `compile-ch` for ClickHouse, `check` for validation):
 
 ```bash
 cargo run --bin lql -- compile 'from events | where level = "error" | summarize count() by service | sort count desc | limit 10'
@@ -72,9 +72,14 @@ The `lql` binary (`src/bin/lql.rs`) supports offline compilation, validation, JS
 
 | Subcommand | Usage | Description |
 | --- | --- | --- |
-| `compile` | `lql compile [--json] <query>` | Compile LQL to a DuckDB parameterized plan (reads stdin if `<query>` is omitted) |
+| `compile` | `lql compile [--target <duckdb\|clickhouse\|postgres>] [--json] <query>` | Compile LQL to a parameterized plan (defaults to DuckDB; reads stdin if `<query>` is omitted) |
 | `compile-ch` | `lql compile-ch [--json] <query>` | Compile LQL to a ClickHouse parameterized plan (reads stdin if `<query>` is omitted) |
-| `check` | `lql check [--json] <query>` | Parse and analyze LQL against default DuckDB options |
+| `check` | `lql check [--target <duckdb\|clickhouse\|postgres>] [--json] <query>` | Parse and analyze LQL against default target options |
+| `format` | `lql format [--check] [--json] [<query>]` | Format LQL canonically (or verify formatting with `--check`) |
+| `complete` | `lql complete [--position <offset>] [--target <target>] [--json] [<query>]` | Return context-aware completion items for a query and cursor offset |
+| `explain` | `lql explain [--target <target>] [--json] [<query>]` | Produce a redacted logical explain plan with target capability decisions |
+| `functions` | `lql functions [--json]` | List scalar function catalog metadata |
+| `ast` | `lql ast [--json] [<query>]` | Parse LQL and emit its serializable `Pipeline` AST |
 | `fields` | `lql fields [--json]` | List known fields from the default `loza-v1` schema |
 | `serve --stdio` | `lql serve --stdio` | Start the line-delimited JSON-RPC compiler service (`protocol_version = 1`, `language_version = "0.1"`) |
 | `query` | `lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value] [--limit N] [--format table\|json\|csv] [--json]` | Run a query against a Collector endpoint (reads stdin if `--query` is omitted) |
@@ -85,13 +90,20 @@ Additional connection flags for `query`, `connect`, and `shell`: `--endpoint`, `
 
 ## WASM exports
 
-When compiled for `wasm32-unknown-unknown` (`wasm-pack build . --target web --release`), `src/lib.rs` exports five `wasm_bindgen` functions for browser editor integration (never server authorization):
+When compiled for `wasm32-unknown-unknown` (`wasm-pack build . --target web --release`), `src/lib.rs` exports `wasm_bindgen` functions for browser editor integration (never server authorization):
 
 - `compile_to_duckdb(input: &str) -> Result<String, JsValue>` — returns DuckDB SQL with parameters inlined (trusted-tooling-only), or an error message string.
 - `compile_to_clickhouse(input: &str) -> Result<String, JsValue>` — returns ClickHouse SQL with parameters inlined (trusted-tooling-only), or an error message string.
 - `validate(input: &str) -> Result<String, JsValue>` — returns `"{}"` when valid, or a JSON array string of structured `Diagnostic` objects on failure.
-- `known_fields() -> String` — returns a JSON array string of known field names from the default `loza-v1` schema (fallback `"[]"`).
+- `known_fields() -> String` — returns a sorted JSON array string of known field names from the default `loza-v1` schema (fallback `"[]"`).
 - `language_catalog() -> String` — returns a pretty-printed JSON `LanguageCatalog` describing LQL keywords, operators, functions, and known fields (fallback `"{}"`).
+- `parse(input: &str) -> Result<String, JsValue>` — parses LQL and returns the serialized `Pipeline` AST JSON, or a JSON array string of `Diagnostic` objects on failure.
+- `ast(input: &str) -> Result<String, JsValue>` — alias for `parse(input)`.
+- `analyze(input: &str, target: Option<String>) -> Result<String, JsValue>` — analyzes LQL for the optional target (default `"duckdb"`) and returns the serialized `TypedPipeline` JSON, or diagnostics JSON on failure.
+- `format(input: &str) -> Result<String, JsValue>` — formats LQL canonically and returns `{ formatted, changed }` JSON, or diagnostics JSON on failure.
+- `complete(input: &str, position: usize, target: Option<String>, schema_json: Option<String>) -> Result<String, JsValue>` — returns context-aware `CompletionResult` JSON for the cursor byte offset, target, and optional schema document.
+- `explain(input: &str, target: Option<String>, parameters_json: Option<String>) -> Result<String, JsValue>` — returns a redacted logical `ExplainPlan` JSON for the target and optional parameter map, or diagnostics JSON on failure.
+- `functions() -> String` — returns a sorted JSON array string of `FunctionMetadata` entries from `FUNCTION_CATALOG` (fallback `"[]"`).
 
 PostgreSQL compilation is supported via the Rust library (`Target::PostgreSQL`, `render_query`, `compile_to_postgres`) and the JSON-RPC `compile` / `check` methods.
 

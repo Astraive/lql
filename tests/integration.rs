@@ -1019,6 +1019,98 @@ fn null_comparisons_use_sql_null_predicates() {
 }
 
 #[test]
+fn non_equality_null_literals_emit_sql_null_without_bind_parameters() {
+    let cases = [
+        (
+            "from events | project msg = coalesce(null, message)",
+            "COALESCE(NULL,",
+            0usize,
+        ),
+        (
+            "from events | project lowered = tolower(null)",
+            "LOWER(NULL)",
+            0usize,
+        ),
+        (
+            "from events | where service not in (\"auth\", null) | project event_id",
+            ", NULL)",
+            1usize,
+        ),
+        (
+            "from events | where status_code not in (2, null) | project event_id",
+            ", NULL)",
+            1usize,
+        ),
+        (
+            "from events | project x = if(level = \"error\", duration_ms, null)",
+            "ELSE NULL END",
+            1usize,
+        ),
+        (
+            "from events | extend x = null | project event_id, x",
+            "NULL AS",
+            0usize,
+        ),
+        (
+            "from events | where isempty(null) and not isnotempty(null) | project event_id",
+            "(NULL IS NULL OR NULL = '')",
+            0usize,
+        ),
+        ("from events | project t = typeof(null)", "(NULL)", 0usize),
+    ];
+
+    for target in Target::ALL {
+        for (query, expected_sql_fragment, expected_param_count) in &cases {
+            let plan = render_query(query, target)
+                .unwrap_or_else(|err| panic!("failed on {target:?} for `{query}`: {err}"));
+            assert!(
+                plan.sql.contains(expected_sql_fragment),
+                "expected `{expected_sql_fragment}` in SQL on {target:?} for `{query}`, got: {}",
+                plan.sql
+            );
+            assert_eq!(
+                plan.parameters.len(),
+                *expected_param_count,
+                "unexpected bind parameter count on {target:?} for `{query}`: {:?}",
+                plan.parameters
+            );
+        }
+
+        // Named parameter with `"type": "null"` lowers identically to SQL NULL.
+        let named_null = render_query_with_parameters(
+            "from events | project x = coalesce($p, service)",
+            target,
+            &serde_json::json!({
+                "p": {"type": "null", "value": null}
+            }),
+        )
+        .unwrap();
+        assert!(
+            named_null.sql.contains("COALESCE(NULL,"),
+            "expected COALESCE(NULL, ...) on {target:?}, got: {}",
+            named_null.sql
+        );
+        assert!(
+            named_null.parameters.is_empty(),
+            "expected zero bind parameters for named null parameter on {target:?}, got: {:?}",
+            named_null.parameters
+        );
+
+        // Non-null dynamic parameter must remain bound as a parameter.
+        let dynamic_param = render_query_with_parameters(
+            "from events | project x = $payload",
+            target,
+            &serde_json::json!({
+                "payload": {"type": "dynamic", "value": {"ok": true}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dynamic_param.parameters.len(), 1);
+        assert_eq!(dynamic_param.parameters[0].logical_type, ValueType::Dynamic);
+    }
+}
+
+#[test]
 fn duration_arithmetic_and_bucketing_use_native_intervals() {
     let duckdb = compile_to_duckdb(
         "from events | where timestamp >= now() - 24h | project bin(timestamp, 5m)",

@@ -1655,7 +1655,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT CASE WHEN LOWER(TYPEOF(q.\"service\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"service\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"service\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"service\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"service\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"service\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"service\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"service\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"service\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"service\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"service\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"service\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"service\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"service\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"service\")) = 'sqlnull' THEN 'unknown' ELSE LOWER(TYPEOF(q.\"service\")) END AS \"t_str\", CASE WHEN LOWER(TYPEOF(q.\"duration_ms\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"duration_ms\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"duration_ms\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"duration_ms\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"duration_ms\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"duration_ms\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"duration_ms\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"duration_ms\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"duration_ms\")) = 'sqlnull' THEN 'unknown' ELSE LOWER(TYPEOF(q.\"duration_ms\")) END AS \"t_int\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q",
+        "sql": "SELECT CASE WHEN LOWER(TYPEOF(q.\"service\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"service\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"service\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"service\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"service\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"service\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"service\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"service\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"service\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"service\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"service\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"service\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"service\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"service\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"service\")) IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE LOWER(TYPEOF(q.\"service\")) END AS \"t_str\", CASE WHEN LOWER(TYPEOF(q.\"duration_ms\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"duration_ms\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"duration_ms\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"duration_ms\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"duration_ms\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"duration_ms\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"duration_ms\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"duration_ms\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"duration_ms\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"duration_ms\")) IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE LOWER(TYPEOF(q.\"duration_ms\")) END AS \"t_int\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -3843,6 +3843,86 @@
         "language_version": "0.1"
       }
     },
+    "nulls_coalesce_literal_null": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT q.`event_id` AS `event_id`, COALESCE(NULL, q.`message`) AS `msg` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, JSONExtractString(`loza_events`.`raw`, 'message') AS `message` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "msg",
+            "field_type": "unknown",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"message\") AS \"msg\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", json_extract_string(\"events\".\"raw\", '$.message') AS \"message\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "msg",
+            "field_type": "unknown",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"message\") AS \"msg\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "msg",
+            "field_type": "unknown",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
     "nulls_count_star_vs_count_col": {
       "clickhouse": {
         "status": "compiled",
@@ -3973,6 +4053,190 @@
         "language_version": "0.1"
       }
     },
+    "nulls_extend_literal_null": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT q.`event_id` AS `event_id`, q.`x` AS `x` FROM (SELECT q.`event_id` AS `event_id`, NULL AS `x` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "x",
+            "field_type": "unknown",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"x\" AS \"x\" FROM (SELECT q.\"event_id\" AS \"event_id\", NULL AS \"x\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "x",
+            "field_type": "unknown",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"x\" AS \"x\" FROM (SELECT q.\"event_id\" AS \"event_id\", NULL AS \"x\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "x",
+            "field_type": "unknown",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "nulls_if_else_literal_null": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id`, CASE WHEN (q.`level` = {p0:String}) THEN q.`duration_ms` ELSE NULL END AS `err_dur` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id`, `loza_events`.`level` AS `level` FROM `loza_events`) AS q WHERE q.`event_id` IN ({p1:String}, {p2:String})) AS q) AS q ORDER BY q.`event_id` ASC",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "error"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-02"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "err_dur",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", CASE WHEN (q.\"level\" = ?) THEN q.\"duration_ms\" ELSE NULL END AS \"err_dur\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"level\" AS \"level\" FROM \"events\") AS q WHERE q.\"event_id\" IN (?, ?)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "error"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-02"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "err_dur",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", CASE WHEN (q.\"level\" = $1) THEN q.\"duration_ms\" ELSE NULL END AS \"err_dur\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"level\" AS \"level\" FROM \"events\") AS q WHERE q.\"event_id\" IN ($2, $3)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "error"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-02"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "err_dur",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
     "nulls_isempty_and_isnotempty": {
       "clickhouse": {
         "status": "compiled",
@@ -4014,6 +4278,148 @@
             "name": "event_id",
             "field_type": "string",
             "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "nulls_isempty_literal_null": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT q.`event_id` AS `event_id` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (((q.`event_id` = {p0:String}) AND (NULL IS NULL OR NULL = '')) AND NOT ((NULL IS NOT NULL AND NULL != '')))) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (((q.\"event_id\" = ?) AND (NULL IS NULL OR NULL = '')) AND NOT ((NULL IS NOT NULL AND NULL != '')))) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (((q.\"event_id\" = $1) AND (NULL IS NULL OR NULL = '')) AND NOT ((NULL IS NOT NULL AND NULL != '')))) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "nulls_named_param_null": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT q.`event_id` AS `event_id`, COALESCE(NULL, q.`service`) AS `fallback` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "fallback",
+            "field_type": "unknown",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"service\") AS \"fallback\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "fallback",
+            "field_type": "unknown",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"service\") AS \"fallback\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "fallback",
+            "field_type": "unknown",
+            "nullable": true,
             "origin": "project"
           }
         ],
@@ -4079,6 +4485,130 @@
             "name": "incident_id",
             "field_type": "string",
             "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "nulls_not_in_int_with_null": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`status_code` AS `status_code` FROM `loza_events`) AS q WHERE (q.`status_code` NOT IN ({p0:Int64}, NULL) AND NULL)) AS q) AS q ORDER BY q.`event_id` ASC",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE q.\"status_code\" NOT IN (?, NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE q.\"status_code\" NOT IN ($1, NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "nulls_not_in_string_with_null": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`service` NOT IN ({p0:String}, NULL) AND NULL)) AS q) AS q ORDER BY q.`event_id` ASC",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "auth"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE q.\"service\" NOT IN (?, NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "auth"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE q.\"service\" NOT IN ($1, NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "auth"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -4182,6 +4712,166 @@
           {
             "name": "duration_ms",
             "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "nulls_tolower_literal_null": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT q.`event_id` AS `event_id`, LOWER(NULL) AS `lowered` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "lowered",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", LOWER(NULL) AS \"lowered\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "lowered",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", LOWER(NULL) AS \"lowered\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "lowered",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "nulls_typeof_literal_null": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT q.`event_id` AS `event_id`, CASE WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'array(%' THEN 'array' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'bool' THEN 'bool' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('float32', 'float64') THEN 'float' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'decimal%' THEN 'decimal' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('string', 'uuid') OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'fixedstring%' THEN 'string' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'datetime%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('date', 'date32') THEN 'timestamp' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'interval%' THEN 'duration' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'json' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'object%' THEN 'json' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'map(%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'tuple(%' THEN 'object' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'nothing' THEN 'unknown' ELSE lower(replaceRegexpOne(replaceRegexpOne(toTypeName(NULL), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) END AS `t` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "t",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", CASE WHEN LOWER(TYPEOF(NULL)) LIKE '%[]' OR LOWER(TYPEOF(NULL)) LIKE 'array%' OR LOWER(TYPEOF(NULL)) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(NULL)) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(NULL)) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(NULL)) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(NULL)) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(NULL)) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(NULL)) LIKE 'timestamp%' OR LOWER(TYPEOF(NULL)) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(NULL)) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(NULL)) = 'json' THEN 'json' WHEN LOWER(TYPEOF(NULL)) LIKE 'struct%' OR LOWER(TYPEOF(NULL)) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(NULL)) IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE LOWER(TYPEOF(NULL)) END AS \"t\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "t",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", CASE WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(NULL) AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(NULL) AS TEXT)) END AS \"t\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "t",
+            "field_type": "string",
             "nullable": true,
             "origin": "project"
           }

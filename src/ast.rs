@@ -182,6 +182,12 @@ pub enum Expr {
     Wildcard,
 }
 
+impl Expr {
+    pub(crate) fn is_wildcard(&self) -> bool {
+        matches!(self, Expr::Wildcard) || matches!(self, Expr::Column(name) if name == "*")
+    }
+}
+
 impl Drop for Expr {
     fn drop(&mut self) {
         fn push_children(expr: &mut Expr, stack: &mut Vec<Expr>) {

@@ -38,6 +38,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             source,
             mut columns,
             mut physical_columns,
+            filtered,
         } => {
             if let RequiredColumns::Subset(req) = required {
                 columns.retain(|column| req.contains(&column.name));
@@ -47,6 +48,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                 source,
                 columns,
                 physical_columns,
+                filtered,
             }
         }
         RelationNode::Filter {
@@ -564,6 +566,7 @@ mod tests {
                                 expression: None,
                             },
                         ],
+                        filtered: false,
                     }),
                     expressions: vec![TypedExpr {
                         expr: Expr::Column("service".to_string()),

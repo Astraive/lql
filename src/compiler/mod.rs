@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 pub enum Target {
     DuckDB,
     ClickHouse,
+    #[serde(alias = "postgres")]
     PostgreSQL,
 }
 impl Target {
@@ -25,6 +26,16 @@ impl Target {
             Self::DuckDB => "duckdb",
             Self::ClickHouse => "clickhouse",
             Self::PostgreSQL => "postgresql",
+        }
+    }
+
+    /// Parse a target dialect name (`duckdb`, `clickhouse`, `postgres`, `postgresql`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "duckdb" => Ok(Self::DuckDB),
+            "clickhouse" => Ok(Self::ClickHouse),
+            "postgres" | "postgresql" => Ok(Self::PostgreSQL),
+            _ => Err(format!("unsupported target '{value}'")),
         }
     }
 }
@@ -154,6 +165,7 @@ fn render_relation(
             source,
             columns,
             physical_columns,
+            filtered: _,
         } => {
             let table = quote_identifier(source, ctx.target);
             if columns.is_empty() {
@@ -502,7 +514,11 @@ fn render_expr(
         } else {
             SqlFragment::literal(format!("{}.{}", alias, quote_identifier(name, ctx.target)))
         }),
-        Expr::Parameter(_) => Ok(bind(ctx, ValueType::Dynamic, Value::Null)),
+        Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL103",
+            format!("missing parameter '${name}'"),
+            Some(expr.span),
+        ))),
         Expr::Literal(lit) => Ok(render_literal(lit, &expr.field_type, ctx)),
         Expr::Wildcard => Ok(SqlFragment::literal("*")),
         Expr::UnaryOp { op, expr: inner } => {
@@ -1517,6 +1533,7 @@ mod tests {
                             storage: "column".to_string(),
                             expression: None,
                         }],
+                        filtered: false,
                     }),
                     name: alias.to_string(),
                     expr: TypedExpr {
@@ -1564,6 +1581,7 @@ mod tests {
                     storage: "raw".to_string(),
                     expression: None,
                 }],
+                filtered: false,
             },
             output_schema: columns,
             language_version: "0.1".to_string(),
@@ -1589,6 +1607,145 @@ mod tests {
             .expect_err("out-of-bounds bind index should return a diagnostic bundle");
         assert_eq!(bundle.diagnostics.len(), 1);
         assert_eq!(bundle.diagnostics[0].code, "LQL203");
+    }
+
+    #[test]
+    fn loza_v1_scan_and_extend_do_not_inject_synthetic_ts_column() {
+        for target in Target::ALL {
+            let mut options = match target {
+                Target::DuckDB => crate::ir::AnalysisOptions::duckdb(),
+                Target::ClickHouse => crate::ir::AnalysisOptions::clickhouse(),
+                Target::PostgreSQL => crate::ir::AnalysisOptions::postgres(),
+            };
+            options.schema = crate::schema::Schema::loza_v1(target);
+
+            let scan_pipeline = crate::parse("from events | limit 5").unwrap();
+            let scan_typed = crate::ir::analyze(&scan_pipeline, &options).unwrap();
+            let scan_sql = render(&scan_typed, target).unwrap().sql;
+            let quoted_ts = quote_identifier("ts", target);
+            let quoted_timestamp = quote_identifier("timestamp", target);
+            let quoted_raw = quote_identifier("raw", target);
+
+            assert!(
+                !scan_typed.output_schema.iter().any(|c| c.name == "ts"),
+                "{target:?}: unexpected ts in output_schema"
+            );
+            assert!(
+                !scan_sql.contains(&format!("AS {quoted_ts}")),
+                "{target:?}: unexpected synthetic ts in scan SQL: {scan_sql}"
+            );
+            assert!(
+                scan_sql.contains(&format!("AS {quoted_timestamp}")),
+                "{target:?}: expected timestamp in scan SQL: {scan_sql}"
+            );
+            assert!(
+                !scan_sql.contains(&format!("AS {quoted_raw}")),
+                "{target:?}: unexpected synthetic raw in scan SQL: {scan_sql}"
+            );
+
+            let extend_pipeline =
+                crate::parse("from events | extend slow = duration_ms > 100 | where slow = true")
+                    .unwrap();
+            let extend_typed = crate::ir::analyze(&extend_pipeline, &options).unwrap();
+            let extend_sql = render(&extend_typed, target).unwrap().sql;
+
+            assert!(
+                !extend_typed.output_schema.iter().any(|c| c.name == "ts"),
+                "{target:?}: unexpected ts in extend output_schema"
+            );
+            assert!(
+                !extend_sql.contains(&format!("q.{quoted_ts}")),
+                "{target:?}: unexpected q.ts in extend SQL: {extend_sql}"
+            );
+            assert!(
+                !extend_sql.contains(&format!("AS {quoted_ts}")),
+                "{target:?}: unexpected AS ts in extend SQL: {extend_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn projection_only_document_omits_ts_and_raw_columns() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events_rows",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "svc_name", "storage": "projection" }
+                        },
+                        {
+                            "name": "duration_ms",
+                            "field_type": "float",
+                            "physical": { "column": "duration_ms", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+
+        let pipeline =
+            crate::parse("from events | extend slow = duration_ms > 100 | where slow = true")
+                .unwrap();
+        let typed = crate::ir::analyze(&pipeline, &options).unwrap();
+        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+
+        assert!(!typed
+            .output_schema
+            .iter()
+            .any(|c| c.name == "ts" || c.name == "raw"));
+        assert!(!sql.contains("\"ts\""), "unexpected ts in SQL: {sql}");
+        assert!(!sql.contains("\"raw\""), "unexpected raw in SQL: {sql}");
+        assert!(
+            sql.contains("\"events_rows\".\"svc_name\" AS \"service\""),
+            "expected renamed projection in SQL: {sql}"
+        );
+    }
+
+    #[test]
+    fn custom_document_declaring_ts_preserves_ts_as_normal_column() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "custom_events",
+                    "fields": [
+                        {
+                            "name": "ts",
+                            "field_type": "timestamp",
+                            "physical": { "column": "event_ts", "storage": "projection" }
+                        },
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+
+        let pipeline =
+            crate::parse("from events | extend tag = service | project ts, tag").unwrap();
+        let typed = crate::ir::analyze(&pipeline, &options).unwrap();
+        let sql = render(&typed, Target::DuckDB).unwrap().sql;
+
+        assert!(typed.output_schema.iter().any(|c| c.name == "ts"));
+        assert!(
+            sql.contains("\"custom_events\".\"event_ts\" AS \"ts\""),
+            "expected explicit ts mapping in SQL: {sql}"
+        );
+        assert!(
+            !sql.contains("\"raw\""),
+            "projection-only custom schema should not inject raw: {sql}"
+        );
     }
 
     #[test]

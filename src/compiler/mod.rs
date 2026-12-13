@@ -714,7 +714,14 @@ fn render_expr(
                     out.push_str(" END");
                     out
                 }
-                "ago" => SqlFragment::wrap("NOW() - ", next_arg(), ""),
+                "ago" => match ctx.target {
+                    Target::DuckDB => {
+                        SqlFragment::wrap("CAST(NOW() AS TIMESTAMP) - ", next_arg(), "")
+                    }
+                    Target::ClickHouse | Target::PostgreSQL => {
+                        SqlFragment::wrap("NOW() - ", next_arg(), "")
+                    }
+                },
                 "tolower" => SqlFragment::wrap("LOWER(", next_arg(), ")"),
                 "toupper" => SqlFragment::wrap("UPPER(", next_arg(), ")"),
                 "strlen" => SqlFragment::wrap("LENGTH(", next_arg(), ")"),
@@ -1464,5 +1471,47 @@ mod tests {
             .expect_err("out-of-bounds bind index should return a diagnostic bundle");
         assert_eq!(bundle.diagnostics.len(), 1);
         assert_eq!(bundle.diagnostics[0].code, "LQL203");
+    }
+
+    #[test]
+    fn duckdb_ago_uses_timestamp_arithmetic_without_icu() {
+        let duckdb = crate::render_query("from events | where timestamp > ago(5m)", Target::DuckDB)
+            .expect("duckdb ago query");
+        assert!(
+            duckdb
+                .sql
+                .contains("CAST(NOW() AS TIMESTAMP) - (? * INTERVAL '1 minute')"),
+            "unexpected DuckDB ago() SQL: {}",
+            duckdb.sql
+        );
+        assert!(
+            !duckdb.sql.contains("NOW() -"),
+            "DuckDB ago() must not subtract an interval from TIMESTAMPTZ NOW(): {}",
+            duckdb.sql
+        );
+
+        let postgres = crate::render_query(
+            "from events | where timestamp > ago(5m)",
+            Target::PostgreSQL,
+        )
+        .expect("postgres ago query");
+        assert!(
+            postgres.sql.contains("NOW() - ($1 * INTERVAL '1 minute')"),
+            "unexpected PostgreSQL ago() SQL: {}",
+            postgres.sql
+        );
+
+        let clickhouse = crate::render_query(
+            "from events | where timestamp > ago(5m)",
+            Target::ClickHouse,
+        )
+        .expect("clickhouse ago query");
+        assert!(
+            clickhouse
+                .sql
+                .contains("NOW() - toIntervalMinute({p0:Int64})"),
+            "unexpected ClickHouse ago() SQL: {}",
+            clickhouse.sql
+        );
     }
 }

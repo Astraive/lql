@@ -25,7 +25,7 @@ This contract documents:
 
 ## 2. Parameter Binding Protocol
 
-All LQL literals and bound `$name` parameters are emitted as ordered bind parameters in `CompiledQuery.parameters` rather than string-interpolated SQL:
+All non-null LQL literals and bound `$name` parameters are emitted as ordered bind parameters in `CompiledQuery.parameters` rather than string-interpolated SQL. `null` literals and `"type": "null"` named parameters compile directly to SQL `NULL` without adding a bind parameter:
 
 | Target | Placeholder Syntax | Native Binding Mechanism |
 | --- | --- | --- |

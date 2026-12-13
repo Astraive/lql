@@ -135,13 +135,46 @@ Same parameters as `compile`: `query`, `target`, `parameters`, `scope`, `schema`
 
 ### `complete`
 
-Returns known field names from `lql::known_fields()`:
+Returns context-aware completion items for a query and cursor UTF-8 byte offset, delegating to `lql::complete`.
 
-```json
-{
-  "items": ["attrs", "duration_ms", "event", "event_id", "level", "service", "..."]
-}
-```
+**Parameters (`CompleteParams`):**
+
+- `query` (`string`, optional, default `""`)
+- `position` (`integer`, optional, default `query.len()`)
+- `target` (`string`, optional, default `"duckdb"`)
+- `schema` (`object | null`, optional, default `Schema::default_for(target)`)
+
+**Result:** Serialized `CompletionResult` (`{ "items": [ ... ] }`).
+
+### `format`
+
+Formats an LQL query canonically via `lql::format`.
+
+**Parameters:** `{ "query": "<lql>" }`
+
+**Result:** `{ "formatted": "...", "changed": true|false }`, or `format_failed` with `diagnostics`.
+
+### `explain`
+
+Produces a redacted logical explain plan via `lql::explain_with_parameters`.
+
+**Parameters:** `{ "query": "<lql>", "target"?: "duckdb"|"clickhouse"|"postgresql", "parameters"?: { ... }, "schema"?: { ... }, "policy"?: { ... } }`
+
+**Result:** `{ "plan": { ... } }`, or `explain_failed` with `diagnostics`.
+
+### `functions`
+
+Returns sorted scalar function catalog metadata from `lql::functions()`.
+
+**Result:** `{ "functions": [ ... ] }`.
+
+### `ast`
+
+Parses an LQL query and returns its serializable `Pipeline` AST via `lql::ast`.
+
+**Parameters:** `{ "query": "<lql>" }`
+
+**Result:** `{ "ast": { "statements": [ ... ] } }`, or `ast_failed` with `diagnostics`.
 
 ## 3. JSON-RPC Error Codes
 
@@ -157,10 +190,13 @@ Returns known field names from `lql::known_fields()`:
 | `invalid_schema` | `schema` document failed `v1` validation |
 | `compile_failed` | Parse, analysis, policy, or render failure (`diagnostics` populated) |
 | `check_failed` | Parse or analysis failure (`diagnostics` populated) |
+| `format_failed` | Parse failure during canonical formatting (`diagnostics` populated) |
+| `explain_failed` | Parse, analysis, or policy failure during explain (`diagnostics` populated) |
+| `ast_failed` | Parse failure during AST generation (`diagnostics` populated) |
 
 ## 4. WASM Exports
 
-When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports eight `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`):
+When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), with `compile`, `check`, `compile_to_*`, `validate`, and `known_fields` serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`):
 
 | Export | Signature | Success Return | Error Return (`JsValue`) |
 | --- | --- | --- | --- |
@@ -171,4 +207,11 @@ When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target w
 | `compile_to_postgres` | `(input: &str) -> Result<String, JsValue>` | PostgreSQL SQL string (parameters inlined; trusted-tooling-only) | Structured JS array of `Diagnostic` objects |
 | `validate` | `(input: &str) -> Result<JsValue, JsValue>` | Structured `CheckResult` JS object | Structured JS array of `Diagnostic` objects |
 | `known_fields` | `() -> JsValue` | JS array of known field names from `Schema::default_for(Target::DuckDB)` | N/A |
-| `language_catalog` | `() -> String` | Structured LQL language catalog JSON string (`language_catalog_json()`) | N/A |
+| `language_catalog` | `() -> String` | Pretty-printed JSON `LanguageCatalog` string from `language_catalog_json()` (fallback `"{}"`) | N/A |
+| `parse` | `(input: &str) -> Result<String, JsValue>` | JSON string of serialized `Pipeline` AST | JSON array string of `Diagnostic` objects |
+| `ast` | `(input: &str) -> Result<String, JsValue>` | JSON string of serialized `Pipeline` AST (alias for `parse`) | JSON array string of `Diagnostic` objects |
+| `analyze` | `(input: &str, target: Option<String>) -> Result<String, JsValue>` | JSON string of serialized `TypedPipeline` for the target | JSON array string of `Diagnostic` objects |
+| `format` | `(input: &str) -> Result<String, JsValue>` | JSON string of `FormatResult` (`{ formatted, changed }`) | JSON array string of `Diagnostic` objects |
+| `complete` | `(input: &str, position: usize, target: Option<String>, schema_json: Option<String>) -> Result<String, JsValue>` | JSON string of `CompletionResult` | JSON array string of `Diagnostic` objects |
+| `explain` | `(input: &str, target: Option<String>, parameters_json: Option<String>) -> Result<String, JsValue>` | JSON string of redacted `ExplainPlan` | JSON array string of `Diagnostic` objects |
+| `functions` | `() -> String` | Sorted JSON array string of `FunctionMetadata` entries (fallback `"[]"`) | N/A |

@@ -42,22 +42,19 @@ Every intentional difference below is declared in `conformance/v1/dialect-contra
 ### 3.1 `typeof_labels` — `typeof(expr)` Type Names
 
 - **Rendering:**
-  - DuckDB: normalized `CASE` over `LOWER(TYPEOF(expr))`
-  - ClickHouse: normalized `CASE` over `toTypeName(expr)` (stripping `LowCardinality`/`Nullable`)
-  - PostgreSQL: normalized `CASE` over `LOWER(CAST(pg_typeof(expr) AS TEXT))`
-- **Behavior:** Each engine normalizes its native type label to canonical LQL type names (`string`, `int`, `float`, `bool`, `timestamp`, etc.).
-- **Harness Rule:** `per_engine_expected` — asserts canonical normalized type strings per engine (`["string", "int"]`).
+  - DuckDB: `CASE` mapping over `LOWER(TYPEOF(expr))`
+  - ClickHouse: `CASE` mapping over `lower(replaceRegexpOne(replaceRegexpOne(toTypeName(expr), '^LowCardinality\\((.*)\\)$', '\\1'), '^Nullable\\((.*)\\)$', '\\1'))`
+  - PostgreSQL: `CASE` mapping over `LOWER(CAST(pg_typeof(expr) AS TEXT))`
+- **Behavior:** Standard LQL types are normalized across all three engines to canonical LQL type names (`string`, `int`, `float`, `decimal`, `bool`, `timestamp`, `duration`, `array`, `json`, `object`, `unknown`), falling back to the lowercase engine-native type name for unmapped types.
+- **Harness Rule:** `per_engine_expected` — asserts canonical normalized type strings (`string`, `int`) across all three engines.
 
 ### 3.2 `integer_division` — `/` on Integer Operands
 
-- **Rendering:**
-  - DuckDB: `left / right`
-  - ClickHouse: `left / right`
-  - PostgreSQL: `CAST(left AS DOUBLE PRECISION) / right`
+- **Rendering:** `left / right` on DuckDB and ClickHouse; `CAST(left AS DOUBLE PRECISION) / right` on PostgreSQL.
 - **Behavior:**
   - DuckDB: floating-point division (`250 / 100` -> `2.5`)
   - ClickHouse: floating-point division (`250 / 100` -> `2.5`)
-  - PostgreSQL: floating-point division via `DOUBLE PRECISION` cast (`250 / 100` -> `2.5`)
+  - PostgreSQL: floating-point division (`250 / 100` -> `2.5`)
 - **Harness Rule:** `per_engine_expected` — asserts `2.5` on DuckDB, ClickHouse, and PostgreSQL.
 
 ### 3.3 `null_sort_order` — Default `NULL` Placement in `sort`

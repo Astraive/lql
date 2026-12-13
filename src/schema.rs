@@ -39,9 +39,16 @@ pub struct Schema {
     sensitivity: HashSet<String>,
     physical_columns: HashMap<String, (String, String)>,
     inject_synthetic_columns: bool,
+    raw_decrypt_function: Option<String>,
 }
 
 impl Schema {
+    /// Optional DuckDB scalar function used to decrypt raw JSON payloads before
+    /// extracting fields.
+    pub fn raw_decrypt_function(&self) -> Option<&str> {
+        self.raw_decrypt_function.as_deref()
+    }
+
     /// Whether `schema_columns` should inject legacy synthetic `ts`/`raw` columns.
     pub fn inject_synthetic_columns(&self) -> bool {
         self.inject_synthetic_columns
@@ -129,6 +136,7 @@ impl Schema {
             raw_column: "raw".to_string(),
             ts_column: "timestamp".to_string(),
             inject_synthetic_columns: true,
+            raw_decrypt_function: None,
         }
     }
 
@@ -156,6 +164,22 @@ impl Schema {
                 "source '{source}' has an unsafe physical table name"
             ));
         }
+        let raw_decrypt_function = match source_document.get("raw_decrypt_function") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => {
+                if !is_valid_ident(name) || !is_safe_schema_name(name) {
+                    return Err(format!(
+                        "source '{source}' has an invalid raw_decrypt_function '{name}'"
+                    ));
+                }
+                Some(name.to_string())
+            }
+            Some(_) => {
+                return Err(format!(
+                    "source '{source}' raw_decrypt_function must be a string"
+                ));
+            }
+        };
         let fields = source_document
             .get("fields")
             .and_then(Value::as_array)
@@ -252,10 +276,28 @@ impl Schema {
                 },
             );
         }
-        let ts_column = if columns.contains_key("ts") {
-            "ts".to_string()
-        } else {
-            String::new()
+        let ts_column = match source_document.get("ts_column") {
+            Some(Value::Null) | None => {
+                if columns.contains_key("ts") {
+                    "ts".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            Some(value) => {
+                let ts_col = value
+                    .as_str()
+                    .ok_or_else(|| format!("source '{source}' ts_column must be a string"))?;
+                if !is_valid_ident(ts_col) {
+                    return Err(format!(
+                        "source '{source}' has an invalid ts_column '{ts_col}'"
+                    ));
+                }
+                if !is_safe_schema_name(ts_col) {
+                    return Err(format!("source '{source}' has an unsafe ts_column name"));
+                }
+                ts_col.to_string()
+            }
         };
         Ok(Self {
             source: source.to_string(),
@@ -267,6 +309,7 @@ impl Schema {
             sensitivity,
             physical_columns,
             inject_synthetic_columns: false,
+            raw_decrypt_function,
         })
     }
 
@@ -358,7 +401,7 @@ impl Schema {
             return quote_identifier(column, target);
         }
         let column = quote_identifier(column, target);
-        raw_json_extract_expr(&column, field, target)
+        raw_json_extract_expr(&column, field, target, self.raw_decrypt_function.as_deref())
     }
 
     /// Get the table-qualified SQL expression for a field. Qualifying the
@@ -376,7 +419,12 @@ impl Schema {
         if storage == "projection" {
             return qualified;
         }
-        raw_json_extract_expr(&qualified, field, target)
+        raw_json_extract_expr(
+            &qualified,
+            field,
+            target,
+            self.raw_decrypt_function.as_deref(),
+        )
     }
 
     /// Return all known field names for autocomplete/validation.
@@ -385,17 +433,28 @@ impl Schema {
     }
 }
 
-fn raw_json_extract_expr(column: &str, field: &str, target: crate::compiler::Target) -> String {
+fn raw_json_extract_expr(
+    column: &str,
+    field: &str,
+    target: crate::compiler::Target,
+    raw_decrypt_function: Option<&str>,
+) -> String {
     use crate::compiler::Target;
     let escaped_segments: Vec<String> = field
         .split('.')
         .map(|segment| escape_string_literal(segment, target))
         .collect();
     match target {
-        Target::DuckDB => format!(
-            "json_extract_string({column}, '$.{}')",
-            escaped_segments.join(".")
-        ),
+        Target::DuckDB => {
+            let raw_expr = match raw_decrypt_function {
+                Some(decrypt_fn) => format!("{decrypt_fn}({column})"),
+                None => column.to_string(),
+            };
+            format!(
+                "json_extract_string({raw_expr}, '$.{}')",
+                escaped_segments.join(".")
+            )
+        }
         Target::ClickHouse => {
             let args = escaped_segments
                 .iter()
@@ -743,6 +802,7 @@ mod revisioned_document_tests {
         let schema = Schema::from_document(&document, "audit").expect("schema document");
         assert_eq!(schema.source, "audit");
         assert_eq!(schema.table, "audit_rows");
+        assert_eq!(schema.ts_column, "");
         assert_eq!(
             schema.column_expr("message", crate::compiler::Target::DuckDB),
             "json_extract_string(\"payload\", '$.message')"
@@ -793,6 +853,139 @@ mod revisioned_document_tests {
         assert!(schema.is_sensitive("http.client_ip"));
         assert!(!schema.is_sensitive("http_status"));
         assert!(!Schema::default_for(crate::compiler::Target::DuckDB).has_sensitive_fields());
+    }
+
+    #[test]
+    fn from_document_resolves_explicit_and_fallback_ts_column() {
+        let with_timestamp = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [{
+                        "name": "timestamp",
+                        "field_type": "timestamp",
+                        "physical": {
+                            "column": "timestamp",
+                            "storage": "projection"
+                        }
+                    }]
+                }
+            }
+        });
+        let schema = Schema::from_document(&with_timestamp, "events").expect("timestamp fallback");
+        assert_eq!(schema.ts_column, "");
+
+        let with_explicit_ts = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "ts_column": "occurred_at",
+                    "fields": [{
+                        "name": "timestamp",
+                        "field_type": "timestamp",
+                        "physical": {
+                            "column": "occurred_at",
+                            "storage": "projection"
+                        }
+                    }]
+                }
+            }
+        });
+        let schema =
+            Schema::from_document(&with_explicit_ts, "events").expect("explicit ts_column");
+        assert_eq!(schema.ts_column, "occurred_at");
+
+        let invalid_ts = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "ts_column": "ts; DROP TABLE events",
+                    "fields": [{
+                        "name": "message",
+                        "field_type": "string",
+                        "physical": {
+                            "column": "raw",
+                            "storage": "raw"
+                        }
+                    }]
+                }
+            }
+        });
+        assert!(Schema::from_document(&invalid_ts, "events").is_err());
+
+        let non_string_ts = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "ts_column": 123,
+                    "fields": [{
+                        "name": "message",
+                        "field_type": "string",
+                        "physical": {
+                            "column": "raw",
+                            "storage": "raw"
+                        }
+                    }]
+                }
+            }
+        });
+        assert!(Schema::from_document(&non_string_ts, "events").is_err());
+    }
+
+    #[test]
+    fn compiled_sql_omits_synthetic_ts_when_timestamp_field_exists() {
+        let document = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "ts_column": "timestamp",
+                    "fields": [
+                        {
+                            "name": "timestamp",
+                            "field_type": "timestamp",
+                            "physical": { "column": "timestamp", "storage": "projection" }
+                        },
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        },
+                        {
+                            "name": "message",
+                            "field_type": "string",
+                            "physical": { "column": "raw", "storage": "raw" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&document, "events").expect("schema");
+        let compiled = crate::render_query_with_options(
+            "from events | take 5",
+            crate::compiler::Target::DuckDB,
+            &json!({}),
+            &json!({}),
+            schema,
+            crate::QueryPolicy::default(),
+        )
+        .expect("compiled query");
+        assert!(
+            !compiled.sql.contains(r#"."ts""#),
+            "compiled SQL unexpectedly projected missing ts column: {}",
+            compiled.sql
+        );
+        assert!(
+            compiled
+                .sql
+                .contains(r#""events"."timestamp" AS "timestamp""#),
+            "compiled SQL should project timestamp column: {}",
+            compiled.sql
+        );
     }
 
     fn document_with_names(name: &str, column: &str, table: &str) -> serde_json::Value {
@@ -982,6 +1175,114 @@ mod sql_injection_regression_tests {
             schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),
             "(\"events\".\"raw\"::jsonb ->> 'message')"
         );
+    }
+
+    #[test]
+    fn raw_decrypt_function_wraps_duckdb_raw_expressions_only() {
+        let document = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "raw_decrypt_function": "loza_decrypt_raw",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": { "column": "service", "storage": "projection" }
+                        },
+                        {
+                            "name": "message",
+                            "field_type": "string",
+                            "physical": { "column": "raw", "storage": "raw" }
+                        },
+                        {
+                            "name": "error.type",
+                            "field_type": "string",
+                            "physical": { "column": "raw", "storage": "raw" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&document, "events").expect("valid decrypt schema");
+        assert_eq!(schema.raw_decrypt_function(), Some("loza_decrypt_raw"));
+        assert_eq!(
+            schema.column_expr("service", crate::compiler::Target::DuckDB),
+            "\"service\""
+        );
+        assert_eq!(
+            schema.qualified_column_expr("service", crate::compiler::Target::DuckDB),
+            "\"events\".\"service\""
+        );
+        assert_eq!(
+            schema.column_expr("message", crate::compiler::Target::DuckDB),
+            "json_extract_string(loza_decrypt_raw(\"raw\"), '$.message')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("error.type", crate::compiler::Target::DuckDB),
+            "json_extract_string(loza_decrypt_raw(\"events\".\"raw\"), '$.error.type')"
+        );
+        // Non-DuckDB targets remain unchanged.
+        assert_eq!(
+            schema.column_expr("message", crate::compiler::Target::ClickHouse),
+            "JSONExtractString(`raw`, 'message')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),
+            "(\"events\".\"raw\"::jsonb ->> 'message')"
+        );
+    }
+
+    #[test]
+    fn invalid_raw_decrypt_function_is_rejected() {
+        for payload in [
+            "",
+            "1bad",
+            "fn()",
+            "fn; DROP TABLE events",
+            "fn' OR 1=1 --",
+            "schema.fn",
+            "fn name",
+        ] {
+            let document = json!({
+                "schema_version": "v1",
+                "sources": {
+                    "events": {
+                        "physical": "events",
+                        "raw_decrypt_function": payload,
+                        "fields": [{
+                            "name": "message",
+                            "field_type": "string",
+                            "physical": { "column": "raw", "storage": "raw" }
+                        }]
+                    }
+                }
+            });
+            let err = Schema::from_document(&document, "events").unwrap_err();
+            assert!(
+                err.contains("invalid raw_decrypt_function"),
+                "payload {payload:?} -> {err}"
+            );
+        }
+
+        let non_string = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "raw_decrypt_function": 42,
+                    "fields": [{
+                        "name": "message",
+                        "field_type": "string",
+                        "physical": { "column": "raw", "storage": "raw" }
+                    }]
+                }
+            }
+        });
+        assert!(Schema::from_document(&non_string, "events")
+            .unwrap_err()
+            .contains("must be a string"));
     }
 
     #[test]

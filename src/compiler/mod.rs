@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 pub enum Target {
     DuckDB,
     ClickHouse,
+    #[serde(alias = "postgres")]
     PostgreSQL,
 }
 impl Target {
@@ -25,6 +26,16 @@ impl Target {
             Self::DuckDB => "duckdb",
             Self::ClickHouse => "clickhouse",
             Self::PostgreSQL => "postgresql",
+        }
+    }
+
+    /// Parse a target dialect name (`duckdb`, `clickhouse`, `postgres`, `postgresql`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "duckdb" => Ok(Self::DuckDB),
+            "clickhouse" => Ok(Self::ClickHouse),
+            "postgres" | "postgresql" => Ok(Self::PostgreSQL),
+            _ => Err(format!("unsupported target '{value}'")),
         }
     }
 }
@@ -178,7 +189,14 @@ fn render_relation(
                                     Some(Span::empty(0)),
                                 ))
                             })?;
-                            SqlFragment::literal(expression)
+                            if ctx.target == Target::DuckDB {
+                                let raw_col = quote_identifier(&mapping.physical, ctx.target);
+                                SqlFragment::literal(format!(
+                                    "CASE WHEN json_valid({table}.{raw_col}) THEN {expression} END"
+                                ))
+                            } else {
+                                SqlFragment::literal(expression)
+                            }
                         }
                         Some(mapping) => SqlFragment::literal(format!(
                             "{}.{}",
@@ -502,7 +520,11 @@ fn render_expr(
         } else {
             SqlFragment::literal(format!("{}.{}", alias, quote_identifier(name, ctx.target)))
         }),
-        Expr::Parameter(_) => Ok(bind(ctx, ValueType::Dynamic, Value::Null)),
+        Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL103",
+            format!("missing parameter '${name}'"),
+            Some(expr.span),
+        ))),
         Expr::Literal(lit) => Ok(render_literal(lit, &expr.field_type, ctx)),
         Expr::Wildcard => Ok(SqlFragment::literal("*")),
         Expr::UnaryOp { op, expr: inner } => {
@@ -652,14 +674,21 @@ fn render_expr(
             values,
             negated,
         } => {
+            let has_null_literal = values.iter().any(is_null_expr);
             let mut out = render_expr(&typed_child(value), ctx, alias)?;
-            let values = values
+            let rendered_values = values
                 .iter()
                 .map(|v| render_expr(&typed_child(v), ctx, alias))
                 .collect::<Result<Vec<_>, _>>()?;
             out.push_str(if *negated { " NOT IN (" } else { " IN (" });
-            out.push_joined(&values, ", ");
+            out.push_joined(&rendered_values, ", ");
             out.push_str(")");
+            // ClickHouse's default `transform_null_in = 0` treats NULL in an IN/NOT IN
+            // tuple as non-matching instead of applying SQL three-valued logic.
+            if ctx.target == Target::ClickHouse && has_null_literal {
+                let suffix = if *negated { " AND NULL)" } else { " OR NULL)" };
+                out = SqlFragment::wrap("(", out, suffix);
+            }
             Ok(out)
         }
         Expr::Between {
@@ -809,7 +838,10 @@ fn render_expr(
                     out.push_str(")");
                     out
                 }
-                "now" => SqlFragment::literal("NOW()"),
+                "now" => match ctx.target {
+                    Target::DuckDB => SqlFragment::literal("CAST(NOW() AS TIMESTAMP)"),
+                    _ => SqlFragment::literal("NOW()"),
+                },
                 "isempty" => {
                     let value = next_arg();
                     let mut out = SqlFragment::literal("(");
@@ -938,7 +970,7 @@ fn render_typeof(expr: &SqlFragment, target: Target) -> SqlFragment {
                  WHEN {t} = 'interval' THEN 'duration' \
                  WHEN {t} = 'json' THEN 'json' \
                  WHEN {t} LIKE 'struct%' OR {t} LIKE 'map%' THEN 'object' \
-                 WHEN {t} = 'sqlnull' THEN 'unknown' \
+                 WHEN {t} IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' \
                  ELSE {t} END",
                 &t,
             )
@@ -1035,6 +1067,9 @@ fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> Sql
     if let Literal::Duration(duration) = lit {
         return render_duration(duration, ctx);
     }
+    if matches!(lit, Literal::Null) {
+        return SqlFragment::literal("NULL");
+    }
     let (value, inferred) = match lit {
         Literal::String(s) => (json!(s), ValueType::String),
         Literal::Timestamp(s) => (json!(s), ValueType::Timestamp),
@@ -1042,8 +1077,7 @@ fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> Sql
         Literal::Integer(n) => (json!(n), ValueType::Int),
         Literal::Float(n) => (json!(n), ValueType::Float),
         Literal::Bool(b) => (json!(b), ValueType::Bool),
-        Literal::Null => (Value::Null, ValueType::Unknown),
-        Literal::Duration(_) => unreachable!("duration handled above"),
+        Literal::Null | Literal::Duration(_) => unreachable!("null and duration handled above"),
     };
     bind(
         ctx,
@@ -1301,7 +1335,9 @@ mod tests {
         let optimized = crate::optimize::optimize(&typed);
         let sql = render(&optimized, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.message') AS \"message\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\""
+        ));
         assert!(!sql.contains("\"events\".\"ts\""));
         assert!(!sql.contains("'$.attrs'"));
     }
@@ -1330,7 +1366,9 @@ mod tests {
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.raw') AS \"raw\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.raw') END AS \"raw\""
+        ));
     }
 
     #[test]

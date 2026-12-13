@@ -148,11 +148,11 @@ impl Corpus {
         match schema_ref.kind.as_str() {
             "bundled_loza_v1" => {
                 // Match the 17-column projected DDL seeded by the differential
-                // harness drivers (DuckDB/PostgreSQL `events`, ClickHouse
+                // harness drivers (DuckDB `events`, ClickHouse/PostgreSQL
                 // `loza_events`) while still exercising raw JSON extraction for
                 // non-projected and nested dotted fields.
                 let mut schema = Schema::loza_v1(Target::DuckDB);
-                if target == Target::ClickHouse {
+                if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
                     schema.table = "loza_events".to_string();
                 }
                 Ok(schema)

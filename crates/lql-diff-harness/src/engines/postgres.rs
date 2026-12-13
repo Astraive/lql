@@ -68,8 +68,8 @@ impl EngineDriver for PostgresDriver {
         self.client
             .batch_execute(
                 r#"
-                DROP TABLE IF EXISTS events;
-                CREATE TABLE events (
+                DROP TABLE IF EXISTS loza_events;
+                CREATE TABLE loza_events (
                     event_id TEXT NOT NULL,
                     event_name TEXT NOT NULL,
                     timestamp TIMESTAMP NOT NULL,
@@ -98,7 +98,7 @@ impl EngineDriver for PostgresDriver {
             .client
             .prepare(
                 r#"
-                INSERT INTO events (
+                INSERT INTO loza_events (
                     event_id, event_name, timestamp, ts, service, level, outcome,
                     duration_ms, region, host, http_method, http_path,
                     http_status, status_code, incident_id, request_id,

@@ -12,7 +12,7 @@ All scalar function names are matched case-insensitively during validation and S
 | Function | Arity | Return Type | DuckDB SQL | ClickHouse SQL | PostgreSQL SQL |
 | --- | --- | --- | --- | --- | --- |
 | `ago` | Exact(1) | `timestamp` | `NOW() - <d>` | `NOW() - <d>` | `NOW() - <d>` |
-| `bin` | Exact(2) | `Arg(0)` | `time_bucket(<interval>, <ts>, TIMESTAMP '1970-01-01 00:00:00')` / `(FLOOR((<x>) / (<size>)) * (<size>))` | `toDateTime64(toStartOfInterval(<ts>, <interval>, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')` / `(FLOOR((<x>) / (<size>)) * (<size>))` | `date_bin(<interval>, <ts>, TIMESTAMP 'epoch')` / `(FLOOR(CAST((<x>) AS DOUBLE PRECISION) / (<size>)) * (<size>))` |
+| `bin` | Exact(2) | `Arg(0)` | `time_bucket(<interval>, <ts>, TIMESTAMP '1970-01-01 00:00:00')` / `(FLOOR((<x>) / (<size>)) * (<size>))` | `fromUnixTimestamp64Milli(toInt64(floor(toUnixTimestamp64Milli(toDateTime64(<ts>, 3, 'UTC')) / <bucket_ms>)) * <bucket_ms>, 'UTC')` / `(FLOOR((<x>) / (<size>)) * (<size>))` | `date_bin(<interval>, <ts>, TIMESTAMP 'epoch')` / `(FLOOR(CAST((<x>) AS DOUBLE PRECISION) / (<size>)) * (<size>))` |
 | `now` | Exact(0) | `timestamp` | `NOW()` | `NOW()` | `NOW()` |
 | `coalesce` | AtLeast(1) | `Arg(0)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` |
 | `if` | Exact(3) | `Arg(1)` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` |

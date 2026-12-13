@@ -518,7 +518,7 @@ fn clickhouse_grouping_uses_expressions_not_ordinals() {
     assert!(
         timeseries
             .sql
-            .contains("GROUP BY toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalMinute("),
+            .contains("GROUP BY fromUnixTimestamp64Milli(toInt64(floor(toUnixTimestamp64Milli(toDateTime64(q.`timestamp`, 3, 'UTC')) / "),
         "{}",
         timeseries.sql
     );
@@ -592,8 +592,8 @@ fn clickhouse_string_literals_escape_standalone_backslashes() {
 #[test]
 fn clickhouse_timeseries() {
     let sql = compile_to_clickhouse("from events | timeseries 1h").unwrap();
-    assert!(sql.contains("toStartOfInterval"));
-    assert!(sql.contains("toIntervalHour(1)"));
+    assert!(sql.contains("fromUnixTimestamp64Milli"));
+    assert!(sql.contains("3600000"));
 }
 
 #[test]
@@ -808,7 +808,7 @@ fn string_and_array_builtins_compile_for_both_targets() {
     let duckdb_bin = compile_to_duckdb("from events | project bin(timestamp, 1h)").unwrap();
     assert!(duckdb_bin.contains("time_bucket("));
     let clickhouse_bin = compile_to_clickhouse("from events | project bin(timestamp, 1h)").unwrap();
-    assert!(clickhouse_bin.contains("toStartOfInterval("));
+    assert!(clickhouse_bin.contains("fromUnixTimestamp64Milli("));
 }
 
 #[test]
@@ -1042,8 +1042,8 @@ fn duration_arithmetic_and_bucketing_use_native_intervals() {
     )
     .unwrap();
     assert!(clickhouse.contains("NOW() - toIntervalHour(24)"));
-    assert!(clickhouse.contains("toStartOfInterval"));
-    assert!(clickhouse.contains("toIntervalMinute(5)"));
+    assert!(clickhouse.contains("fromUnixTimestamp64Milli"));
+    assert!(clickhouse.contains("300000"));
 }
 
 #[test]
@@ -1877,14 +1877,14 @@ fn aggregate_bin_group_expression_is_aliased_across_dialects() {
     let clickhouse = render_query(query, Target::ClickHouse).unwrap();
     assert!(
         clickhouse.sql.contains(
-            "SELECT toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC') AS `bin`, COUNT(*) AS `cnt`"
+            "SELECT fromUnixTimestamp64Milli(toInt64(floor(toUnixTimestamp64Milli(toDateTime64(q.`timestamp`, 3, 'UTC')) / {p0:Int64})) * {p1:Int64}, 'UTC') AS `bin`, COUNT(*) AS `cnt`"
         ),
         "ClickHouse: {}",
         clickhouse.sql
     );
     assert!(
         clickhouse.sql.contains(
-            "GROUP BY toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalMinute({p1:Int64}), toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')"
+            "GROUP BY fromUnixTimestamp64Milli(toInt64(floor(toUnixTimestamp64Milli(toDateTime64(q.`timestamp`, 3, 'UTC')) / {p2:Int64})) * {p3:Int64}, 'UTC')"
         ),
         "ClickHouse: {}",
         clickhouse.sql
@@ -1911,9 +1911,11 @@ fn aggregate_bin_group_expression_is_aliased_across_dialects() {
         "ClickHouse: {}",
         clickhouse.sql
     );
-    assert_eq!(clickhouse.parameters.len(), 2);
-    assert_eq!(clickhouse.parameters[0].value, serde_json::json!(5));
-    assert_eq!(clickhouse.parameters[1].value, serde_json::json!(5));
+    assert_eq!(clickhouse.parameters.len(), 4);
+    assert_eq!(clickhouse.parameters[0].value, serde_json::json!(300_000));
+    assert_eq!(clickhouse.parameters[1].value, serde_json::json!(300_000));
+    assert_eq!(clickhouse.parameters[2].value, serde_json::json!(300_000));
+    assert_eq!(clickhouse.parameters[3].value, serde_json::json!(300_000));
 }
 
 #[test]
@@ -1997,7 +1999,14 @@ fn utc_epoch_bucketing_and_week_normalization_across_targets() {
             "1w must lower identically to 7d on {target:?}"
         );
         assert_eq!(week_bin.parameters, day7_bin.parameters);
-        assert_eq!(week_bin.parameters[0].value, serde_json::json!(7));
+        match target {
+            Target::ClickHouse => {
+                assert_eq!(week_bin.parameters[0].value, serde_json::json!(604_800_000));
+            }
+            Target::DuckDB | Target::PostgreSQL => {
+                assert_eq!(week_bin.parameters[0].value, serde_json::json!(7));
+            }
+        }
         assert_eq!(week_bin.output_schema[0].field_type, ValueType::Timestamp);
 
         let ts_5h = render_query("from events | timeseries 5h", target).unwrap();
@@ -2015,17 +2024,11 @@ fn utc_epoch_bucketing_and_week_normalization_across_targets() {
                 assert!(
                     ts_5h
                         .sql
-                        .contains("toDateTime64(toStartOfInterval(q.`timestamp`, toIntervalHour("),
+                        .contains("fromUnixTimestamp64Milli(toInt64(floor(toUnixTimestamp64Milli(toDateTime64(q.`timestamp`, 3, 'UTC')) / "),
                     "{}",
                     ts_5h.sql
                 );
-                assert!(
-                    ts_5h
-                        .sql
-                        .contains("toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')"),
-                    "{}",
-                    ts_5h.sql
-                );
+                assert_eq!(ts_5h.parameters[0].value, serde_json::json!(18_000_000));
                 assert!(!ts_5h.sql.contains("toIntervalWeek"), "{}", week_bin.sql);
             }
             Target::PostgreSQL => {
@@ -2054,6 +2057,7 @@ fn numeric_bin_infers_type_lowers_portably_and_rejects_invalid_calls() {
         assert!(
             !int_bin.sql.contains("time_bucket")
                 && !int_bin.sql.contains("toStartOfInterval")
+                && !int_bin.sql.contains("fromUnixTimestamp64Milli")
                 && !int_bin.sql.contains("date_bin"),
             "{target:?}: {}",
             int_bin.sql

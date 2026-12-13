@@ -376,10 +376,15 @@ fn render_relation(
             input, interval, ..
         } => {
             let inner = render_relation(input, ctx)?;
-            let duration = render_duration(interval, ctx);
             let ts_col =
                 SqlFragment::literal(format!("q.{}", quote_identifier("timestamp", ctx.target)));
-            let bucket = render_timestamp_bin(ts_col, duration, ctx.target);
+            let bucket = match ctx.target {
+                Target::ClickHouse => render_clickhouse_timestamp_bin(ts_col, interval, ctx),
+                Target::DuckDB | Target::PostgreSQL => {
+                    let duration = render_duration(interval, ctx);
+                    render_timestamp_bin(ts_col, duration, ctx.target)
+                }
+            };
             let mut sql = SqlFragment::literal("SELECT ");
             sql.push_fragment_ref(&bucket);
             sql.push_str(" AS ");
@@ -692,6 +697,17 @@ fn render_expr(
                     error.to_string(),
                     Some(expr.span),
                 )));
+            }
+            if lower == "bin" && ctx.target == Target::ClickHouse {
+                let is_timestamp_bin = expr.field_type == ValueType::Timestamp
+                    || (expr.field_type == ValueType::Unknown
+                        && args.get(1).is_some_and(is_duration_expr));
+                if is_timestamp_bin {
+                    if let Some(duration) = args.get(1).and_then(extract_duration) {
+                        let a0 = render_expr(&typed_child(&args[0]), ctx, alias)?;
+                        return Ok(render_clickhouse_timestamp_bin(a0, duration, ctx));
+                    }
+                }
             }
             let values = args
                 .iter()
@@ -1033,12 +1049,50 @@ fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> Sql
     )
 }
 
-fn is_duration_expr(expr: &Expr) -> bool {
+fn extract_duration(expr: &Expr) -> Option<&crate::ast::Duration> {
     match expr {
-        Expr::Literal(Literal::Duration(_)) => true,
-        Expr::Alias { expr, .. } => is_duration_expr(expr),
-        _ => false,
+        Expr::Literal(Literal::Duration(duration)) => Some(duration),
+        Expr::Alias { expr, .. } => extract_duration(expr),
+        _ => None,
     }
+}
+
+fn is_duration_expr(expr: &Expr) -> bool {
+    extract_duration(expr).is_some()
+}
+
+fn duration_to_millis(duration: &crate::ast::Duration) -> u64 {
+    let multiplier = match duration.unit {
+        crate::ast::DurationUnit::Milliseconds => 1,
+        crate::ast::DurationUnit::Seconds => 1_000,
+        crate::ast::DurationUnit::Minutes => 60_000,
+        crate::ast::DurationUnit::Hours => 3_600_000,
+        crate::ast::DurationUnit::Days => 86_400_000,
+        crate::ast::DurationUnit::Weeks => 7 * 86_400_000,
+    };
+    duration.value.saturating_mul(multiplier)
+}
+
+fn render_clickhouse_timestamp_bin(
+    ts: SqlFragment,
+    duration: &crate::ast::Duration,
+    ctx: &mut RenderContext,
+) -> SqlFragment {
+    let bucket_ms = bind(
+        ctx,
+        ValueType::Duration,
+        json!(duration_to_millis(duration)),
+    );
+    let mut out = SqlFragment::literal(
+        "fromUnixTimestamp64Milli(toInt64(floor(toUnixTimestamp64Milli(toDateTime64(",
+    );
+    out.push_fragment(ts);
+    out.push_str(", 3, 'UTC')) / ");
+    out.push_fragment_ref(&bucket_ms);
+    out.push_str(")) * ");
+    out.push_fragment(bucket_ms);
+    out.push_str(", 'UTC')");
+    out
 }
 
 fn render_timestamp_bin(ts: SqlFragment, duration: SqlFragment, target: Target) -> SqlFragment {
@@ -1056,7 +1110,7 @@ fn render_timestamp_bin(ts: SqlFragment, duration: SqlFragment, target: Target) 
             out.push_fragment(ts);
             out.push_str(", ");
             out.push_fragment(duration);
-            out.push_str(", toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')");
+            out.push_str(", 'UTC'), 3, 'UTC')");
             out
         }
         Target::PostgreSQL => {

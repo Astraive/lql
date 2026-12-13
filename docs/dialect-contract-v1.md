@@ -40,7 +40,7 @@ All LQL literals and bound `$name` parameters are emitted as ordered bind parame
 All temporal bucketing (`timeseries` and timestamp `bin(ts, duration)`) is aligned to the **UTC Unix epoch** (`1970-01-01T00:00:00Z`) across all three engines:
 
 - **DuckDB:** `time_bucket(<interval>, <ts>, TIMESTAMP '1970-01-01 00:00:00')`
-- **ClickHouse:** `toDateTime64(toStartOfInterval(<ts>, <interval>, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')), 3, 'UTC')`
+- **ClickHouse:** `fromUnixTimestamp64Milli(toInt64(floor(toUnixTimestamp64Milli(toDateTime64(<ts>, 3, 'UTC')) / <bucket_ms>)) * <bucket_ms>, 'UTC')`
 - **PostgreSQL:** `date_bin(<interval>, <ts>, TIMESTAMP 'epoch')`
 
 Additional cross-engine guarantees:

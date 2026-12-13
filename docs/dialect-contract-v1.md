@@ -59,7 +59,7 @@ Every intentional difference below is declared in `conformance/v1/dialect-contra
 - **Behavior:** PostgreSQL returns `NUMERIC` for `AVG(bigint)` and `SUM(bigint)`, whereas DuckDB and ClickHouse return `DOUBLE`/`Float64` or `Int64`/`UInt64`.
 - **Harness Normalization:** Numeric values are compared semantically within each case's declared `float_tolerance` (default `1e-6`), while compiled `CompiledQuery.output_schema` types are locked per target in `conformance/v1/golden_plans.json`.
 
-> **Normalized previously divergent behaviors:** `typeof(expr)` is lowered to canonical LQL type names (`"string"`, `"int"`, `"float"`, etc.) across DuckDB, ClickHouse, and PostgreSQL, and integer `/` division casts the PostgreSQL dividend to `DOUBLE PRECISION` so all three targets produce floating-point results (`250 / 100` -> `2.5`).
+> **Note:** `typeof(expr)` (canonical LQL type labels) and `/` on integer operands (floating-point division across DuckDB, ClickHouse, and PostgreSQL) are normalized at SQL lowering time and verified for cross-engine parity.
 
 ---
 

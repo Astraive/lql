@@ -359,8 +359,8 @@ impl Engine for PostgresEngine {
     fn reset_and_load(&mut self, events: &[WideEvent]) -> Result<(), String> {
         self.client
             .batch_execute(
-                "DROP TABLE IF EXISTS events;
-                 CREATE TABLE events (
+                "DROP TABLE IF EXISTS loza_events;
+                 CREATE TABLE loza_events (
                      event_id TEXT NOT NULL,
                      timestamp TIMESTAMP NOT NULL,
                      ts BIGINT NOT NULL,
@@ -387,7 +387,7 @@ impl Engine for PostgresEngine {
         let mut writer = self
             .client
             .copy_in(
-                "COPY events (
+                "COPY loza_events (
                     event_id, timestamp, ts, service, event_name, level, outcome,
                     duration_ms, status_code, http_status, http_method, http_path,
                     host, region, request_id, trace_id, span_id, incident_id, raw
@@ -444,7 +444,7 @@ impl Engine for PostgresEngine {
             .finish()
             .map_err(|e| format!("postgres copy_in finish: {e}"))?;
         self.client
-            .batch_execute("ANALYZE events;")
+            .batch_execute("ANALYZE loza_events;")
             .map_err(|e| format!("postgres analyze: {e}"))?;
         Ok(())
     }

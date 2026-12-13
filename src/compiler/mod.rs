@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 pub enum Target {
     DuckDB,
     ClickHouse,
+    #[serde(alias = "postgres")]
     PostgreSQL,
 }
 impl Target {
@@ -25,6 +26,16 @@ impl Target {
             Self::DuckDB => "duckdb",
             Self::ClickHouse => "clickhouse",
             Self::PostgreSQL => "postgresql",
+        }
+    }
+
+    /// Parse a target dialect name (`duckdb`, `clickhouse`, `postgres`, `postgresql`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "duckdb" => Ok(Self::DuckDB),
+            "clickhouse" => Ok(Self::ClickHouse),
+            "postgres" | "postgresql" => Ok(Self::PostgreSQL),
+            _ => Err(format!("unsupported target '{value}'")),
         }
     }
 }
@@ -502,7 +513,11 @@ fn render_expr(
         } else {
             SqlFragment::literal(format!("{}.{}", alias, quote_identifier(name, ctx.target)))
         }),
-        Expr::Parameter(_) => Ok(bind(ctx, ValueType::Dynamic, Value::Null)),
+        Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL103",
+            format!("missing parameter '${name}'"),
+            Some(expr.span),
+        ))),
         Expr::Literal(lit) => Ok(render_literal(lit, &expr.field_type, ctx)),
         Expr::Wildcard => Ok(SqlFragment::literal("*")),
         Expr::UnaryOp { op, expr: inner } => {

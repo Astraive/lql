@@ -1,6 +1,7 @@
 use crate::ast::{Duration, DurationUnit, Expr};
 use crate::error::LqlError;
 use crate::ir::ValueType;
+use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Compute the timestamp for `ago(duration)` — current time minus the duration.
@@ -328,6 +329,47 @@ pub static FUNCTION_CATALOG: &[FunctionSignature] = &[
         nullability: NullabilityRule::AnyArg,
     },
 ];
+
+/// Serializable catalog entry describing a built-in scalar function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionMetadata {
+    pub name: String,
+    pub arity: String,
+    pub min_args: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_args: Option<usize>,
+    pub return_type: String,
+}
+
+/// Convert a single [`FunctionSignature`] into serializable [`FunctionMetadata`].
+pub fn signature_metadata(signature: &FunctionSignature) -> FunctionMetadata {
+    let (arity, min_args, max_args) = match signature.arity {
+        Arity::Exact(n) => (format!("{n}"), n, Some(n)),
+        Arity::Range(min, max) => (format!("{min}..={max}"), min, Some(max)),
+        Arity::AtLeast(min) => (format!("{min}+"), min, None),
+    };
+    let return_type = match &signature.returns {
+        ReturnType::Fixed(vt) => format!("{vt:?}").to_ascii_lowercase(),
+        ReturnType::Arg(idx) => format!("arg({idx})"),
+        ReturnType::CommonFrom(idx) => format!("common({idx}..)"),
+    };
+    FunctionMetadata {
+        name: signature.name.to_string(),
+        arity,
+        min_args,
+        max_args,
+        return_type,
+    }
+}
+
+/// Return structured metadata for every function in [`FUNCTION_CATALOG`],
+/// sorted deterministically by function name.
+pub fn catalog_metadata() -> Vec<FunctionMetadata> {
+    let mut entries: Vec<FunctionMetadata> =
+        FUNCTION_CATALOG.iter().map(signature_metadata).collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
 
 /// Look up a built-in's signature by (case-insensitive) name.
 pub fn function_signature(name: &str) -> Option<&'static FunctionSignature> {

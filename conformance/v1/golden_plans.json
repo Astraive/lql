@@ -48,7 +48,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(DISTINCT q.\"event\") AS \"distinct_events\" FROM (SELECT \"events\".\"event_name\" AS \"event\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(DISTINCT q.\"event\") AS \"distinct_events\" FROM (SELECT \"loza_events\".\"event_name\" AS \"event\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
         "parameters": [],
         "output_schema": [
           {
@@ -123,7 +123,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT (array_agg(q.\"event_id\"))[1] AS \"f\", (array_agg(q.\"event_id\"))[array_length(array_agg(q.\"event_id\"), 1)] AS \"l\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"service\" = $1)) AS q",
+        "sql": "SELECT (array_agg(q.\"event_id\"))[1] AS \"f\", (array_agg(q.\"event_id\"))[array_length(array_agg(q.\"event_id\"), 1)] AS \"l\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"service\" = $1)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -205,7 +205,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"cnt\", SUM(q.\"duration_ms\") AS \"total_ms\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"cnt\", SUM(q.\"duration_ms\") AS \"total_ms\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
         "parameters": [],
         "output_schema": [
           {
@@ -274,7 +274,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT percentile_cont($1) WITHIN GROUP (ORDER BY q.\"duration_ms\") AS \"med\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q",
+        "sql": "SELECT percentile_cont($1) WITHIN GROUP (ORDER BY q.\"duration_ms\") AS \"med\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q",
         "parameters": [
           {
             "logical_type": "float",
@@ -356,7 +356,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT percentile_cont($1) WITHIN GROUP (ORDER BY q.\"duration_ms\") AS \"p95_ms\", percentile_cont($2) WITHIN GROUP (ORDER BY q.\"duration_ms\") AS \"p99_ms\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q",
+        "sql": "SELECT percentile_cont($1) WITHIN GROUP (ORDER BY q.\"duration_ms\") AS \"p95_ms\", percentile_cont($2) WITHIN GROUP (ORDER BY q.\"duration_ms\") AS \"p99_ms\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q",
         "parameters": [
           {
             "logical_type": "float",
@@ -428,7 +428,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT percentile_cont($1) WITHIN GROUP (ORDER BY q.\"duration_ms\") AS \"q75\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q",
+        "sql": "SELECT percentile_cont($1) WITHIN GROUP (ORDER BY q.\"duration_ms\") AS \"q75\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q",
         "parameters": [
           {
             "logical_type": "float",
@@ -516,7 +516,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT SUM(q.\"duration_ms\") AS \"s\", MIN(q.\"duration_ms\") AS \"mn\", MAX(q.\"duration_ms\") AS \"mx\", AVG(q.\"duration_ms\") AS \"av\" FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\" FROM \"events\") AS q",
+        "sql": "SELECT SUM(q.\"duration_ms\") AS \"s\", MIN(q.\"duration_ms\") AS \"mn\", MAX(q.\"duration_ms\") AS \"mx\", AVG(q.\"duration_ms\") AS \"av\" FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\" FROM \"loza_events\") AS q",
         "parameters": [],
         "output_schema": [
           {
@@ -647,7 +647,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT (q.\"duration_ms\" + ($1 * $2)) AS \"a\", ((q.\"duration_ms\" + $3) * $4) AS \"b\", -(q.\"duration_ms\") AS \"c\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $5)) AS q",
+        "sql": "SELECT (q.\"duration_ms\" + ($1 * $2)) AS \"a\", ((q.\"duration_ms\" + $3) * $4) AS \"b\", -(q.\"duration_ms\") AS \"c\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $5)) AS q",
         "parameters": [
           {
             "logical_type": "int",
@@ -745,7 +745,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT (CAST(CAST(q.\"duration_ms\" AS DOUBLE PRECISION) AS DOUBLE PRECISION) / $1) AS \"sec\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $2)) AS q",
+        "sql": "SELECT (CAST(CAST(q.\"duration_ms\" AS DOUBLE PRECISION) AS DOUBLE PRECISION) / $1) AS \"sec\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $2)) AS q",
         "parameters": [
           {
             "logical_type": "float",
@@ -819,7 +819,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT (CAST(q.\"duration_ms\" AS DOUBLE PRECISION) / $1) AS \"ratio\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $2)) AS q",
+        "sql": "SELECT (CAST(q.\"duration_ms\" AS DOUBLE PRECISION) / $1) AS \"ratio\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $2)) AS q",
         "parameters": [
           {
             "logical_type": "int",
@@ -929,7 +929,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", CASE WHEN (q.\"duration_ms\" > $1) THEN $2 ELSE $3 END AS \"bucket\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE q.\"event_id\" IN ($4, $5)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", CASE WHEN (q.\"duration_ms\" > $1) THEN $2 ELSE $3 END AS \"bucket\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($4, $5)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "int",
@@ -1121,7 +1121,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT ABS(-($1)) AS \"a\", ROUND($2) AS \"r\", FLOOR($3) AS \"fl\", CEIL($4) AS \"ce\", SQRT($5) AS \"sq\", LN($6) AS \"lg\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $7)) AS q",
+        "sql": "SELECT ABS(-($1)) AS \"a\", ROUND($2) AS \"r\", FLOOR($3) AS \"fl\", CEIL($4) AS \"ce\", SQRT($5) AS \"sq\", LN($6) AS \"lg\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $7)) AS q",
         "parameters": [
           {
             "logical_type": "int",
@@ -1249,7 +1249,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT CARDINALITY(string_to_array(q.\"message\", $1)) AS \"parts\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"events\") AS q WHERE (q.\"event_id\" = $2)) AS q",
+        "sql": "SELECT CARDINALITY(string_to_array(q.\"message\", $1)) AS \"parts\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $2)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -1351,7 +1351,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT LOWER(q.\"service\") AS \"lo\", UPPER(q.\"service\") AS \"up\", TRIM(q.\"message\") AS \"tr\", LENGTH(q.\"service\") AS \"ln\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "sql": "SELECT LOWER(q.\"service\") AS \"lo\", UPPER(q.\"service\") AS \"up\", TRIM(q.\"message\") AS \"tr\", LENGTH(q.\"service\") AS \"ln\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -1475,7 +1475,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT SUBSTRING(q.\"service\", $1, $2) AS \"sub\", REPLACE(q.\"event\", $3, $4) AS \"rep\" FROM (SELECT * FROM (SELECT \"events\".\"event_name\" AS \"event\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"event_id\" = $5)) AS q",
+        "sql": "SELECT SUBSTRING(q.\"service\", $1, $2) AS \"sub\", REPLACE(q.\"event\", $3, $4) AS \"rep\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_name\" AS \"event\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $5)) AS q",
         "parameters": [
           {
             "logical_type": "int",
@@ -1591,7 +1591,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT CAST(q.\"status_code\" AS TEXT) AS \"s\", CAST($1 AS BIGINT) AS \"i\", CAST(q.\"duration_ms\" AS DOUBLE PRECISION) AS \"f\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE (q.\"event_id\" = $2)) AS q",
+        "sql": "SELECT CAST(q.\"status_code\" AS TEXT) AS \"s\", CAST($1 AS BIGINT) AS \"i\", CAST(q.\"duration_ms\" AS DOUBLE PRECISION) AS \"f\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"status_code\" AS \"status_code\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $2)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -1681,7 +1681,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT CASE WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) END AS \"t_str\", CASE WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) END AS \"t_int\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "sql": "SELECT CASE WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"service\") AS TEXT)) END AS \"t_str\", CASE WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"duration_ms\") AS TEXT)) END AS \"t_int\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -1829,7 +1829,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"events\") AS q WHERE (POSITION($1 IN q.\"message\") > 0)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"loza_events\") AS q WHERE (POSITION($1 IN q.\"message\") > 0)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -1891,7 +1891,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (starts_with(q.\"service\", $1))) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (starts_with(q.\"service\", $1))) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -1953,7 +1953,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"events\") AS q WHERE (starts_with(TRIM(q.\"message\"), $1))) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"loza_events\") AS q WHERE (starts_with(TRIM(q.\"message\"), $1))) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -2015,7 +2015,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"events\") AS q WHERE (POSITION($1 IN q.\"message\") > 0)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"loza_events\") AS q WHERE (POSITION($1 IN q.\"message\") > 0)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -2077,7 +2077,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"service\" = $1)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"service\" = $1)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -2151,7 +2151,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"message\" AS \"message\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"events\") AS q WHERE (POSITION($1 IN q.\"message\") > 0)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"message\" AS \"message\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"loza_events\") AS q WHERE (POSITION($1 IN q.\"message\") > 0)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -2235,7 +2235,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"level\" AS \"level\", \"events\".\"outcome\" AS \"outcome\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (((q.\"service\" = $1) AND (q.\"level\" = $2)) OR (q.\"outcome\" = $3))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"level\" AS \"level\", \"loza_events\".\"outcome\" AS \"outcome\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (((q.\"service\" = $1) AND (q.\"level\" = $2)) OR (q.\"outcome\" = $3))) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -2325,7 +2325,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"duration_ms\" >= $1 AND q.\"duration_ms\" <= $2)) AS q) AS q ORDER BY q.\"duration_ms\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" >= $1 AND q.\"duration_ms\" <= $2)) AS q) AS q ORDER BY q.\"duration_ms\" ASC",
         "parameters": [
           {
             "logical_type": "int",
@@ -2409,7 +2409,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"event\" AS \"event\" FROM (SELECT * FROM (SELECT \"events\".\"event_name\" AS \"event\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (POSITION($1 IN q.\"event\") > 0)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"event\" AS \"event\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_name\" AS \"event\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (POSITION($1 IN q.\"event\") > 0)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -2489,7 +2489,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"event\" AS \"event\" FROM (SELECT * FROM (SELECT \"events\".\"event_name\" AS \"event\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event\" LIKE ('%' || REPLACE(REPLACE(REPLACE($1, '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!')) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"event\" AS \"event\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_name\" AS \"event\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event\" LIKE ('%' || REPLACE(REPLACE(REPLACE($1, '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!')) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -2585,7 +2585,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"status_code\" AS \"status_code\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE q.\"status_code\" IN ($1, $2, $3)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"status_code\" AS \"status_code\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"status_code\" AS \"status_code\" FROM \"loza_events\") AS q WHERE q.\"status_code\" IN ($1, $2, $3)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "int",
@@ -2681,7 +2681,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE ((q.\"duration_ms\" IS NOT NULL) AND NOT (q.\"duration_ms\" >= $1 AND q.\"duration_ms\" <= $2))) AS q) AS q ORDER BY q.\"duration_ms\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE ((q.\"duration_ms\" IS NOT NULL) AND NOT (q.\"duration_ms\" >= $1 AND q.\"duration_ms\" <= $2))) AS q) AS q ORDER BY q.\"duration_ms\" ASC",
         "parameters": [
           {
             "logical_type": "int",
@@ -2781,7 +2781,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE q.\"service\" NOT IN ($1, $2, $3)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE q.\"service\" NOT IN ($1, $2, $3)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -2877,7 +2877,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE ((q.\"duration_ms\" >= $1) AND (q.\"duration_ms\" <= $2))) AS q) AS q ORDER BY q.\"duration_ms\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE ((q.\"duration_ms\" >= $1) AND (q.\"duration_ms\" <= $2))) AS q) AS q ORDER BY q.\"duration_ms\" ASC",
         "parameters": [
           {
             "logical_type": "int",
@@ -2961,7 +2961,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"service\" ~ $1)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"service\" ~ $1)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -3041,7 +3041,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE NOT ((q.\"service\" ~ $1))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE NOT ((q.\"service\" ~ $1))) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -3121,7 +3121,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"path\" AS \"path\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"http_path\" AS \"path\" FROM \"events\") AS q WHERE (starts_with(q.\"path\", $1))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"path\" AS \"path\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"http_path\" AS \"path\" FROM \"loza_events\") AS q WHERE (starts_with(q.\"path\", $1))) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -3189,7 +3189,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"service\" = $1)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"service\" = $1)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -3259,7 +3259,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE ((q.\"service\" != $1) AND (q.\"service\" != $2))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE ((q.\"service\" != $1) AND (q.\"service\" != $2))) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -3337,7 +3337,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"status_code\" AS \"status_code\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE NOT ((q.\"status_code\" = $1))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"status_code\" AS \"status_code\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"status_code\" AS \"status_code\" FROM \"loza_events\") AS q WHERE NOT ((q.\"status_code\" = $1))) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "int",
@@ -3449,7 +3449,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"error.code\" AS \"error.code\", q.\"sdk.name\" AS \"sdk.name\", q.\"http.method\" AS \"http.method\" FROM (SELECT * FROM (SELECT (\"events\".\"raw\"::jsonb ->> 'error.code') AS \"error.code\", \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'http.method') AS \"http.method\", (\"events\".\"raw\"::jsonb ->> 'sdk.name') AS \"sdk.name\" FROM \"events\") AS q WHERE q.\"event_id\" IN ($1, $2)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"error.code\" AS \"error.code\", q.\"sdk.name\" AS \"sdk.name\", q.\"http.method\" AS \"http.method\" FROM (SELECT * FROM (SELECT (\"loza_events\".\"raw\"::jsonb ->> 'error.code') AS \"error.code\", \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'http.method') AS \"http.method\", (\"loza_events\".\"raw\"::jsonb ->> 'sdk.name') AS \"sdk.name\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($1, $2)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -3577,7 +3577,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"http.status_code\" AS \"http.status_code\", q.\"release\" AS \"release\" FROM (SELECT * FROM (SELECT \"events\".\"region\" AS \"deployment.region\", (\"events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"http_status\" AS \"http.status_code\", (\"events\".\"raw\"::jsonb ->> 'release') AS \"release\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE ((q.\"environment\" = $1) AND (q.\"deployment.region\" = $2))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"http.status_code\" AS \"http.status_code\", q.\"release\" AS \"release\" FROM (SELECT * FROM (SELECT \"loza_events\".\"region\" AS \"deployment.region\", (\"loza_events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"http_status\" AS \"http.status_code\", (\"loza_events\".\"raw\"::jsonb ->> 'release') AS \"release\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE ((q.\"environment\" = $1) AND (q.\"deployment.region\" = $2))) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -3681,7 +3681,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"message\" AS \"message\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"events\") AS q WHERE q.\"event_id\" IN ($1, $2)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"message\" AS \"message\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($1, $2)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -3801,7 +3801,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", COALESCE(q.\"level\", $1) AS \"lvl\", COALESCE(q.\"outcome\", $2) AS \"out\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"level\" AS \"level\", \"events\".\"outcome\" AS \"outcome\" FROM \"events\") AS q WHERE q.\"event_id\" IN ($3, $4)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", COALESCE(q.\"level\", $1) AS \"lvl\", COALESCE(q.\"outcome\", $2) AS \"out\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"level\" AS \"level\", \"loza_events\".\"outcome\" AS \"outcome\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($3, $4)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -3899,7 +3899,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"message\") AS \"msg\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"message\") AS \"msg\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -3981,7 +3981,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT COUNT(*) AS \"total\", COUNT(q.\"duration_ms\") AS \"non_null_dur\", COUNT(q.\"level\") AS \"non_null_lvl\" FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"level\" AS \"level\" FROM \"events\") AS q",
+        "sql": "SELECT COUNT(*) AS \"total\", COUNT(q.\"duration_ms\") AS \"non_null_dur\", COUNT(q.\"level\") AS \"non_null_lvl\" FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"level\" AS \"level\" FROM \"loza_events\") AS q",
         "parameters": [],
         "output_schema": [
           {
@@ -4040,7 +4040,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"level\" AS \"level\" FROM \"events\") AS q WHERE (q.\"level\" IS NULL)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"level\" AS \"level\" FROM \"loza_events\") AS q WHERE (q.\"level\" IS NULL)) AS q",
         "parameters": [],
         "output_schema": [
           {
@@ -4109,7 +4109,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"x\" AS \"x\" FROM (SELECT q.\"event_id\" AS \"event_id\", NULL AS \"x\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"x\" AS \"x\" FROM (SELECT q.\"event_id\" AS \"event_id\", NULL AS \"x\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -4205,7 +4205,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", CASE WHEN (q.\"level\" = $1) THEN q.\"duration_ms\" ELSE NULL END AS \"err_dur\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"level\" AS \"level\" FROM \"events\") AS q WHERE q.\"event_id\" IN ($2, $3)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", CASE WHEN (q.\"level\" = $1) THEN q.\"duration_ms\" ELSE NULL END AS \"err_dur\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"level\" AS \"level\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($2, $3)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -4271,7 +4271,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"incident_id\" AS \"incident_id\", \"events\".\"level\" AS \"level\" FROM \"events\") AS q WHERE ((q.\"level\" IS NULL OR q.\"level\" = '') OR (q.\"incident_id\" IS NOT NULL AND q.\"incident_id\" != ''))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"incident_id\" AS \"incident_id\", \"loza_events\".\"level\" AS \"level\" FROM \"loza_events\") AS q WHERE ((q.\"level\" IS NULL OR q.\"level\" = '') OR (q.\"incident_id\" IS NOT NULL AND q.\"incident_id\" != ''))) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [],
         "output_schema": [
           {
@@ -4328,7 +4328,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (((q.\"event_id\" = $1) AND (NULL IS NULL OR NULL = '')) AND NOT ((NULL IS NOT NULL AND NULL != '')))) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (((q.\"event_id\" = $1) AND (NULL IS NULL OR NULL = '')) AND NOT ((NULL IS NOT NULL AND NULL != '')))) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -4402,7 +4402,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"service\") AS \"fallback\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", COALESCE(NULL, q.\"service\") AS \"fallback\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -4472,7 +4472,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"incident_id\" AS \"incident_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"incident_id\" AS \"incident_id\" FROM \"events\") AS q WHERE (q.\"incident_id\" IS NOT NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"incident_id\" AS \"incident_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"incident_id\" AS \"incident_id\" FROM \"loza_events\") AS q WHERE (q.\"incident_id\" IS NOT NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [],
         "output_schema": [
           {
@@ -4535,7 +4535,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE q.\"status_code\" NOT IN ($1, NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"status_code\" AS \"status_code\" FROM \"loza_events\") AS q WHERE q.\"status_code\" NOT IN ($1, NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "int",
@@ -4597,7 +4597,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE q.\"service\" NOT IN ($1, NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE q.\"service\" NOT IN ($1, NULL)) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -4687,7 +4687,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE q.\"event_id\" IN ($1, $2, $3)) AS q) AS q ORDER BY q.\"duration_ms\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($1, $2, $3)) AS q) AS q ORDER BY q.\"duration_ms\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -4775,7 +4775,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", LOWER(NULL) AS \"lowered\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", LOWER(NULL) AS \"lowered\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -4855,7 +4855,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", CASE WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(NULL) AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(NULL) AS TEXT)) END AS \"t\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", CASE WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(NULL) AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(NULL) AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(NULL) AS TEXT)) END AS \"t\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -4874,6 +4874,615 @@
             "field_type": "string",
             "nullable": true,
             "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_dead_extend_elimination": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`a` AS `a` FROM (SELECT q.`event_id` AS `event_id`, (q.`duration_ms` * {p0:Int64}) AS `a` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p1:Int64}",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "a",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"a\" AS \"a\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * ?) AS \"a\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "a",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"a\" AS \"a\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * $1) AS \"a\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $2",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "a",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_fallible_dead_extend_division": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service`, (q.`duration_ms` / q.`status_code`) AS `ratio` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service`, `loza_events`.`status_code` AS `status_code` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p0:Int64}",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", (q.\"duration_ms\" / q.\"status_code\") AS \"ratio\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", (CAST(q.\"duration_ms\" AS DOUBLE PRECISION) / q.\"status_code\") AS \"ratio\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\", \"loza_events\".\"status_code\" AS \"status_code\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $1",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_filtered_timeseries": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT toStartOfInterval(q.\"timestamp\", toIntervalHour({p0:Int64})) AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT `loza_events`.`level` AS `level`, `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q WHERE (q.`level` = {p1:String})) AS q GROUP BY toStartOfInterval(q.\"timestamp\", toIntervalHour({p2:Int64}))) AS q ORDER BY q.`timestamp` ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 1
+          },
+          {
+            "logical_type": "string",
+            "value": "error"
+          },
+          {
+            "logical_type": "duration",
+            "value": 1
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT \"events\".\"level\" AS \"level\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"level\" = ?)) AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 1
+          },
+          {
+            "logical_type": "string",
+            "value": "error"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT \"loza_events\".\"level\" AS \"level\", \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q WHERE (q.\"level\" = $2)) AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "parameters": [
+          {
+            "logical_type": "duration",
+            "value": 1
+          },
+          {
+            "logical_type": "string",
+            "value": "error"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "timestamp",
+            "field_type": "timestamp",
+            "nullable": false,
+            "origin": "timeseries"
+          },
+          {
+            "name": "count",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "timeseries"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_self_referencing_shadowed_extend": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.`event_id` AS `event_id`, UPPER(q.`service`) AS `service` FROM (SELECT q.`event_id` AS `event_id`, LOWER(q.`service`) AS `service` FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q) AS q) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p0:Int64}",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", UPPER(q.\"service\") AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", LOWER(q.\"service\") AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", UPPER(q.\"service\") AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", LOWER(q.\"service\") AS \"service\" FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $1",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_shadowed_column_extend": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.`event_id` AS `event_id`, {p0:String} AS `service` FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p1:Int64}",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "override"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", ? AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "override"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", $1 AS \"service\" FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $2",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "override"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_wildcard_project_with_extend": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service`, q.`custom_tag` AS `custom_tag` FROM (SELECT * FROM (SELECT q.*, {p0:String} AS `custom_tag` FROM (SELECT * FROM (SELECT JSONExtractString(`loza_events`.`raw`, 'attrs') AS `attrs`, JSONExtractString(`loza_events`.`raw`, 'checkpoints') AS `checkpoints`, JSONExtractString(`loza_events`.`raw`, 'collector') AS `collector`, JSONExtractString(`loza_events`.`raw`, 'delivery_attempts') AS `delivery_attempts`, JSONExtractString(`loza_events`.`raw`, 'deployment') AS `deployment`, JSONExtractString(`loza_events`.`raw`, 'deployment.environment') AS `deployment.environment`, `loza_events`.`region` AS `deployment.region`, `loza_events`.`duration_ms` AS `duration_ms`, JSONExtractString(`loza_events`.`raw`, 'environment') AS `environment`, JSONExtractString(`loza_events`.`raw`, 'error') AS `error`, JSONExtractString(`loza_events`.`raw`, 'error.cause') AS `error.cause`, JSONExtractString(`loza_events`.`raw`, 'error.code') AS `error.code`, JSONExtractString(`loza_events`.`raw`, 'error.message') AS `error.message`, JSONExtractString(`loza_events`.`raw`, 'error.retriable') AS `error.retriable`, JSONExtractString(`loza_events`.`raw`, 'error.stack') AS `error.stack`, JSONExtractString(`loza_events`.`raw`, 'error.type') AS `error.type`, JSONExtractString(`loza_events`.`raw`, 'errors') AS `errors`, `loza_events`.`event_name` AS `event`, `loza_events`.`event_id` AS `event_id`, JSONExtractString(`loza_events`.`raw`, 'event_state') AS `event_state`, JSONExtractString(`loza_events`.`raw`, 'event_version') AS `event_version`, JSONExtractString(`loza_events`.`raw`, 'finished_at') AS `finished_at`, JSONExtractString(`loza_events`.`raw`, 'groups') AS `groups`, JSONExtractString(`loza_events`.`raw`, 'http') AS `http`, JSONExtractString(`loza_events`.`raw`, 'http.client_ip') AS `http.client_ip`, `loza_events`.`host` AS `http.host`, JSONExtractString(`loza_events`.`raw`, 'http.method') AS `http.method`, JSONExtractString(`loza_events`.`raw`, 'http.path') AS `http.path`, JSONExtractString(`loza_events`.`raw`, 'http.route') AS `http.route`, `loza_events`.`http_status` AS `http.status_code`, JSONExtractString(`loza_events`.`raw`, 'http.url') AS `http.url`, JSONExtractString(`loza_events`.`raw`, 'http.user_agent') AS `http.user_agent`, `loza_events`.`incident_id` AS `incident_id`, JSONExtractString(`loza_events`.`raw`, 'kind') AS `kind`, `loza_events`.`level` AS `level`, JSONExtractString(`loza_events`.`raw`, 'links') AS `links`, JSONExtractString(`loza_events`.`raw`, 'message') AS `message`, `loza_events`.`http_method` AS `method`, JSONExtractString(`loza_events`.`raw`, 'organization') AS `organization`, JSONExtractString(`loza_events`.`raw`, 'organization.id') AS `organization.id`, `loza_events`.`outcome` AS `outcome`, JSONExtractString(`loza_events`.`raw`, 'parent_span_id') AS `parent_span_id`, JSONExtractString(`loza_events`.`raw`, 'partial') AS `partial`, JSONExtractString(`loza_events`.`raw`, 'partial_reason') AS `partial_reason`, `loza_events`.`http_path` AS `path`, JSONExtractString(`loza_events`.`raw`, 'pii') AS `pii`, JSONExtractString(`loza_events`.`raw`, 'pii.classification') AS `pii.classification`, JSONExtractString(`loza_events`.`raw`, 'pii.redacted') AS `pii.redacted`, JSONExtractString(`loza_events`.`raw`, 'pii.redaction_policy') AS `pii.redaction_policy`, JSONExtractString(`loza_events`.`raw`, 'processes') AS `processes`, JSONExtractString(`loza_events`.`raw`, 'redaction') AS `redaction`, JSONExtractString(`loza_events`.`raw`, 'release') AS `release`, `loza_events`.`request_id` AS `request_id`, JSONExtractString(`loza_events`.`raw`, 'resource') AS `resource`, JSONExtractString(`loza_events`.`raw`, 'route') AS `route`, JSONExtractString(`loza_events`.`raw`, 'sampling') AS `sampling`, JSONExtractString(`loza_events`.`raw`, 'schema_version') AS `schema_version`, JSONExtractString(`loza_events`.`raw`, 'sdk') AS `sdk`, JSONExtractString(`loza_events`.`raw`, 'sdk.language') AS `sdk.language`, JSONExtractString(`loza_events`.`raw`, 'sdk.name') AS `sdk.name`, JSONExtractString(`loza_events`.`raw`, 'sdk.version') AS `sdk.version`, `loza_events`.`service` AS `service`, JSONExtractString(`loza_events`.`raw`, 'service.name') AS `service.name`, JSONExtractString(`loza_events`.`raw`, 'service.version') AS `service.version`, JSONExtractString(`loza_events`.`raw`, 'source') AS `source`, JSONExtractString(`loza_events`.`raw`, 'source.instance_id') AS `source.instance_id`, JSONExtractString(`loza_events`.`raw`, 'source.sdk') AS `source.sdk`, JSONExtractString(`loza_events`.`raw`, 'source.sdk.name') AS `source.sdk.name`, JSONExtractString(`loza_events`.`raw`, 'source.sdk.version') AS `source.sdk.version`, `loza_events`.`span_id` AS `span_id`, JSONExtractString(`loza_events`.`raw`, 'started_at') AS `started_at`, `loza_events`.`status_code` AS `status_code`, JSONExtractString(`loza_events`.`raw`, 'tenant') AS `tenant`, JSONExtractString(`loza_events`.`raw`, 'tenant.id') AS `tenant.id`, JSONExtractString(`loza_events`.`raw`, 'timers') AS `timers`, `loza_events`.`timestamp` AS `timestamp`, JSONExtractString(`loza_events`.`raw`, 'trace_flags') AS `trace_flags`, `loza_events`.`trace_id` AS `trace_id`, JSONExtractString(`loza_events`.`raw`, 'user') AS `user`, JSONExtractString(`loza_events`.`raw`, 'user.email') AS `user.email`, JSONExtractString(`loza_events`.`raw`, 'user.id') AS `user.id`, JSONExtractString(`loza_events`.`raw`, 'user.plan') AS `user.plan`, JSONExtractString(`loza_events`.`raw`, 'version') AS `version`, JSONExtractString(`loza_events`.`raw`, 'workspace') AS `workspace`, JSONExtractString(`loza_events`.`raw`, 'workspace.id') AS `workspace.id` FROM `loza_events`) AS q) AS q) AS q WHERE (q.`custom_tag` = {p1:String})) AS q) AS q ORDER BY q.`event_id` ASC) AS q LIMIT {p2:Int64}",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "custom_tag",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"custom_tag\" AS \"custom_tag\" FROM (SELECT * FROM (SELECT q.*, ? AS \"custom_tag\" FROM (SELECT * FROM (SELECT json_extract_string(\"events\".\"raw\", '$.attrs') AS \"attrs\", json_extract_string(\"events\".\"raw\", '$.checkpoints') AS \"checkpoints\", json_extract_string(\"events\".\"raw\", '$.collector') AS \"collector\", json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS \"delivery_attempts\", json_extract_string(\"events\".\"raw\", '$.deployment') AS \"deployment\", json_extract_string(\"events\".\"raw\", '$.deployment.environment') AS \"deployment.environment\", \"events\".\"region\" AS \"deployment.region\", \"events\".\"duration_ms\" AS \"duration_ms\", json_extract_string(\"events\".\"raw\", '$.environment') AS \"environment\", json_extract_string(\"events\".\"raw\", '$.error') AS \"error\", json_extract_string(\"events\".\"raw\", '$.error.cause') AS \"error.cause\", json_extract_string(\"events\".\"raw\", '$.error.code') AS \"error.code\", json_extract_string(\"events\".\"raw\", '$.error.message') AS \"error.message\", json_extract_string(\"events\".\"raw\", '$.error.retriable') AS \"error.retriable\", json_extract_string(\"events\".\"raw\", '$.error.stack') AS \"error.stack\", json_extract_string(\"events\".\"raw\", '$.error.type') AS \"error.type\", json_extract_string(\"events\".\"raw\", '$.errors') AS \"errors\", \"events\".\"event_name\" AS \"event\", \"events\".\"event_id\" AS \"event_id\", json_extract_string(\"events\".\"raw\", '$.event_state') AS \"event_state\", json_extract_string(\"events\".\"raw\", '$.event_version') AS \"event_version\", json_extract_string(\"events\".\"raw\", '$.finished_at') AS \"finished_at\", json_extract_string(\"events\".\"raw\", '$.groups') AS \"groups\", json_extract_string(\"events\".\"raw\", '$.http') AS \"http\", json_extract_string(\"events\".\"raw\", '$.http.client_ip') AS \"http.client_ip\", \"events\".\"host\" AS \"http.host\", json_extract_string(\"events\".\"raw\", '$.http.method') AS \"http.method\", json_extract_string(\"events\".\"raw\", '$.http.path') AS \"http.path\", json_extract_string(\"events\".\"raw\", '$.http.route') AS \"http.route\", \"events\".\"http_status\" AS \"http.status_code\", json_extract_string(\"events\".\"raw\", '$.http.url') AS \"http.url\", json_extract_string(\"events\".\"raw\", '$.http.user_agent') AS \"http.user_agent\", \"events\".\"incident_id\" AS \"incident_id\", json_extract_string(\"events\".\"raw\", '$.kind') AS \"kind\", \"events\".\"level\" AS \"level\", json_extract_string(\"events\".\"raw\", '$.links') AS \"links\", json_extract_string(\"events\".\"raw\", '$.message') AS \"message\", \"events\".\"http_method\" AS \"method\", json_extract_string(\"events\".\"raw\", '$.organization') AS \"organization\", json_extract_string(\"events\".\"raw\", '$.organization.id') AS \"organization.id\", \"events\".\"outcome\" AS \"outcome\", json_extract_string(\"events\".\"raw\", '$.parent_span_id') AS \"parent_span_id\", json_extract_string(\"events\".\"raw\", '$.partial') AS \"partial\", json_extract_string(\"events\".\"raw\", '$.partial_reason') AS \"partial_reason\", \"events\".\"http_path\" AS \"path\", json_extract_string(\"events\".\"raw\", '$.pii') AS \"pii\", json_extract_string(\"events\".\"raw\", '$.pii.classification') AS \"pii.classification\", json_extract_string(\"events\".\"raw\", '$.pii.redacted') AS \"pii.redacted\", json_extract_string(\"events\".\"raw\", '$.pii.redaction_policy') AS \"pii.redaction_policy\", json_extract_string(\"events\".\"raw\", '$.processes') AS \"processes\", json_extract_string(\"events\".\"raw\", '$.redaction') AS \"redaction\", json_extract_string(\"events\".\"raw\", '$.release') AS \"release\", \"events\".\"request_id\" AS \"request_id\", json_extract_string(\"events\".\"raw\", '$.resource') AS \"resource\", json_extract_string(\"events\".\"raw\", '$.route') AS \"route\", json_extract_string(\"events\".\"raw\", '$.sampling') AS \"sampling\", json_extract_string(\"events\".\"raw\", '$.schema_version') AS \"schema_version\", json_extract_string(\"events\".\"raw\", '$.sdk') AS \"sdk\", json_extract_string(\"events\".\"raw\", '$.sdk.language') AS \"sdk.language\", json_extract_string(\"events\".\"raw\", '$.sdk.name') AS \"sdk.name\", json_extract_string(\"events\".\"raw\", '$.sdk.version') AS \"sdk.version\", \"events\".\"service\" AS \"service\", json_extract_string(\"events\".\"raw\", '$.service.name') AS \"service.name\", json_extract_string(\"events\".\"raw\", '$.service.version') AS \"service.version\", json_extract_string(\"events\".\"raw\", '$.source') AS \"source\", json_extract_string(\"events\".\"raw\", '$.source.instance_id') AS \"source.instance_id\", json_extract_string(\"events\".\"raw\", '$.source.sdk') AS \"source.sdk\", json_extract_string(\"events\".\"raw\", '$.source.sdk.name') AS \"source.sdk.name\", json_extract_string(\"events\".\"raw\", '$.source.sdk.version') AS \"source.sdk.version\", \"events\".\"span_id\" AS \"span_id\", json_extract_string(\"events\".\"raw\", '$.started_at') AS \"started_at\", \"events\".\"status_code\" AS \"status_code\", json_extract_string(\"events\".\"raw\", '$.tenant') AS \"tenant\", json_extract_string(\"events\".\"raw\", '$.tenant.id') AS \"tenant.id\", json_extract_string(\"events\".\"raw\", '$.timers') AS \"timers\", \"events\".\"timestamp\" AS \"timestamp\", json_extract_string(\"events\".\"raw\", '$.trace_flags') AS \"trace_flags\", \"events\".\"trace_id\" AS \"trace_id\", json_extract_string(\"events\".\"raw\", '$.user') AS \"user\", json_extract_string(\"events\".\"raw\", '$.user.email') AS \"user.email\", json_extract_string(\"events\".\"raw\", '$.user.id') AS \"user.id\", json_extract_string(\"events\".\"raw\", '$.user.plan') AS \"user.plan\", json_extract_string(\"events\".\"raw\", '$.version') AS \"version\", json_extract_string(\"events\".\"raw\", '$.workspace') AS \"workspace\", json_extract_string(\"events\".\"raw\", '$.workspace.id') AS \"workspace.id\" FROM \"events\") AS q) AS q) AS q WHERE (q.\"custom_tag\" = ?)) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT ?",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "custom_tag",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"custom_tag\" AS \"custom_tag\" FROM (SELECT * FROM (SELECT q.*, $1 AS \"custom_tag\" FROM (SELECT * FROM (SELECT (\"loza_events\".\"raw\"::jsonb ->> 'attrs') AS \"attrs\", (\"loza_events\".\"raw\"::jsonb ->> 'checkpoints') AS \"checkpoints\", (\"loza_events\".\"raw\"::jsonb ->> 'collector') AS \"collector\", (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') AS \"delivery_attempts\", (\"loza_events\".\"raw\"::jsonb ->> 'deployment') AS \"deployment\", (\"loza_events\".\"raw\"::jsonb ->> 'deployment.environment') AS \"deployment.environment\", \"loza_events\".\"region\" AS \"deployment.region\", \"loza_events\".\"duration_ms\" AS \"duration_ms\", (\"loza_events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", (\"loza_events\".\"raw\"::jsonb ->> 'error') AS \"error\", (\"loza_events\".\"raw\"::jsonb ->> 'error.cause') AS \"error.cause\", (\"loza_events\".\"raw\"::jsonb ->> 'error.code') AS \"error.code\", (\"loza_events\".\"raw\"::jsonb ->> 'error.message') AS \"error.message\", (\"loza_events\".\"raw\"::jsonb ->> 'error.retriable') AS \"error.retriable\", (\"loza_events\".\"raw\"::jsonb ->> 'error.stack') AS \"error.stack\", (\"loza_events\".\"raw\"::jsonb ->> 'error.type') AS \"error.type\", (\"loza_events\".\"raw\"::jsonb ->> 'errors') AS \"errors\", \"loza_events\".\"event_name\" AS \"event\", \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'event_state') AS \"event_state\", (\"loza_events\".\"raw\"::jsonb ->> 'event_version') AS \"event_version\", (\"loza_events\".\"raw\"::jsonb ->> 'finished_at') AS \"finished_at\", (\"loza_events\".\"raw\"::jsonb ->> 'groups') AS \"groups\", (\"loza_events\".\"raw\"::jsonb ->> 'http') AS \"http\", (\"loza_events\".\"raw\"::jsonb ->> 'http.client_ip') AS \"http.client_ip\", \"loza_events\".\"host\" AS \"http.host\", (\"loza_events\".\"raw\"::jsonb ->> 'http.method') AS \"http.method\", (\"loza_events\".\"raw\"::jsonb ->> 'http.path') AS \"http.path\", (\"loza_events\".\"raw\"::jsonb ->> 'http.route') AS \"http.route\", \"loza_events\".\"http_status\" AS \"http.status_code\", (\"loza_events\".\"raw\"::jsonb ->> 'http.url') AS \"http.url\", (\"loza_events\".\"raw\"::jsonb ->> 'http.user_agent') AS \"http.user_agent\", \"loza_events\".\"incident_id\" AS \"incident_id\", (\"loza_events\".\"raw\"::jsonb ->> 'kind') AS \"kind\", \"loza_events\".\"level\" AS \"level\", (\"loza_events\".\"raw\"::jsonb ->> 'links') AS \"links\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\", \"loza_events\".\"http_method\" AS \"method\", (\"loza_events\".\"raw\"::jsonb ->> 'organization') AS \"organization\", (\"loza_events\".\"raw\"::jsonb ->> 'organization.id') AS \"organization.id\", \"loza_events\".\"outcome\" AS \"outcome\", (\"loza_events\".\"raw\"::jsonb ->> 'parent_span_id') AS \"parent_span_id\", (\"loza_events\".\"raw\"::jsonb ->> 'partial') AS \"partial\", (\"loza_events\".\"raw\"::jsonb ->> 'partial_reason') AS \"partial_reason\", \"loza_events\".\"http_path\" AS \"path\", (\"loza_events\".\"raw\"::jsonb ->> 'pii') AS \"pii\", (\"loza_events\".\"raw\"::jsonb ->> 'pii.classification') AS \"pii.classification\", (\"loza_events\".\"raw\"::jsonb ->> 'pii.redacted') AS \"pii.redacted\", (\"loza_events\".\"raw\"::jsonb ->> 'pii.redaction_policy') AS \"pii.redaction_policy\", (\"loza_events\".\"raw\"::jsonb ->> 'processes') AS \"processes\", (\"loza_events\".\"raw\"::jsonb ->> 'redaction') AS \"redaction\", (\"loza_events\".\"raw\"::jsonb ->> 'release') AS \"release\", \"loza_events\".\"request_id\" AS \"request_id\", (\"loza_events\".\"raw\"::jsonb ->> 'resource') AS \"resource\", (\"loza_events\".\"raw\"::jsonb ->> 'route') AS \"route\", (\"loza_events\".\"raw\"::jsonb ->> 'sampling') AS \"sampling\", (\"loza_events\".\"raw\"::jsonb ->> 'schema_version') AS \"schema_version\", (\"loza_events\".\"raw\"::jsonb ->> 'sdk') AS \"sdk\", (\"loza_events\".\"raw\"::jsonb ->> 'sdk.language') AS \"sdk.language\", (\"loza_events\".\"raw\"::jsonb ->> 'sdk.name') AS \"sdk.name\", (\"loza_events\".\"raw\"::jsonb ->> 'sdk.version') AS \"sdk.version\", \"loza_events\".\"service\" AS \"service\", (\"loza_events\".\"raw\"::jsonb ->> 'service.name') AS \"service.name\", (\"loza_events\".\"raw\"::jsonb ->> 'service.version') AS \"service.version\", (\"loza_events\".\"raw\"::jsonb ->> 'source') AS \"source\", (\"loza_events\".\"raw\"::jsonb ->> 'source.instance_id') AS \"source.instance_id\", (\"loza_events\".\"raw\"::jsonb ->> 'source.sdk') AS \"source.sdk\", (\"loza_events\".\"raw\"::jsonb ->> 'source.sdk.name') AS \"source.sdk.name\", (\"loza_events\".\"raw\"::jsonb ->> 'source.sdk.version') AS \"source.sdk.version\", \"loza_events\".\"span_id\" AS \"span_id\", (\"loza_events\".\"raw\"::jsonb ->> 'started_at') AS \"started_at\", \"loza_events\".\"status_code\" AS \"status_code\", (\"loza_events\".\"raw\"::jsonb ->> 'tenant') AS \"tenant\", (\"loza_events\".\"raw\"::jsonb ->> 'tenant.id') AS \"tenant.id\", (\"loza_events\".\"raw\"::jsonb ->> 'timers') AS \"timers\", \"loza_events\".\"timestamp\" AS \"timestamp\", (\"loza_events\".\"raw\"::jsonb ->> 'trace_flags') AS \"trace_flags\", \"loza_events\".\"trace_id\" AS \"trace_id\", (\"loza_events\".\"raw\"::jsonb ->> 'user') AS \"user\", (\"loza_events\".\"raw\"::jsonb ->> 'user.email') AS \"user.email\", (\"loza_events\".\"raw\"::jsonb ->> 'user.id') AS \"user.id\", (\"loza_events\".\"raw\"::jsonb ->> 'user.plan') AS \"user.plan\", (\"loza_events\".\"raw\"::jsonb ->> 'version') AS \"version\", (\"loza_events\".\"raw\"::jsonb ->> 'workspace') AS \"workspace\", (\"loza_events\".\"raw\"::jsonb ->> 'workspace.id') AS \"workspace.id\" FROM \"loza_events\") AS q) AS q) AS q WHERE (q.\"custom_tag\" = $2)) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $3",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "string",
+            "value": "v1"
+          },
+          {
+            "logical_type": "int",
+            "value": 3
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "custom_tag",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "opt_zero_column_scan_count": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT COUNT(*) AS `cnt` FROM (SELECT 1 FROM `loza_events`) AS q",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT COUNT(*) AS \"cnt\" FROM (SELECT 1 FROM \"events\") AS q",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT COUNT(*) AS \"cnt\" FROM (SELECT 1 FROM \"loza_events\") AS q",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "cnt",
+            "field_type": "int",
+            "nullable": false,
+            "origin": "aggregate"
           }
         ],
         "language_version": "0.1"
@@ -4923,7 +5532,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", (\"events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"events\") AS q WHERE (q.\"message\" = $1)) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\" FROM \"loza_events\") AS q WHERE (q.\"message\" = $1)) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -5005,7 +5614,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE ((q.\"service\" = $1) AND (q.\"duration_ms\" >= $2))) AS q) AS q ORDER BY q.\"event_id\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"duration_ms\" AS \"duration_ms\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE ((q.\"service\" = $1) AND (q.\"duration_ms\" >= $2))) AS q) AS q ORDER BY q.\"event_id\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -5097,7 +5706,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT * FROM (SELECT (\"events\".\"raw\"::jsonb ->> 'collector') AS \"collector\", (\"events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE ((q.\"collector\" = $1) AND (q.\"environment\" = $2))) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT * FROM (SELECT (\"loza_events\".\"raw\"::jsonb ->> 'collector') AS \"collector\", (\"loza_events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE ((q.\"collector\" = $1) AND (q.\"environment\" = $2))) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC",
         "parameters": [
           {
             "logical_type": "string",
@@ -5159,7 +5768,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT DISTINCT q.\"service\" AS \"service\" FROM (SELECT \"events\".\"service\" AS \"service\" FROM \"events\") AS q) AS q ORDER BY q.\"service\" ASC",
+        "sql": "SELECT * FROM (SELECT DISTINCT q.\"service\" AS \"service\" FROM (SELECT \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q) AS q ORDER BY q.\"service\" ASC",
         "parameters": [],
         "output_schema": [
           {
@@ -5236,7 +5845,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"doubled\" AS \"doubled\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * $1) AS \"doubled\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $2",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"doubled\" AS \"doubled\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * $1) AS \"doubled\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $2",
         "parameters": [
           {
             "logical_type": "int",
@@ -5320,7 +5929,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", UPPER(q.\"service\") AS \"service\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", UPPER(q.\"service\") AS \"service\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -5400,7 +6009,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT \"events\".\"service\" AS \"service\" FROM \"events\") AS q GROUP BY 1) AS q WHERE (q.\"total\" >= $1)) AS q ORDER BY q.\"service\" ASC",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q GROUP BY 1) AS q WHERE (q.\"total\" >= $1)) AS q ORDER BY q.\"service\" ASC",
         "parameters": [
           {
             "logical_type": "int",
@@ -5480,7 +6089,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $1",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q) AS q ORDER BY q.\"event_id\" ASC) AS q LIMIT $1",
         "parameters": [
           {
             "logical_type": "int",
@@ -5568,7 +6177,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q) AS q ORDER BY q.\"event_id\" DESC) AS q OFFSET $1) AS q LIMIT $2",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q) AS q ORDER BY q.\"event_id\" DESC) AS q OFFSET $1) AS q LIMIT $2",
         "parameters": [
           {
             "logical_type": "int",
@@ -5620,7 +6229,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"timestamp\" > NOW() - (? * INTERVAL '1 hour'))) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"timestamp\" > CAST(NOW() AS TIMESTAMP) - (? * INTERVAL '1 hour'))) AS q",
         "parameters": [
           {
             "logical_type": "duration",
@@ -5640,7 +6249,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"timestamp\" > NOW() - ($1 * INTERVAL '1 hour'))) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q WHERE (q.\"timestamp\" > NOW() - ($1 * INTERVAL '1 hour'))) AS q",
         "parameters": [
           {
             "logical_type": "duration",
@@ -5714,7 +6323,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"bucket\" FROM (SELECT \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC",
         "parameters": [
           {
             "logical_type": "duration",
@@ -5782,7 +6391,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"event_id\" = $1)) AS q WHERE (q.\"timestamp\" < NOW())) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\" FROM (SELECT * FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q WHERE (q.\"timestamp\" < NOW())) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -5860,7 +6469,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
+        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC",
         "parameters": [
           {
             "logical_type": "duration",

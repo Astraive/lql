@@ -1576,6 +1576,19 @@ mod policy_tests {
             }
         }
 
+        let expected_schema_cols = schema_columns(&options.schema).len();
+        let RelationNode::Scan {
+            columns: unopt_columns,
+            physical_columns: unopt_physical,
+            ..
+        } = find_scan(&typed.root)
+        else {
+            unreachable!();
+        };
+        assert_eq!(unopt_columns.len(), expected_schema_cols);
+        assert_eq!(unopt_physical.len(), expected_schema_cols);
+
+        let optimized = crate::optimize::optimize(&typed);
         let RelationNode::Scan {
             columns,
             physical_columns,

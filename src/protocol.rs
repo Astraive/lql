@@ -671,6 +671,113 @@ mod tests {
             .contains("\"audit_rows\""));
     }
 
+    #[test]
+    fn stdio_compile_wraps_raw_columns_with_raw_decrypt_function_and_omits_empty_env_scope() {
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": 6, "method": "compile", "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "from events | where error.type = \"TimeoutError\" | project event_id, message",
+                    "target": "duckdb",
+                    "scope": { "collector": "acme", "environment": "" },
+                    "schema": {
+                        "schema_version": "v1",
+                        "sources": {
+                            "events": {
+                                "physical": "events",
+                                "raw_decrypt_function": "loza_decrypt_raw",
+                                "fields": [
+                                    {
+                                        "name": "event_id",
+                                        "field_type": "string",
+                                        "physical": { "column": "event_id", "storage": "projection" }
+                                    },
+                                    {
+                                        "name": "collector",
+                                        "field_type": "string",
+                                        "physical": { "column": "collector", "storage": "projection" }
+                                    },
+                                    {
+                                        "name": "environment",
+                                        "field_type": "string",
+                                        "physical": { "column": "environment", "storage": "projection" }
+                                    },
+                                    {
+                                        "name": "message",
+                                        "field_type": "string",
+                                        "physical": { "column": "raw", "storage": "raw" }
+                                    },
+                                    {
+                                        "name": "error.type",
+                                        "field_type": "string",
+                                        "physical": { "column": "raw", "storage": "raw" }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    "policy": {"allowed_sources": ["events"]}
+                }
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert!(response["error"].is_null(), "unexpected error: {response}");
+        let sql = response["result"]["plan"]["sql"].as_str().unwrap();
+        assert!(
+            sql.contains("json_extract_string(loza_decrypt_raw(\"events\".\"raw\"), '$.message')"),
+            "sql: {sql}"
+        );
+        assert!(
+            sql.contains(
+                "json_extract_string(loza_decrypt_raw(\"events\".\"raw\"), '$.error.type')"
+            ),
+            "sql: {sql}"
+        );
+        assert!(sql.contains("\"events\".\"collector\""), "sql: {sql}");
+        assert!(
+            !sql.contains("\"environment\""),
+            "empty env scope should be omitted: {sql}"
+        );
+    }
+
+    #[test]
+    fn stdio_compile_rejects_invalid_raw_decrypt_function() {
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": 7, "method": "compile", "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "from events | project message",
+                    "target": "duckdb",
+                    "schema": {
+                        "schema_version": "v1",
+                        "sources": {
+                            "events": {
+                                "physical": "events",
+                                "raw_decrypt_function": "bad(); DROP TABLE events",
+                                "fields": [{
+                                    "name": "message",
+                                    "field_type": "string",
+                                    "physical": { "column": "raw", "storage": "raw" }
+                                }]
+                            }
+                        }
+                    },
+                    "policy": {"allowed_sources": ["events"]}
+                }
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["error"]["code"], "invalid_schema");
+    }
+
     fn check_response(id: u32, target: &str) -> Value {
         let input = format!(
             "{}\n",

@@ -521,8 +521,11 @@ fn apply_scope_filter(
         return Ok(None);
     };
     let mut predicates = Vec::new();
-    for (field, value) in [("collector", "collector"), ("environment", "environment")] {
-        if let Some(value) = scope.get(value).and_then(serde_json::Value::as_str) {
+    for (field, key) in [("collector", "collector"), ("environment", "environment")] {
+        if let Some(value) = scope.get(key).and_then(serde_json::Value::as_str) {
+            if field == "environment" && value.trim().is_empty() {
+                continue;
+            }
             predicates.push(Expr::BinaryOp {
                 left: Box::new(Expr::Column(field.to_string())),
                 op: ast::BinOp::Eq,

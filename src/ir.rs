@@ -420,6 +420,24 @@ pub fn analyze(
     analyze_with_spans(pipeline, options, "", &[], None)
 }
 
+struct AnalysisContext<'a> {
+    schema: &'a Schema,
+    target: Target,
+    policy: &'a QueryPolicy,
+    language_version: &'a str,
+}
+
+impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
+    fn from(options: &'a AnalysisOptions) -> Self {
+        Self {
+            schema: &options.schema,
+            target: options.target,
+            policy: &options.policy,
+            language_version: options.language_version.as_str(),
+        }
+    }
+}
+
 /// Analyze a pipeline while resolving diagnostics against its original tokens.
 pub fn analyze_with_spans(
     pipeline: &Pipeline,
@@ -430,7 +448,7 @@ pub fn analyze_with_spans(
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     analyze_internal(
         pipeline,
-        options,
+        AnalysisContext::from(options),
         source,
         token_spans,
         None,
@@ -448,7 +466,34 @@ pub(crate) fn analyze_with_node_spans(
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     analyze_internal(
         pipeline,
-        options,
+        AnalysisContext::from(options),
+        source,
+        token_spans,
+        Some(node_spans),
+        synthetic_statement_index,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_with_node_spans_and_schema(
+    pipeline: &Pipeline,
+    schema: &Schema,
+    target: Target,
+    policy: &QueryPolicy,
+    language_version: &str,
+    source: &str,
+    token_spans: &[Span],
+    node_spans: &NodeSpans,
+    synthetic_statement_index: Option<usize>,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    analyze_internal(
+        pipeline,
+        AnalysisContext {
+            schema,
+            target,
+            policy,
+            language_version,
+        },
         source,
         token_spans,
         Some(node_spans),
@@ -458,7 +503,7 @@ pub(crate) fn analyze_with_node_spans(
 
 fn analyze_internal(
     pipeline: &Pipeline,
-    options: &AnalysisOptions,
+    options: AnalysisContext<'_>,
     source: &str,
     token_spans: &[Span],
     node_spans: Option<&NodeSpans>,
@@ -515,12 +560,12 @@ fn analyze_internal(
         || SourceSpanCursor::new(source, token_spans),
         |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
     );
-    let all_columns = schema_columns(&options.schema);
-    let restricted = has_field_restriction(&options.policy, &options.schema);
+    let all_columns = schema_columns(options.schema);
+    let restricted = has_field_restriction(options.policy, options.schema);
     let permitted_columns = if restricted {
         all_columns
             .iter()
-            .filter(|column| is_scan_column_allowed(&column.name, &options.policy, &options.schema))
+            .filter(|column| is_scan_column_allowed(&column.name, options.policy, options.schema))
             .cloned()
             .collect::<Vec<_>>()
     } else {
@@ -538,7 +583,7 @@ fn analyze_internal(
         all_columns
             .into_iter()
             .filter(|column| {
-                is_scan_column_allowed(&column.name, &options.policy, &options.schema)
+                is_scan_column_allowed(&column.name, options.policy, options.schema)
                     || synthetic_columns.contains(&column.name)
             })
             .collect::<Vec<_>>()
@@ -590,8 +635,8 @@ fn analyze_internal(
             validate_policy_fields(
                 statement,
                 &derived_fields,
-                &options.policy,
-                &options.schema,
+                options.policy,
+                options.schema,
                 policy_spans,
             )?;
         }
@@ -893,7 +938,7 @@ fn analyze_internal(
     Ok(TypedPipeline {
         output_schema: columns,
         root,
-        language_version: options.language_version.clone(),
+        language_version: options.language_version.to_string(),
         target: options.target,
     })
 }

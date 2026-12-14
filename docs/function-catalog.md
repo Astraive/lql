@@ -63,8 +63,8 @@ Aggregate functions are valid inside `summarize` stages (`src/parser.rs`, `src/i
 | `p95` | — | 1 (numeric) | `p95_<arg>` | `float` (nullable) | `quantile_cont(x, 0.95)` | `quantile(0.95)(x)` | `percentile_cont(0.95) WITHIN GROUP (ORDER BY x)` |
 | `p99` | — | 1 (numeric) | `p99_<arg>` | `float` (nullable) | `quantile_cont(x, 0.99)` | `quantile(0.99)(x)` | `percentile_cont(0.99) WITHIN GROUP (ORDER BY x)` |
 | `percentile` | `quantile` | 2 (numeric `expr, 0..=100`) | `percentile_<p>_<arg>` | `float` (nullable) | `quantile_cont(x, p/100)` | `quantile(p/100)(x)` | `percentile_cont(p/100) WITHIN GROUP (ORDER BY x)` |
-| `first` | — | 1 | `first_<arg>` | `<arg type>` (nullable) | `FIRST(x)` | `any(x)` | `(array_agg(x))[1]` |
-| `last` | — | 1 | `last_<arg>` | `<arg type>` (nullable) | `LAST(x)` | `anyLast(x)` | `(array_agg(x))[array_length(array_agg(x), 1)]` |
+| `first` | — | 1 | `first_<arg>` | `<arg type>` (nullable) | `FIRST(x)` | `any_respect_nulls(x)` | `(array_agg(x))[1]` |
+| `last` | — | 1 | `last_<arg>` | `<arg type>` (nullable) | `LAST(x)` | `anyLast_respect_nulls(x)` | `(array_agg(x))[array_length(array_agg(x), 1)]` |
 
 ## 3. Planned Functions (Not Yet Shipped in `0.5.1`)
 

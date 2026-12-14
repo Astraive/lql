@@ -184,3 +184,18 @@ jobs:
           cargo run -p lql-diff-harness --
           --corpus conformance/v1/corpus.json
           --contract conformance/v1/dialect-contract.json
+
+  cross-repo-ci:
+    name: Cross-Repo Integration CI
+    needs: build
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@269995989ea97083a298f4e13e530126e8097f5a # main
+    with:
+      loza_ref: 269995989ea97083a298f4e13e530126e8097f5a
+      lql_ref: ${{ github.sha }}
+      lozana_ref: 776248acd0ca6840778bd3018568f31fe0112f31
+      build_lql_from_source: true

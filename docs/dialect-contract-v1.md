@@ -25,7 +25,7 @@ This contract documents:
 
 ## 2. Parameter Binding Protocol
 
-All LQL literals and bound `$name` parameters are emitted as ordered bind parameters in `CompiledQuery.parameters` rather than string-interpolated SQL:
+All non-null LQL literals and bound `$name` parameters are emitted as ordered bind parameters in `CompiledQuery.parameters` rather than string-interpolated SQL. `null` literals and `"type": "null"` named parameters compile directly to SQL `NULL` without adding a bind parameter:
 
 | Target | Placeholder Syntax | Native Binding Mechanism |
 | --- | --- | --- |
@@ -39,16 +39,12 @@ All LQL literals and bound `$name` parameters are emitted as ordered bind parame
 
 Every intentional difference below is declared in `conformance/v1/dialect-contract.json` under `dialect_differences` and automatically validated by `lql-diff-harness`.
 
-### 3.1 `null_sort_order` — Default `NULL` Placement in `sort`
-
-- **Rendering:** `ORDER BY expr ASC|DESC` without explicit `NULLS FIRST`/`NULLS LAST`.
-- **Behavior:** Engine defaults for `NULL` ordering can vary by dialect and configuration (`NULLS LAST` vs `NULLS FIRST`).
-- **Harness Rule:** `unordered_rows_when_nullable_sort` — verifies identical row multiset when sorting nullable columns without an explicit non-null filter.
-
-### 3.2 Numeric Result Types (`avg`, `sum`, `count`, `percentile`)
+### 3.1 Numeric Result Types (`avg`, `sum`, `count`, `percentile`)
 
 - **Behavior:** PostgreSQL returns `NUMERIC` for `AVG(bigint)` and `SUM(bigint)`, whereas DuckDB and ClickHouse return `DOUBLE`/`Float64` or `Int64`/`UInt64`.
 - **Harness Normalization:** Numeric values are compared semantically within each case's declared `float_tolerance` (default `1e-6`), while compiled `CompiledQuery.output_schema` types are locked per target in `conformance/v1/golden_plans.json`.
+
+> **Note:** `typeof(expr)` (canonical LQL type labels), `/` on integer operands (floating-point division across DuckDB, ClickHouse, and PostgreSQL), explicit `NULLS LAST` default ordering in `sort`/`top`, and typed `Nullable(...)` raw JSON extraction (preserving SQL `NULL` for missing or JSON `null` fields) are normalized at SQL lowering time and verified for cross-engine parity.
 
 ---
 

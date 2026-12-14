@@ -868,6 +868,138 @@
       }
     },
     {
+      "id": "nulls_coalesce_literal_null",
+      "category": "nulls",
+      "description": "coalesce with leading null literal falls back to message column identically across engines",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | project event_id, msg = coalesce(null, message)",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "msg"],
+        "rows": [["evt-01", "Order placed for O'Reilly"]]
+      }
+    },
+    {
+      "id": "nulls_tolower_literal_null",
+      "category": "nulls",
+      "description": "tolower(null) evaluates to SQL NULL across engines",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | project event_id, lowered = tolower(null)",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "lowered"],
+        "rows": [["evt-01", null]]
+      }
+    },
+    {
+      "id": "nulls_not_in_string_with_null",
+      "category": "nulls",
+      "description": "NOT IN list containing a null literal on a string column applies SQL three-valued logic and returns zero rows",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where service not in (\"auth\", null) | project event_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": []
+      }
+    },
+    {
+      "id": "nulls_not_in_int_with_null",
+      "category": "nulls",
+      "description": "NOT IN list containing a null literal on an integer column applies SQL three-valued logic and returns zero rows",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where status_code not in (2, null) | project event_id | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": []
+      }
+    },
+    {
+      "id": "nulls_if_else_literal_null",
+      "category": "nulls",
+      "description": "if() branch returning a null literal produces SQL NULL for non-matching rows",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id in (\"evt-01\", \"evt-02\") | project event_id, err_dur = if(level = \"error\", duration_ms, null) | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "err_dur"],
+        "rows": [
+          ["evt-01", null],
+          ["evt-02", 1450]
+        ]
+      }
+    },
+    {
+      "id": "nulls_extend_literal_null",
+      "category": "nulls",
+      "description": "extend with a null literal projects SQL NULL",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | extend x = null | project event_id, x",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "x"],
+        "rows": [["evt-01", null]]
+      }
+    },
+    {
+      "id": "nulls_isempty_literal_null",
+      "category": "nulls",
+      "description": "isempty(null) evaluates to true and isnotempty(null) evaluates to false across engines",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" and isempty(null) and not isnotempty(null) | project event_id",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id"],
+        "rows": [["evt-01"]]
+      }
+    },
+    {
+      "id": "nulls_typeof_literal_null",
+      "category": "nulls",
+      "description": "typeof(null) resolves to unknown across DuckDB, ClickHouse, and PostgreSQL",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | project event_id, t = typeof(null)",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "t"],
+        "rows": [["evt-01", "unknown"]]
+      }
+    },
+    {
+      "id": "nulls_named_param_null",
+      "category": "nulls",
+      "description": "Named parameter with type null lowers to SQL NULL identically to a literal null",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id = \"evt-01\" | project event_id, fallback = coalesce($p, service)",
+      "parameters": {
+        "p": { "type": "null", "value": null }
+      },
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "fallback"],
+        "rows": [["evt-01", "checkout"]]
+      }
+    },
+    {
       "id": "nulls_isempty_and_isnotempty",
       "category": "nulls",
       "description": "isempty detects both NULL and empty string on projection column",
@@ -898,14 +1030,19 @@
     {
       "id": "nulls_sort_order_default",
       "category": "nulls",
-      "description": "Sorting nullable column ascending (intentional cross-engine NULLS FIRST/LAST dialect difference)",
+      "description": "Sorting nullable column ascending places NULLs last across all engines",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id in (\"evt-05\", \"evt-07\", \"evt-08\") | project event_id, duration_ms | sort duration_ms asc",
       "ordering": "ordered",
-      "dialect_rule": "null_sort_order",
       "expect": {
-        "kind": "cross_engine_parity"
+        "kind": "rows",
+        "columns": ["event_id", "duration_ms"],
+        "rows": [
+          ["evt-07", 0],
+          ["evt-08", 45],
+          ["evt-05", null]
+        ]
       }
     },
     {
@@ -1054,12 +1191,11 @@
     {
       "id": "arith_integer_division_dialect",
       "category": "arithmetic",
-      "description": "Integer / integer division produces floating-point results across all engines",
+      "description": "Integer / integer division produces floating-point results consistently across all engines",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id = \"evt-10\" | project ratio = duration_ms / 100",
       "ordering": "ordered",
-      "float_tolerance": 1e-6,
       "expect": {
         "kind": "rows",
         "columns": ["ratio"],
@@ -1224,7 +1360,7 @@
     {
       "id": "builtin_typeof_dialect",
       "category": "builtins",
-      "description": "typeof() returns canonical LQL type names across all engines",
+      "description": "typeof() returns normalized canonical LQL type names consistently across all engines",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id = \"evt-01\" | project t_str = typeof(service), t_int = typeof(duration_ms)",

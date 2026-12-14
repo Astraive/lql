@@ -2,12 +2,6 @@
   "contract_version": "1.0",
   "doc_path": "docs/dialect-contract-v1.md",
   "description": "Machine-readable dialect-difference contract and auditable known-failure manifest for LQL conformance v1",
-  "dialect_differences": [
-    {
-      "id": "null_sort_order",
-      "summary": "Default NULL placement in ORDER BY ASC differs across engines when NULLS FIRST/LAST is unspecified: DuckDB/PostgreSQL place NULLs last in ASC, ClickHouse places NULLs last in ASC by default (configurable via nulls_direction).",
-      "validation_mode": "unordered_rows_when_nullable_sort"
-    }
-  ],
+  "dialect_differences": [],
   "known_failures": []
 }

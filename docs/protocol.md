@@ -125,14 +125,13 @@ Compiles an LQL query into a parameterized `CompiledQuery` plan.
 
 ### `check`
 
-Parses and analyzes a query for a target using default `AnalysisOptions`.
+Parses, binds parameters and trusted scope, enforces policy, and analyzes a query for a target using the shared `CompileOptions` engine.
 
-**Parameters (`CheckParams`):**
+**Parameters (`CompileParams`):**
 
-- `query` (`string`, required)
-- `target` (`string`, optional, default `"duckdb"`; accepts `"duckdb"`, `"clickhouse"`, `"postgres"`, `"postgresql"`)
+Same parameters as `compile`: `query`, `target`, `parameters`, `scope`, `schema`, and `policy`.
 
-**Result:** `{ "ok": true }` on success, or `check_failed` with `diagnostics`.
+**Result:** `{ "ok": true, "valid": true, "target": ..., "output_schema": [...], "language_version": "0.1" }` on success, or `check_failed` with `diagnostics`.
 
 ### `complete`
 
@@ -197,14 +196,17 @@ Parses an LQL query and returns its serializable `Pipeline` AST via `lql::ast`.
 
 ## 4. WASM Exports
 
-When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust):
+When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), with `compile`, `check`, `compile_to_*`, `validate`, and `known_fields` serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`):
 
 | Export | Signature | Success Return | Error Return (`JsValue`) |
 | --- | --- | --- | --- |
-| `compile_to_duckdb` | `(input: &str) -> Result<String, JsValue>` | DuckDB SQL string (parameters inlined; trusted-tooling-only) | JSON array string of `Diagnostic` objects (`serde_json::to_string(&bundle.diagnostics)`) |
-| `compile_to_clickhouse` | `(input: &str) -> Result<String, JsValue>` | ClickHouse SQL string (parameters inlined; trusted-tooling-only) | JSON array string of `Diagnostic` objects (`serde_json::to_string(&bundle.diagnostics)`) |
-| `validate` | `(input: &str) -> Result<String, JsValue>` | `"{}"` (empty JSON object string) | JSON array string of `Diagnostic` objects (`serde_json::to_string(&bundle.diagnostics)`) |
-| `known_fields` | `() -> String` | Sorted JSON array string of known field names from `Schema::default_for(Target::DuckDB)` (fallback `"[]"`) | N/A |
+| `compile` | `(input: &str, options: JsValue) -> Result<JsValue, JsValue>` | Structured `CompiledQuery` JS object (`sql`, `params`, `target`, `output_schema`, `language_version`) | Structured JS array of `Diagnostic` objects |
+| `check` | `(input: &str, options: JsValue) -> Result<JsValue, JsValue>` | Structured `CheckResult` JS object (`ok`, `valid`, `target`, `output_schema`, `language_version`) | Structured JS array of `Diagnostic` objects |
+| `compile_to_duckdb` | `(input: &str) -> Result<String, JsValue>` | DuckDB SQL string (parameters inlined; trusted-tooling-only) | Structured JS array of `Diagnostic` objects |
+| `compile_to_clickhouse` | `(input: &str) -> Result<String, JsValue>` | ClickHouse SQL string (parameters inlined; trusted-tooling-only) | Structured JS array of `Diagnostic` objects |
+| `compile_to_postgres` | `(input: &str) -> Result<String, JsValue>` | PostgreSQL SQL string (parameters inlined; trusted-tooling-only) | Structured JS array of `Diagnostic` objects |
+| `validate` | `(input: &str) -> Result<JsValue, JsValue>` | Structured `CheckResult` JS object | Structured JS array of `Diagnostic` objects |
+| `known_fields` | `() -> JsValue` | JS array of known field names from `Schema::default_for(Target::DuckDB)` | N/A |
 | `language_catalog` | `() -> String` | Pretty-printed JSON `LanguageCatalog` string from `language_catalog_json()` (fallback `"{}"`) | N/A |
 | `parse` | `(input: &str) -> Result<String, JsValue>` | JSON string of serialized `Pipeline` AST | JSON array string of `Diagnostic` objects |
 | `ast` | `(input: &str) -> Result<String, JsValue>` | JSON string of serialized `Pipeline` AST (alias for `parse`) | JSON array string of `Diagnostic` objects |
@@ -213,5 +215,3 @@ When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target w
 | `complete` | `(input: &str, position: usize, target: Option<String>, schema_json: Option<String>) -> Result<String, JsValue>` | JSON string of `CompletionResult` | JSON array string of `Diagnostic` objects |
 | `explain` | `(input: &str, target: Option<String>, parameters_json: Option<String>) -> Result<String, JsValue>` | JSON string of redacted `ExplainPlan` | JSON array string of `Diagnostic` objects |
 | `functions` | `() -> String` | Sorted JSON array string of `FunctionMetadata` entries (fallback `"[]"`) | N/A |
-
-PostgreSQL compilation is available via the Rust library (`Target::PostgreSQL`, `compile_to_postgres`, `render_query`), the JSON-RPC `compile` / `check` / `explain` / `complete` methods, and the `target` argument of the WASM `analyze` / `complete` / `explain` exports; it is not currently exported as a separate `compile_to_postgres` `wasm_bindgen` function.

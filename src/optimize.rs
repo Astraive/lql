@@ -37,7 +37,11 @@ enum OptimizeFrame<'a> {
         predicate: &'a crate::ir::TypedExpr,
     },
     Sort {
-        keys: &'a [(crate::ir::TypedExpr, crate::ast::Order)],
+        keys: &'a [(
+            crate::ir::TypedExpr,
+            crate::ast::Order,
+            crate::ast::NullsOrder,
+        )],
     },
     Limit {
         count: usize,
@@ -83,6 +87,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                 source,
                 columns,
                 physical_columns,
+                filtered,
             } => {
                 let mut pruned_columns = columns.clone();
                 let mut pruned_physical = physical_columns.clone();
@@ -94,6 +99,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                     source: source.clone(),
                     columns: pruned_columns,
                     physical_columns: pruned_physical,
+                    filtered: *filtered,
                 };
             }
             RelationNode::Filter {
@@ -117,7 +123,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                     RequiredColumns::All => RequiredColumns::All,
                     RequiredColumns::Subset(mut req) => {
                         let mut needs_all = false;
-                        for (expr, _) in keys {
+                        for (expr, _, _) in keys {
                             if collect_expr_columns(&expr.expr, &mut req) {
                                 needs_all = true;
                             }
@@ -489,7 +495,7 @@ fn collect_expr_columns(root: &Expr, out: &mut HashSet<String>) -> bool {
 /// Expressions containing division/modulo, regex matching, type casts,
 /// domain-restricted math (`log`, `sqrt`), `substring`, `bin`, `round`, or
 /// unknown functions are conservatively treated as fallible and preserved.
-fn is_safe_to_eliminate(root: &Expr) -> bool {
+pub(crate) fn is_safe_to_eliminate(root: &Expr) -> bool {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         match expr {

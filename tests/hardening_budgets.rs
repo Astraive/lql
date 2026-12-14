@@ -270,7 +270,8 @@ fn cross_dialect_single_evaluation_sql_for_between_isempty_isnotempty_and_extend
             target,
         )
         .expect("null bound in between is allowed");
-        assert_eq!(null_between.parameters.len(), 2);
+        assert_eq!(null_between.parameters.len(), 1);
+        assert!(null_between.sql.contains("BETWEEN NULL AND"));
 
         let dynamic_between =
             render_query("from events | where attrs.latency between 1 and 50", target)
@@ -295,8 +296,8 @@ fn cross_dialect_single_evaluation_sql_for_between_isempty_isnotempty_and_extend
 
         let null_isempty =
             render_query("from events | where isempty(null)", target).expect("isempty(null)");
-        assert_eq!(null_isempty.parameters.len(), 1);
-        assert!(null_isempty.sql.contains("COALESCE("));
+        assert_eq!(null_isempty.parameters.len(), 0);
+        assert!(null_isempty.sql.contains("(COALESCE(NULL, '') = '')"));
 
         // Extend append vs replacement
         let extend_append =

@@ -217,6 +217,169 @@ fn parameter_limit_is_enforced_on_shared_render_path() {
         .contains("parameter count exceeds policy limit"));
 }
 
+fn rpc_compile_with_schema(
+    query: &str,
+    target: &str,
+    policy: Option<Value>,
+    schema: Option<Value>,
+    scope: Option<Value>,
+) -> Value {
+    let mut params = json!({"query": query, "target": target});
+    if let Some(policy) = policy {
+        params["policy"] = policy;
+    }
+    if let Some(schema) = schema {
+        params["schema"] = schema;
+    }
+    if let Some(scope) = scope {
+        params["scope"] = scope;
+    }
+    let input = format!(
+        "{}\n",
+        json!({
+            "id": 1,
+            "method": "compile",
+            "protocol_version": 1,
+            "language_version": "0.1",
+            "params": params,
+        })
+    );
+    let mut output = Vec::new();
+    serve_stdio(Cursor::new(input), &mut output).unwrap();
+    serde_json::from_slice(&output).unwrap()
+}
+
+fn schema_doc_with_private(private_fields: &[&str]) -> Value {
+    let mut document: Value =
+        serde_json::from_str(include_str!("../schemas/loza-v1.json")).expect("bundled schema");
+    for field in document["sources"]["events"]["fields"]
+        .as_array_mut()
+        .expect("events fields")
+    {
+        if let Some(name) = field.get("name").and_then(Value::as_str) {
+            if private_fields.contains(&name) {
+                field["sensitivity"] = json!("private");
+            }
+        }
+    }
+    document
+}
+
+#[test]
+fn unified_field_policy_and_scan_pruning_match_across_entry_points_and_targets() {
+    let schema_doc = schema_doc_with_private(&["user.email"]);
+
+    for (target, rpc_target) in [
+        (Target::DuckDB, "duckdb"),
+        (Target::ClickHouse, "clickhouse"),
+        (Target::PostgreSQL, "postgres"),
+    ] {
+        let mut schema = Schema::from_document(&schema_doc, "events").expect("schema");
+        if matches!(target, Target::ClickHouse) {
+            schema.table = "loza_events".to_string();
+        }
+
+        // Explicit references to schema-private child, its parent, raw, and wildcard fail consistently.
+        for (query, expected_code) in [
+            ("from events | project user.email", "LQL120"),
+            ("from events | project user", "LQL120"),
+            ("from events | project raw", "LQL120"),
+            ("from events | project *", "LQL123"),
+        ] {
+            let direct = render_query_with_options(
+                query,
+                target,
+                &Value::Null,
+                &Value::Null,
+                schema.clone(),
+                QueryPolicy::default(),
+            )
+            .expect_err("direct render must reject");
+            assert_eq!(
+                direct.diagnostics[0].code, expected_code,
+                "{target:?} {query}"
+            );
+
+            let dry_run = validate_query_with_options(
+                query,
+                target,
+                &Value::Null,
+                &Value::Null,
+                schema.clone(),
+                QueryPolicy::default(),
+            )
+            .expect_err("dry run must reject");
+            assert_eq!(
+                dry_run.diagnostics[0].code, expected_code,
+                "{target:?} {query}"
+            );
+
+            let pipeline = lql::parse(query).expect("parse");
+            let validated = lql::validate::validate_for_target(
+                &pipeline,
+                target,
+                QueryPolicy::default(),
+                schema.clone(),
+            )
+            .expect_err("validate_for_target must reject");
+            assert_eq!(
+                validated.diagnostics[0].code, expected_code,
+                "{target:?} {query}"
+            );
+
+            let compat = lql::compile_with_policy(
+                query,
+                target,
+                &Value::Null,
+                &Value::Null,
+                schema.clone(),
+                QueryPolicy::default(),
+            );
+            assert!(compat.is_err(), "{target:?} {query}");
+
+            let rpc =
+                rpc_compile_with_schema(query, rpc_target, None, Some(schema_doc.clone()), None);
+            assert!(!rpc_accepted(&rpc), "{target:?} {query}: {rpc}");
+            assert_eq!(rpc["error"]["diagnostics"][0]["code"], expected_code);
+        }
+
+        // Unprojected query under schema sensitivity prunes user, user.email, and raw consistently.
+        let direct_plan = render_query_with_options(
+            "from events | limit 5",
+            target,
+            &Value::Null,
+            &Value::Null,
+            schema.clone(),
+            QueryPolicy::default(),
+        )
+        .expect("direct unprojected query must succeed");
+        let rpc_resp = rpc_compile_with_schema(
+            "from events | limit 5",
+            rpc_target,
+            None,
+            Some(schema_doc.clone()),
+            None,
+        );
+        assert!(rpc_accepted(&rpc_resp), "{target:?}: {rpc_resp}");
+        let rpc_columns: Vec<&str> = rpc_resp["result"]["plan"]["output_schema"]
+            .as_array()
+            .expect("output_schema array")
+            .iter()
+            .map(|c| c["name"].as_str().expect("column name"))
+            .collect();
+        let direct_columns: Vec<&str> = direct_plan
+            .output_schema
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(rpc_columns, direct_columns, "{target:?}");
+        assert!(!rpc_columns.contains(&"user"));
+        assert!(!rpc_columns.contains(&"user.email"));
+        assert!(!rpc_columns.contains(&"raw"));
+        assert!(rpc_columns.contains(&"user.id"));
+    }
+}
+
 #[test]
 fn canonical_schema_supports_nested_unions_parent_span_id_dropped_state_and_timestamps() {
     let schema = Schema::loza_v1(Target::DuckDB);

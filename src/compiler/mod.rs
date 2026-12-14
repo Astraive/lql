@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 pub enum Target {
     DuckDB,
     ClickHouse,
+    #[serde(alias = "postgres")]
     PostgreSQL,
 }
 impl Target {
@@ -25,6 +26,16 @@ impl Target {
             Self::DuckDB => "duckdb",
             Self::ClickHouse => "clickhouse",
             Self::PostgreSQL => "postgresql",
+        }
+    }
+
+    /// Parse a target dialect name (`duckdb`, `clickhouse`, `postgres`, `postgresql`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "duckdb" => Ok(Self::DuckDB),
+            "clickhouse" => Ok(Self::ClickHouse),
+            "postgres" | "postgresql" => Ok(Self::PostgreSQL),
+            _ => Err(format!("unsupported target '{value}'")),
         }
     }
 }
@@ -210,6 +221,7 @@ fn render_relation_into(
                 source,
                 columns,
                 physical_columns,
+                filtered: _,
             } => {
                 let table = quote_identifier(source, ctx.target);
                 if columns.is_empty() {
@@ -236,7 +248,17 @@ fn render_relation_into(
                                         Some(Span::empty(0)),
                                     ))
                                 })?;
-                                ctx.push_str(expr)?;
+                                if ctx.target == Target::DuckDB {
+                                    ctx.push_str("CASE WHEN json_valid(")?;
+                                    ctx.push_str(&table)?;
+                                    ctx.push_char('.')?;
+                                    ctx.push_quoted_ident(&mapping.physical)?;
+                                    ctx.push_str(") THEN ")?;
+                                    ctx.push_str(expr)?;
+                                    ctx.push_str(" END")?;
+                                } else {
+                                    ctx.push_str(expr)?;
+                                }
                             }
                             Some(mapping) => {
                                 ctx.push_str(&table)?;
@@ -389,13 +411,15 @@ fn render_relation_into(
             }
             RelationNode::Sort { keys, .. } => {
                 ctx.push_str(") AS q ORDER BY ")?;
-                for (index, (expr, order)) in keys.iter().enumerate() {
+                for (index, (expr, order, nulls)) in keys.iter().enumerate() {
                     if index > 0 {
                         ctx.push_str(", ")?;
                     }
                     render_typed_expr_into(expr, ctx, "q")?;
                     ctx.push_char(' ')?;
                     ctx.push_str(&order.to_string())?;
+                    ctx.push_char(' ')?;
+                    ctx.push_str(&nulls.to_string())?;
                 }
             }
             RelationNode::Limit { count, .. } => {
@@ -489,7 +513,7 @@ fn render_aggregate_into(
                 ctx.push_char(')')?;
             }
             Target::ClickHouse => {
-                ctx.push_str("any(")?;
+                ctx.push_str("any_respect_nulls(")?;
                 render_typed_expr_into(value, ctx, alias)?;
                 ctx.push_char(')')?;
             }
@@ -506,7 +530,7 @@ fn render_aggregate_into(
                 ctx.push_char(')')?;
             }
             Target::ClickHouse => {
-                ctx.push_str("anyLast(")?;
+                ctx.push_str("anyLast_respect_nulls(")?;
                 render_typed_expr_into(value, ctx, alias)?;
                 ctx.push_char(')')?;
             }
@@ -588,7 +612,11 @@ fn render_expr_into(
                 ctx.push_quoted_ident(name)
             }
         }
-        Expr::Parameter(_) => ctx.push_bind(ValueType::Dynamic, Value::Null),
+        Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL103",
+            format!("missing parameter '${name}'"),
+            Some(span),
+        ))),
         Expr::Literal(lit) => render_literal_into(lit, root_field_type, ctx),
         Expr::Wildcard => ctx.push_char('*'),
         Expr::UnaryOp { op, expr: inner } => {
@@ -760,6 +788,12 @@ fn render_expr_into(
             values,
             negated,
         } => {
+            // ClickHouse's default `transform_null_in = 0` treats NULL in an IN/NOT IN
+            // tuple as non-matching instead of applying SQL three-valued logic.
+            let wrap_ch_null = ctx.target == Target::ClickHouse && values.iter().any(is_null_expr);
+            if wrap_ch_null {
+                ctx.push_char('(')?;
+            }
             render_expr_into(value, None, Span::empty(0), ctx, alias)?;
             ctx.push_str(if *negated { " NOT IN (" } else { " IN (" })?;
             for (index, item) in values.iter().enumerate() {
@@ -768,7 +802,11 @@ fn render_expr_into(
                 }
                 render_expr_into(item, None, Span::empty(0), ctx, alias)?;
             }
-            ctx.push_char(')')
+            ctx.push_char(')')?;
+            if wrap_ch_null {
+                ctx.push_str(if *negated { " AND NULL)" } else { " OR NULL)" })?;
+            }
+            Ok(())
         }
         Expr::Between {
             expr: value,
@@ -893,7 +931,10 @@ fn render_expr_into(
                     render_unary_fn_into(prefix, &args[0], ")", ctx, alias)
                 }
                 "coalesce" => render_args_fn_into("COALESCE(", args, ctx, alias),
-                "now" => ctx.push_str("NOW()"),
+                "now" => match ctx.target {
+                    Target::DuckDB => ctx.push_str("CAST(NOW() AS TIMESTAMP)"),
+                    _ => ctx.push_str("NOW()"),
+                },
                 "isempty" => {
                     ctx.push_str("(COALESCE(")?;
                     render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
@@ -1053,7 +1094,7 @@ fn render_typeof_into(
             push_type_expr(ctx)?;
             ctx.push_str(" LIKE 'map%' THEN 'object' WHEN ")?;
             push_type_expr(ctx)?;
-            ctx.push_str(" = 'sqlnull' THEN 'unknown' ELSE ")?;
+            ctx.push_str(" IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE ")?;
             push_type_expr(ctx)?;
             ctx.push_str(" END")
         }
@@ -1157,6 +1198,9 @@ fn render_literal_into(
     if let Literal::Duration(duration) = lit {
         return render_duration_into(duration, ctx);
     }
+    if matches!(lit, Literal::Null) {
+        return ctx.push_str("NULL");
+    }
     let (value, inferred) = match lit {
         Literal::String(s) => (json!(s), ValueType::String),
         Literal::Timestamp(s) => (json!(s), ValueType::Timestamp),
@@ -1164,8 +1208,7 @@ fn render_literal_into(
         Literal::Integer(n) => (json!(n), ValueType::Int),
         Literal::Float(n) => (json!(n), ValueType::Float),
         Literal::Bool(b) => (json!(b), ValueType::Bool),
-        Literal::Null => (Value::Null, ValueType::Unknown),
-        Literal::Duration(_) => unreachable!("duration handled above"),
+        Literal::Null | Literal::Duration(_) => unreachable!("null and duration handled above"),
     };
     let bound_type = match ty {
         Some(explicit) if *explicit != ValueType::Unknown => explicit.clone(),
@@ -1401,7 +1444,9 @@ mod tests {
         let optimized = crate::optimize::optimize(&typed);
         let sql = render(&optimized, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.message') AS \"message\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\""
+        ));
         assert!(!sql.contains("\"events\".\"ts\""));
         assert!(!sql.contains("'$.attrs'"));
     }
@@ -1430,7 +1475,9 @@ mod tests {
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.raw') AS \"raw\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.raw') END AS \"raw\""
+        ));
     }
 
     #[test]
@@ -1497,6 +1544,7 @@ mod tests {
                             storage: "column".to_string(),
                             expression: None,
                         }],
+                        filtered: false,
                     }),
                     name: alias.to_string(),
                     expr: TypedExpr {
@@ -1544,6 +1592,7 @@ mod tests {
                     storage: "raw".to_string(),
                     expression: None,
                 }],
+                filtered: false,
             },
             output_schema: columns,
             language_version: "0.1".to_string(),

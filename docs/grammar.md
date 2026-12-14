@@ -61,13 +61,13 @@ stage          = where_stage
 | Source | `from` | `from <source>` (`events`, `traces`, `incidents`, or declared table name) |
 | Filter | `where` | `where <expr>` |
 | Summarize | `summarize` | `summarize <agg_item> ("," <agg_item>)* [ "by" <expr_list> ]` |
-| Sort | `sort`, `order` | `sort <expr> [asc\|desc] ("," <expr> [asc\|desc])*` (default order: `desc`; `ascending`/`descending` also accepted) |
+| Sort | `sort`, `order` | `sort <expr> [asc\|desc] [nulls first\|last] ("," <expr> [asc\|desc] [nulls first\|last])*` (default order: `desc`; default nulls: `nulls last`; `ascending`/`descending` also accepted) |
 | Limit | `limit`, `take` | `limit <non_negative_int>` |
 | Offset | `offset`, `skip` | `offset <non_negative_int>` |
 | Distinct | `distinct` | `distinct <expr_list>` |
 | Project | `project`, `select` | `project <project_item> ("," <project_item>)*` where `<project_item> = [ <ident> "=" ] <expr>` |
 | Extend | `extend` | `extend <ident> "=" <expr>` |
-| Top | `top` | `top <non_negative_int> [asc\|desc] "by" <expr_list>` (default order: `desc`) |
+| Top | `top` | `top <non_negative_int> [asc\|desc] [nulls first\|last] "by" <expr_list> [asc\|desc] [nulls first\|last]` (default order: `desc`; default nulls: `nulls last`) |
 | Timeseries | `timeseries`, `time_series` | `timeseries <duration>` |
 
 ### Aggregation Syntax
@@ -116,7 +116,6 @@ The following syntax appears in [`PLAN.md`](../PLAN.md) as planned future work a
 
 - `let name = expr` bindings
 - `project-away` and `project-rename`
-- `sort by` with explicit `nulls first` / `nulls last`
 - `countif` and `sumif` aggregates
 - `union` / `union all`, `join`, and window functions (`partition by` / `order by` / frames)
 - Bracket indexing syntax such as `attrs["region"]` (use dotted `attrs.region` in `0.5.1`)

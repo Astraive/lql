@@ -3,6 +3,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -299,29 +300,18 @@ fn compile(id: Value, params: Value) -> RpcResponse {
     };
     match crate::compile_with_options(&query, &options) {
         Ok(plan) => success(id, json!({ "plan": plan })),
-        Err(bundle) => {
-            if let SchemaSource::Document(ref document) = options.schema {
-                if bundle
-                    .diagnostics
-                    .first()
-                    .is_some_and(|diagnostic| diagnostic.code == "LQL110")
-                {
-                    if let Err(error) = schema_for_query(&query, document, options.target) {
-                        return failure(id, "invalid_schema", &error, Some(bundle));
-                    }
-                }
-            }
-            failure(id, "compile_failed", "LQL compilation failed", Some(bundle))
-        }
+        Err(bundle) => failure(id, "compile_failed", "LQL compilation failed", Some(bundle)),
     }
 }
 
-fn schema_for_query(query: &str, document: &Value, target: Target) -> Result<Schema, String> {
-    let default = || Schema::loza_v1(target);
+fn schema_for_query(
+    pipeline: &crate::Pipeline,
+    document: &Value,
+    target: Target,
+) -> Result<Cow<'static, Schema>, String> {
     if document.is_null() {
-        return Ok(default());
+        return Ok(Cow::Borrowed(Schema::default_ref(target)));
     }
-    let pipeline = crate::parse_diagnostics(query).map_err(|error| error.to_string())?;
     let Some(crate::Statement::From(source)) = pipeline.statements.first() else {
         return Err("query must start with a source".to_string());
     };
@@ -331,7 +321,7 @@ fn schema_for_query(query: &str, document: &Value, target: Target) -> Result<Sch
         Source::Incidents => "incidents",
         Source::Table(name) => name,
     };
-    Schema::from_document(document, source_name)
+    Schema::from_document(document, source_name).map(Cow::Owned)
 }
 
 /// Resolve an optional schema document for completion on potentially incomplete
@@ -433,12 +423,19 @@ fn explain_rpc(id: Value, params: Value) -> RpcResponse {
         Ok(policy) => policy,
         Err(error) => return failure(id, "invalid_policy", &error, None),
     };
-    let schema = match schema_for_query(&params.query, &params.schema, target) {
+    let parsed = match crate::parse_with_node_spans(&params.query) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let bundle = crate::structured_error(&params.query, error);
+            return failure(id, "explain_failed", "LQL explain failed", Some(bundle));
+        }
+    };
+    let schema = match schema_for_query(&parsed.pipeline, &params.schema, target) {
         Ok(schema) => schema,
         Err(error) => return failure(id, "invalid_schema", &error, None),
     };
     let options = crate::AnalysisOptions {
-        schema,
+        schema: schema.into_owned(),
         target,
         policy,
         language_version: LANGUAGE_VERSION.to_string(),
@@ -792,7 +789,11 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["error"]["code"], "invalid_schema");
+        assert_eq!(response["error"]["code"], "compile_failed");
+        assert!(response["error"]["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid raw_decrypt_function"));
     }
 
     fn check_response(id: u32, target: &str) -> Value {
@@ -1000,6 +1001,58 @@ mod tests {
         let ast_err = rpc_call(37, "ast", json!({"query": "not a valid query"}));
         assert_eq!(ast_err["error"]["code"], "ast_failed");
         assert!(ast_err["error"]["diagnostics"].is_array());
+    }
+
+    #[test]
+    fn rpc_compile_and_check_reject_syntax_errors_with_diagnostics() {
+        let query = "from events | where @#$%";
+        let expected = crate::parse_diagnostics(query).unwrap_err().diagnostics;
+
+        let compile_resp = compile(json!(30), json!({"query": query, "target": "duckdb"}));
+        let compile_err = compile_resp.error.expect("compile error");
+        assert_eq!(compile_err.code, "compile_failed");
+        assert_eq!(compile_err.diagnostics.unwrap(), expected);
+
+        let check_resp = check(json!(31), json!({"query": query, "target": "duckdb"}));
+        let check_err = check_resp.error.expect("check error");
+        assert_eq!(check_err.code, "check_failed");
+        assert_eq!(check_err.diagnostics.unwrap(), expected);
+    }
+
+    #[test]
+    fn schema_for_query_borrows_default_and_owns_custom_without_polluting_cache() {
+        let pipeline = crate::parse("from events | project service").unwrap();
+        let default_schema = schema_for_query(&pipeline, &Value::Null, Target::DuckDB).unwrap();
+        assert!(matches!(default_schema, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(
+            default_schema.as_ref(),
+            Schema::default_ref(Target::DuckDB)
+        ));
+
+        let custom_doc = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "custom_events",
+                    "fields": [{
+                        "name": "custom_only",
+                        "field_type": "string",
+                        "physical": {
+                            "column": "payload",
+                            "storage": "raw"
+                        }
+                    }]
+                }
+            }
+        });
+        let custom_schema = schema_for_query(&pipeline, &custom_doc, Target::DuckDB).unwrap();
+        assert!(matches!(custom_schema, Cow::Owned(_)));
+        assert_eq!(custom_schema.table, "custom_events");
+        assert!(custom_schema.has_field("custom_only"));
+
+        let cached = Schema::default_ref(Target::DuckDB);
+        assert_eq!(cached.table, "events");
+        assert!(!cached.has_field("custom_only"));
     }
 
     #[test]

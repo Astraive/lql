@@ -12,11 +12,6 @@
   },
   "dialect_differences": [
     {
-      "id": "null_sort_order",
-      "summary": "Default NULL placement in ORDER BY ASC differs across engines when NULLS FIRST/LAST is unspecified: DuckDB/PostgreSQL place NULLs last in ASC, ClickHouse places NULLs last in ASC by default (configurable via nulls_direction).",
-      "validation_mode": "unordered_rows_when_nullable_sort"
-    },
-    {
       "id": "clickhouse_json_extract_null_as_empty",
       "summary": "ClickHouse JSONExtractString returns empty string '' rather than SQL NULL when a JSON property is missing or JSON null, whereas DuckDB json_extract_string and PostgreSQL jsonb ->> return SQL NULL.",
       "validation_mode": "per_engine_expected",

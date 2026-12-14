@@ -105,7 +105,8 @@ pub enum RelationNode {
     },
     Sort {
         input: Box<RelationNode>,
-        keys: Vec<(TypedExpr, Order)>,
+        #[serde(deserialize_with = "crate::ast::deserialize_sort_keys")]
+        keys: Vec<(TypedExpr, Order, NullsOrder)>,
         columns: Vec<TypedColumn>,
     },
     Limit {
@@ -750,20 +751,24 @@ fn analyze_internal(
                     columns: output,
                 }
             }
-            Statement::Sort { field, order } => {
+            Statement::Sort {
+                field,
+                order,
+                nulls,
+            } => {
                 let typed = type_expr(field, &columns, options.target, spans)?;
                 RelationNode::Sort {
                     input: Box::new(root),
-                    keys: vec![(typed, *order)],
+                    keys: vec![(typed, *order, *nulls)],
                     columns: columns.clone(),
                 }
             }
             Statement::SortBy { keys } => {
                 let typed = keys
                     .iter()
-                    .map(|(field, order)| {
+                    .map(|(field, order, nulls)| {
                         type_expr(field, &columns, options.target, spans)
-                            .map(|typed| (typed, *order))
+                            .map(|typed| (typed, *order, *nulls))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 RelationNode::Sort {
@@ -772,10 +777,17 @@ fn analyze_internal(
                     columns: columns.clone(),
                 }
             }
-            Statement::Top { count, by, order } => {
+            Statement::Top {
+                count,
+                by,
+                order,
+                nulls,
+            } => {
                 let keys = by
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans).map(|t| (t, *order)))
+                    .map(|e| {
+                        type_expr(e, &columns, options.target, spans).map(|t| (t, *order, *nulls))
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let sorted = RelationNode::Sort {
                     input: Box::new(root),
@@ -977,7 +989,7 @@ fn validate_policy_fields(
 ) -> Result<(), DiagnosticBundle> {
     let expressions: Vec<&Expr> = match statement {
         Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
-        Statement::SortBy { keys } => keys.iter().map(|(expr, _)| expr).collect(),
+        Statement::SortBy { keys } => keys.iter().map(|(expr, _, _)| expr).collect(),
         Statement::Summarize { aggregations, by } => aggregations
             .iter()
             .filter_map(|aggregation| aggregation.arg.as_ref())

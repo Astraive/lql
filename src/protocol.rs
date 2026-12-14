@@ -775,7 +775,11 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["error"]["code"], "invalid_schema");
+        assert_eq!(response["error"]["code"], "compile_failed");
+        assert!(response["error"]["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid raw_decrypt_function"));
     }
 
     fn check_response(id: u32, target: &str) -> Value {

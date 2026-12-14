@@ -1030,14 +1030,19 @@
     {
       "id": "nulls_sort_order_default",
       "category": "nulls",
-      "description": "Sorting nullable column ascending (intentional cross-engine NULLS FIRST/LAST dialect difference)",
+      "description": "Sorting nullable column ascending places NULLs last across all engines",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id in (\"evt-05\", \"evt-07\", \"evt-08\") | project event_id, duration_ms | sort duration_ms asc",
       "ordering": "ordered",
-      "dialect_rule": "null_sort_order",
       "expect": {
-        "kind": "cross_engine_parity"
+        "kind": "rows",
+        "columns": ["event_id", "duration_ms"],
+        "rows": [
+          ["evt-07", 0],
+          ["evt-08", 45],
+          ["evt-05", null]
+        ]
       }
     },
     {

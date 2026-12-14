@@ -23,7 +23,10 @@ pub mod validate;
 use crate::ast::Literal;
 use std::collections::HashSet;
 
-pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline, Statement};
+pub use ast::{
+    AggExpr, Expr, NullsOrder, Order, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline,
+    Statement,
+};
 pub use catalog::{
     language_catalog, language_catalog_json, AritySpec, FunctionCatalogEntry, LanguageCatalog,
     ReturnTypeSpec, CONTRACT_VERSION,
@@ -626,7 +629,7 @@ fn bind_pipeline(
             }
             Statement::Sort { field, .. } => bind_expr(field, parameters, &mut span_cursor)?,
             Statement::SortBy { keys } => {
-                for (field, _) in keys {
+                for (field, _, _) in keys {
                     bind_expr(field, parameters, &mut span_cursor)?;
                 }
             }
@@ -656,7 +659,7 @@ fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String
             collect_expr_parameters(expr, used)
         }
         Statement::SortBy { keys } => {
-            for (expr, _) in keys {
+            for (expr, _, _) in keys {
                 collect_expr_parameters(expr, used);
             }
         }

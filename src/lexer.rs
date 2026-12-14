@@ -32,6 +32,7 @@ pub enum Token {
     As,
     Asc,
     Desc,
+    Nulls,
     And,
     Or,
     Not,
@@ -113,6 +114,7 @@ impl std::fmt::Display for Token {
             Token::As => f.write_str("as"),
             Token::Asc => f.write_str("asc"),
             Token::Desc => f.write_str("desc"),
+            Token::Nulls => f.write_str("nulls"),
             Token::And => f.write_str("and"),
             Token::Or => f.write_str("or"),
             Token::Not => f.write_str("not"),
@@ -284,6 +286,12 @@ pub const WORD_SPECS: &[WordSpec] = &[
         aliases: &["descending"],
         category: WordCategory::Keyword,
         token: || Token::Desc,
+    },
+    WordSpec {
+        canonical: "nulls",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Nulls,
     },
     WordSpec {
         canonical: "and",
@@ -948,6 +956,15 @@ mod tests {
     }
 
     #[test]
+    fn sort_nulls_keywords() {
+        let tokens =
+            tokenize("from events | sort duration_ms desc nulls first, event_id asc nulls last");
+        assert!(tokens.contains(&Token::Nulls));
+        assert!(tokens.contains(&Token::First));
+        assert!(tokens.contains(&Token::Last));
+    }
+
+    #[test]
     fn read_number_overflow_with_unknown_suffix_reports_utf8_byte_offset() {
         // 9223372036854775808 is i64::MAX + 1 (valid u64, overflows i64), hitting
         // the unknown-duration-suffix fallback branch in Lexer::read_number.
@@ -1056,6 +1073,7 @@ mod tests {
             (Token::As, "as"),
             (Token::Asc, "asc"),
             (Token::Desc, "desc"),
+            (Token::Nulls, "nulls"),
             (Token::And, "and"),
             (Token::Or, "or"),
             (Token::Not, "not"),

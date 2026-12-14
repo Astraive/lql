@@ -311,3 +311,176 @@ fn live_query_fixture_redaction_contract() {
         );
     }
 }
+
+fn require_live_collector() -> bool {
+    matches!(
+        std::env::var("LOZA_REQUIRE_LIVE_COLLECTOR")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// Executes all HTTP cases in `clients/fixtures/live-query-v1.json` (`typed scoped query`,
+/// `diagnostics`, and `bounded limit`) against a running `loza-collector` when
+/// `LOZA_LIVE_COLLECTOR_URL` is configured. Fails instead of skipping when
+/// `LOZA_REQUIRE_LIVE_COLLECTOR=1` is set without an endpoint.
+#[test]
+fn live_query_fixtures_execute_against_live_collector() {
+    let endpoint = match std::env::var("LOZA_LIVE_COLLECTOR_URL") {
+        Ok(value) if !value.trim().is_empty() => value.trim().trim_end_matches('/').to_string(),
+        _ => {
+            if require_live_collector() {
+                panic!(
+                    "LOZA_REQUIRE_LIVE_COLLECTOR is enabled, but LOZA_LIVE_COLLECTOR_URL is unset"
+                );
+            }
+            return;
+        }
+    };
+    let collector = std::env::var("LOZA_LIVE_COLLECTOR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "demo".to_string());
+    let env_name = std::env::var("LOZA_LIVE_ENV")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let api_key = std::env::var("LOZA_LIVE_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../fixtures/live-query-v1.json"))
+            .expect("valid live-query fixture");
+    let cases = fixture["cases"]
+        .as_array()
+        .expect("fixture cases must be an array");
+
+    // Seed evt-1 into the target collector so the typed scoped query returns 1 row.
+    let http = reqwest::blocking::Client::new();
+    let seed_url = format!("{endpoint}/collectors/{collector}/events");
+    let seed_event = serde_json::json!({
+        "schema_version": "v1",
+        "event_version": "v1",
+        "event_id": "evt-1",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "service": "lql-live-fixture",
+        "event": "fixture.seeded",
+        "kind": "event",
+        "level": "info",
+        "outcome": "success"
+    });
+    let mut seed_req = http
+        .post(&seed_url)
+        .header("X-Loza-Env", &env_name)
+        .json(&seed_event);
+    if let Some(ref key) = api_key {
+        seed_req = seed_req.bearer_auth(key);
+    }
+    let seed_resp = seed_req
+        .send()
+        .expect("failed to seed fixture event into live collector");
+    assert!(
+        seed_resp.status().is_success(),
+        "seeding fixture event failed with status {}: {}",
+        seed_resp.status(),
+        seed_resp.text().unwrap_or_default()
+    );
+
+    let client = Client::new(ConnectionConfig {
+        endpoint: Some(endpoint),
+        collector: Some(collector.clone()),
+        api_key,
+        env: Some(env_name),
+        service: Some("lql-live-fixture".into()),
+        ..Default::default()
+    })
+    .expect("valid live collector client configuration");
+
+    let mut executed_http_cases = 0usize;
+    for case in cases {
+        let name = case["name"].as_str().expect("fixture case name");
+        let Some(query) = case.get("query").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let params: HashMap<String, QueryValue> = case
+            .get("parameters")
+            .and_then(serde_json::Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, v)| {
+                        let qv: QueryValue =
+                            serde_json::from_value(v.clone()).expect("valid QueryValue in fixture");
+                        (k.clone(), qv)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let limit = case["limit"].as_u64().expect("fixture limit") as usize;
+
+        match name {
+            "typed scoped query" => {
+                if let Some(expected_path) = case["expected_path"].as_str() {
+                    assert_eq!(expected_path, format!("/collectors/{collector}/lql/query"));
+                }
+                let expected_rows = case["expected_row_count"]
+                    .as_u64()
+                    .expect("expected_row_count") as usize;
+                let result = client
+                    .query(query, params, limit)
+                    .expect("typed scoped query must succeed against live collector");
+                assert_eq!(
+                    result.row_count, expected_rows,
+                    "typed scoped query row_count mismatch: {result:?}"
+                );
+                assert_eq!(result.rows.len(), expected_rows);
+                executed_http_cases += 1;
+            }
+            "diagnostics" => {
+                let expected_status =
+                    case["expected_status"].as_u64().expect("expected_status") as u16;
+                let err = client
+                    .query(query, params, limit)
+                    .expect_err("diagnostics fixture query must fail");
+                assert_eq!(
+                    err.status,
+                    Some(expected_status),
+                    "unexpected error: {err:?}"
+                );
+                assert_eq!(
+                    err.category,
+                    ErrorCategory::Diagnostics,
+                    "expected Diagnostics category, got {err:?}"
+                );
+                assert!(
+                    !err.diagnostics.is_empty(),
+                    "expected structured diagnostics in 400 response"
+                );
+                executed_http_cases += 1;
+            }
+            "bounded limit" => {
+                let expected_limit =
+                    case["expected_limit"].as_u64().expect("expected_limit") as usize;
+                let result = client
+                    .query(query, params, limit)
+                    .expect("bounded limit query must succeed against live collector");
+                assert!(
+                    result.row_count <= expected_limit,
+                    "row_count {} exceeded expected_limit {}",
+                    result.row_count,
+                    expected_limit
+                );
+                assert!(result.row_count >= 1, "expected at least the seeded event");
+                executed_http_cases += 1;
+            }
+            other => panic!("unhandled HTTP fixture case: {other}"),
+        }
+    }
+    assert_eq!(
+        executed_http_cases, 3,
+        "expected all 3 HTTP cases in live-query-v1.json to execute"
+    );
+}

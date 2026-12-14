@@ -441,6 +441,8 @@ mod cli {
     fn run_query(args: &[String], json_output: bool) {
         let config =
             connection_config(args).unwrap_or_else(|error| emit_message_error(json_output, &error));
+        let limit =
+            query_limit(args).unwrap_or_else(|error| emit_message_error(json_output, &error));
         let source =
             query_source(args).unwrap_or_else(|error| emit_message_error(json_output, &error));
         let params =
@@ -448,8 +450,8 @@ mod cli {
         let client = Client::new(config)
             .unwrap_or_else(|error| emit_message_error(json_output, &error.to_string()));
         let result = client
-            .query(&source, params, query_limit(args))
-            .unwrap_or_else(|error| emit_message_error(json_output, &error.to_string()));
+            .query(&source, params, limit)
+            .unwrap_or_else(|error| emit_query_error(json_output, &error, &source));
         let format = output_format(args, json_output);
         print_result(&result, &format);
     }
@@ -462,9 +464,9 @@ mod cli {
         let endpoint = flag_value(args, "--endpoint");
         let collector = flag_value(args, "--collector");
         let database_connection = flag_value(args, "--database-connection");
-        let api_key = flag_value(args, "--api-key-env").and_then(|name| std::env::var(name).ok());
+        let api_key = env_flag_value(args, "--api-key-env")?;
         let username = flag_value(args, "--username");
-        let password = flag_value(args, "--password-env").and_then(|name| std::env::var(name).ok());
+        let password = env_flag_value(args, "--password-env")?;
         let env = flag_value(args, "--env");
         let service = flag_value(args, "--service");
         if flag_value(args, "--password").is_some() {
@@ -492,6 +494,28 @@ mod cli {
             database_connection,
             ..Default::default()
         })
+    }
+
+    fn env_flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
+        let Some(name) = flag_value(args, flag) else {
+            if args.last().map(String::as_str) == Some(flag) {
+                return Err(format!("{flag} requires an environment variable name"));
+            }
+            return Ok(None);
+        };
+        if name.trim().is_empty() {
+            return Err(format!("{flag} requires an environment variable name"));
+        }
+        match std::env::var(&name) {
+            Ok(value) if !value.is_empty() => Ok(Some(value)),
+            Ok(_) => Err(format!("environment variable '{name}' for {flag} is empty")),
+            Err(std::env::VarError::NotPresent) => Err(format!(
+                "environment variable '{name}' for {flag} is not set"
+            )),
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+                "environment variable '{name}' for {flag} is not valid UTF-8"
+            )),
+        }
     }
 
     fn query_source(args: &[String]) -> Result<String, String> {
@@ -544,16 +568,6 @@ mod cli {
             QueryValue::try_new("string", value)
         };
         result.map_err(|error| format!("parameter serialization failed: {error}"))
-    }
-
-    /// Point a connection config at a new DSN while preserving every other
-    /// setting (endpoint, credentials, env, service, timeouts, ...).
-    ///
-    /// The shell's `\connect` command must not rebuild the config from
-    /// `Default`, otherwise explicitly supplied credentials and endpoints are
-    /// silently dropped and subsequent queries lose authentication.
-    fn apply_connect(config: &mut ConnectionConfig, dsn: &str) {
-        config.dsn = Some(dsn.trim().to_string());
     }
 
     fn statement_terminator(source: &str) -> Option<usize> {
@@ -610,10 +624,10 @@ mod cli {
             if pending.is_empty() && command.starts_with('\\') {
                 match command.split_once(' ') {
                     Some(("\\connect", dsn)) => {
-                        apply_connect(&mut config, dsn);
-                        config = reconnect(&config, dsn);
-                        match Client::new(config.clone()) {
+                        let next_config = reconnect(&config, dsn);
+                        match Client::new(next_config.clone()) {
                             Ok(next) => {
+                                config = next_config;
                                 client = next;
                                 println!("connected");
                             }
@@ -621,9 +635,11 @@ mod cli {
                         }
                     }
                     Some(("\\database", name)) => {
-                        config.database_connection = Some(name.trim().to_string());
-                        match Client::new(config.clone()) {
+                        let mut next_config = config.clone();
+                        next_config.database_connection = Some(name.trim().to_string());
+                        match Client::new(next_config.clone()) {
                             Ok(next) => {
+                                config = next_config;
                                 client = next;
                                 println!("database connection selected");
                             }
@@ -678,7 +694,13 @@ mod cli {
                             eprintln!("({} ms)", started.elapsed().as_millis());
                         }
                     }
-                    Err(error) => eprintln!("{}", error),
+                    Err(error) => {
+                        if let Some(rendered) = render_query_error(&error, &source) {
+                            eprintln!("{}", rendered);
+                        } else {
+                            eprintln!("{}", error);
+                        }
+                    }
                 }
             }
         }
@@ -730,12 +752,23 @@ mod cli {
         Ok(())
     }
 
-    /// Rebuild the connection for a new DSN without discarding credentials or
-    /// other settings the user configured at startup.
+    /// Rebuild the connection for a new DSN by resetting target/DSN-derived fields
+    /// while preserving session preferences (`api_key`, `database_connection`,
+    /// `timeout`, and `max_response_bytes`).
     fn reconnect(config: &ConnectionConfig, dsn: &str) -> ConnectionConfig {
-        let mut next = config.clone();
-        next.dsn = Some(dsn.trim().to_string());
-        next
+        ConnectionConfig {
+            dsn: Some(dsn.trim().to_string()),
+            endpoint: None,
+            collector: None,
+            api_key: config.api_key.clone(),
+            username: None,
+            password: None,
+            env: None,
+            service: None,
+            database_connection: config.database_connection.clone(),
+            timeout: config.timeout,
+            max_response_bytes: config.max_response_bytes,
+        }
     }
 
     fn is_quit_command(command: &str) -> bool {
@@ -788,10 +821,22 @@ mod cli {
         }
     }
 
-    fn query_limit(args: &[String]) -> usize {
-        flag_value(args, "--limit")
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(1000)
+    fn query_limit(args: &[String]) -> Result<usize, String> {
+        let Some(raw) = flag_value(args, "--limit") else {
+            if args.last().map(String::as_str) == Some("--limit") {
+                return Err("--limit requires an integer between 1 and 1000".into());
+            }
+            return Ok(1000);
+        };
+        let limit = raw.parse::<usize>().map_err(|_| {
+            format!("invalid --limit value {raw:?}: expected an integer between 1 and 1000")
+        })?;
+        if !(1..=1000).contains(&limit) {
+            return Err(format!(
+                "invalid --limit value {limit}: expected an integer between 1 and 1000"
+            ));
+        }
+        Ok(limit)
     }
     fn output_format(args: &[String], json_output: bool) -> String {
         if json_output {
@@ -821,6 +866,45 @@ mod cli {
         }
         std::process::exit(1);
     }
+    fn render_diagnostics(diagnostics: &[serde_json::Value], source: &str) -> Option<String> {
+        if diagnostics.is_empty() {
+            return None;
+        }
+        let parsed: Vec<lql::Diagnostic> = diagnostics
+            .iter()
+            .cloned()
+            .map(serde_json::from_value)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        Some(lql::DiagnosticBundle::new(parsed).render(source))
+    }
+
+    fn render_query_error(error: &lql_client::QueryError, source: &str) -> Option<String> {
+        render_diagnostics(&error.diagnostics, source)
+    }
+
+    fn emit_query_error(json_output: bool, error: &lql_client::QueryError, source: &str) -> ! {
+        if json_output {
+            if error.diagnostics.is_empty() {
+                println!("{}", json!({"ok": false, "error": error.message}));
+            } else {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error": error.message,
+                        "diagnostics": error.diagnostics
+                    })
+                );
+            }
+        } else if let Some(rendered) = render_query_error(error, source) {
+            eprintln!("{}", rendered);
+        } else {
+            eprintln!("error: {}", error);
+        }
+        std::process::exit(1);
+    }
+
     fn emit_diagnostics(json_output: bool, bundle: &lql::DiagnosticBundle, source: &str) -> ! {
         if json_output {
             println!(
@@ -865,38 +949,7 @@ mod cli {
         }
 
         #[test]
-        fn connect_updates_dsn_without_discarding_existing_settings() {
-            let mut config = ConnectionConfig {
-                dsn: Some("loza://old".into()),
-                endpoint: Some("https://old.example.com".into()),
-                collector: Some("old-collector".into()),
-                api_key: Some("old-api-key".into()),
-                username: Some("old-user".into()),
-                password: Some("old-password".into()),
-                env: Some("old-env".into()),
-                service: Some("old-service".into()),
-                database_connection: Some("old-database".into()),
-                timeout: Some(std::time::Duration::from_secs(7)),
-                max_response_bytes: Some(4096),
-            };
-
-            apply_connect(&mut config, "  loza://new  ");
-
-            assert_eq!(config.dsn.as_deref(), Some("loza://new"));
-            assert_eq!(config.endpoint.as_deref(), Some("https://old.example.com"));
-            assert_eq!(config.collector.as_deref(), Some("old-collector"));
-            assert_eq!(config.api_key.as_deref(), Some("old-api-key"));
-            assert_eq!(config.username.as_deref(), Some("old-user"));
-            assert_eq!(config.password.as_deref(), Some("old-password"));
-            assert_eq!(config.env.as_deref(), Some("old-env"));
-            assert_eq!(config.service.as_deref(), Some("old-service"));
-            assert_eq!(config.database_connection.as_deref(), Some("old-database"));
-            assert_eq!(config.timeout, Some(std::time::Duration::from_secs(7)));
-            assert_eq!(config.max_response_bytes, Some(4096));
-        }
-
-        #[test]
-        fn reconnect_only_changes_the_dsn() {
+        fn reconnect_clears_dsn_fields_and_preserves_session_preferences() {
             let config = ConnectionConfig {
                 dsn: Some("loza://old-host/collector".into()),
                 endpoint: Some("http://old-host:9308".into()),
@@ -914,34 +967,79 @@ mod cli {
             let next = reconnect(&config, "  loza://new-host/other  ");
 
             assert_eq!(next.dsn.as_deref(), Some("loza://new-host/other"));
-            assert_eq!(next.endpoint, config.endpoint);
-            assert_eq!(next.collector, config.collector);
+            assert_eq!(next.endpoint, None);
+            assert_eq!(next.collector, None);
+            assert_eq!(next.username, None);
+            assert_eq!(next.password, None);
+            assert_eq!(next.env, None);
+            assert_eq!(next.service, None);
             assert_eq!(next.api_key, config.api_key);
-            assert_eq!(next.username, config.username);
-            assert_eq!(next.password, config.password);
-            assert_eq!(next.env, config.env);
-            assert_eq!(next.service, config.service);
             assert_eq!(next.database_connection, config.database_connection);
             assert_eq!(next.timeout, config.timeout);
             assert_eq!(next.max_response_bytes, config.max_response_bytes);
         }
 
         #[test]
-        fn connect_leaves_unset_fields_unset_for_dsn_derived_credentials() {
-            let mut config = ConnectionConfig {
-                dsn: Some("loza://old".into()),
-                database_connection: Some("selected".into()),
-                ..Default::default()
-            };
+        fn query_limit_defaults_and_validates_range() {
+            assert_eq!(query_limit(&[]).unwrap(), 1000);
+            assert_eq!(query_limit(&["--limit".into(), "1".into()]).unwrap(), 1);
+            assert_eq!(query_limit(&["--limit".into(), "250".into()]).unwrap(), 250);
+            assert_eq!(
+                query_limit(&["--limit".into(), "1000".into()]).unwrap(),
+                1000
+            );
 
-            apply_connect(&mut config, "loza://new");
+            for invalid in ["0", "1001", "-1", "abc", ""] {
+                let error = query_limit(&["--limit".into(), invalid.into()]).unwrap_err();
+                assert!(
+                    error.contains("--limit"),
+                    "expected --limit in error for {invalid:?}: {error}"
+                );
+            }
+            assert!(query_limit(&["--limit".into()])
+                .unwrap_err()
+                .contains("--limit"));
+        }
 
-            assert_eq!(config.dsn.as_deref(), Some("loza://new"));
-            assert_eq!(config.endpoint, None);
-            assert_eq!(config.api_key, None);
-            assert_eq!(config.username, None);
-            assert_eq!(config.password, None);
-            assert_eq!(config.database_connection.as_deref(), Some("selected"));
+        #[test]
+        fn connection_config_rejects_unset_credential_env_vars() {
+            let error = connection_config(&[
+                "--dsn".into(),
+                "loza://127.0.0.1:9308/events".into(),
+                "--api-key-env".into(),
+                "LQL_TEST_UNSET_API_KEY_ENV_VAR".into(),
+            ])
+            .unwrap_err();
+            assert!(error.contains("LQL_TEST_UNSET_API_KEY_ENV_VAR"), "{error}");
+            assert!(error.contains("--api-key-env"), "{error}");
+
+            let error = connection_config(&[
+                "--dsn".into(),
+                "loza://127.0.0.1:9308/events".into(),
+                "--password-env".into(),
+                "LQL_TEST_UNSET_PASSWORD_ENV_VAR".into(),
+            ])
+            .unwrap_err();
+            assert!(error.contains("LQL_TEST_UNSET_PASSWORD_ENV_VAR"), "{error}");
+            assert!(error.contains("--password-env"), "{error}");
+        }
+
+        #[test]
+        fn render_diagnostics_renders_valid_diagnostics_and_falls_back_on_invalid_json() {
+            let source = "from events | where missing = 1";
+            let valid = vec![json!({
+                "code": "LQL102",
+                "severity": "error",
+                "message": "unknown field 'missing'",
+                "primary_span": {"start": 20, "end": 27}
+            })];
+            let rendered = render_diagnostics(&valid, source).expect("should render diagnostic");
+            assert!(rendered.contains("error[LQL102] at 1:21"), "{rendered}");
+            assert!(rendered.contains("\"missing\""), "{rendered}");
+
+            let malformed = vec![json!({"unexpected": true})];
+            assert!(render_diagnostics(&malformed, source).is_none());
+            assert!(render_diagnostics(&[], source).is_none());
         }
 
         #[test]

@@ -23,7 +23,10 @@ pub mod validate;
 use crate::ast::Literal;
 use std::collections::HashSet;
 
-pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline, Statement};
+pub use ast::{
+    AggExpr, Expr, NullsOrder, Order, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline,
+    Statement,
+};
 pub use catalog::{
     language_catalog, language_catalog_json, AritySpec, FunctionCatalogEntry, LanguageCatalog,
     ReturnTypeSpec, CONTRACT_VERSION,
@@ -275,16 +278,18 @@ impl CheckResult {
     }
 }
 
-fn resolve_schema(
+fn resolve_schema<'a>(
     pipeline: &Pipeline,
     node_spans: &ast::NodeSpans,
-    schema_source: &SchemaSource,
+    schema_source: &'a SchemaSource,
     target: Target,
-) -> Result<Schema, DiagnosticBundle> {
+) -> Result<std::borrow::Cow<'a, Schema>, DiagnosticBundle> {
     match schema_source {
-        SchemaSource::Default => Ok(Schema::default_for(target)),
-        SchemaSource::Resolved(schema) => Ok((**schema).clone()),
-        SchemaSource::Document(document) if document.is_null() => Ok(Schema::default_for(target)),
+        SchemaSource::Default => Ok(std::borrow::Cow::Borrowed(Schema::default_ref(target))),
+        SchemaSource::Resolved(schema) => Ok(std::borrow::Cow::Borrowed(schema.as_ref())),
+        SchemaSource::Document(document) if document.is_null() => {
+            Ok(std::borrow::Cow::Borrowed(Schema::default_ref(target)))
+        }
         SchemaSource::Document(document) => {
             let first_statement_span = node_spans
                 .statements
@@ -308,9 +313,11 @@ fn resolve_schema(
                 .first()
                 .and_then(|statement| statement.source)
                 .unwrap_or(first_statement_span);
-            Schema::from_document(document, source_name).map_err(|error| {
-                DiagnosticBundle::one(Diagnostic::error("LQL110", error, Some(source_span)))
-            })
+            Schema::from_document(document, source_name)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|error| {
+                    DiagnosticBundle::one(Diagnostic::error("LQL110", error, Some(source_span)))
+                })
         }
     }
 }
@@ -322,6 +329,14 @@ pub fn check_with_options(
     options: &CompileOptions,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    check_parsed_with_options(parsed, input, options)
+}
+
+pub(crate) fn check_parsed_with_options(
+    parsed: ast::SpannedParsedPipeline,
+    input: &str,
+    options: &CompileOptions,
+) -> Result<TypedPipeline, DiagnosticBundle> {
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
     let schema = resolve_schema(&pipeline, &node_spans, &options.schema, options.target)?;
@@ -338,15 +353,12 @@ pub fn check_with_options(
             .statements
             .insert(index, ast::StatementNodeSpans::default());
     }
-    let analysis_options = AnalysisOptions {
-        schema,
-        target: options.target,
-        policy: options.policy.clone(),
-        language_version: options.language_version.clone(),
-    };
-    ir::analyze_with_node_spans(
+    ir::analyze_with_node_spans_and_schema(
         &pipeline,
-        &analysis_options,
+        schema.as_ref(),
+        options.target,
+        &options.policy,
+        &options.language_version,
         input,
         &parsed.token_spans,
         &node_spans,
@@ -521,8 +533,11 @@ fn apply_scope_filter(
         return Ok(None);
     };
     let mut predicates = Vec::new();
-    for (field, value) in [("collector", "collector"), ("environment", "environment")] {
-        if let Some(value) = scope.get(value).and_then(serde_json::Value::as_str) {
+    for (field, key) in [("collector", "collector"), ("environment", "environment")] {
+        if let Some(value) = scope.get(key).and_then(serde_json::Value::as_str) {
+            if field == "environment" && value.trim().is_empty() {
+                continue;
+            }
             predicates.push(Expr::BinaryOp {
                 left: Box::new(Expr::Column(field.to_string())),
                 op: ast::BinOp::Eq,
@@ -623,7 +638,7 @@ fn bind_pipeline(
             }
             Statement::Sort { field, .. } => bind_expr(field, parameters, &mut span_cursor)?,
             Statement::SortBy { keys } => {
-                for (field, _) in keys {
+                for (field, _, _) in keys {
                     bind_expr(field, parameters, &mut span_cursor)?;
                 }
             }
@@ -653,7 +668,7 @@ fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String
             collect_expr_parameters(expr, used)
         }
         Statement::SortBy { keys } => {
-            for (expr, _) in keys {
+            for (expr, _, _) in keys {
                 collect_expr_parameters(expr, used);
             }
         }
@@ -977,13 +992,16 @@ pub fn ast(input: &str) -> Result<Pipeline, DiagnosticBundle> {
 }
 /// Get all known field names for autocomplete, sorted deterministically.
 pub fn known_fields() -> Vec<String> {
-    let schema = Schema::default_for(Target::DuckDB);
-    let mut fields: Vec<String> = schema.columns.keys().cloned().collect();
+    let mut fields: Vec<String> = Schema::default_ref(Target::DuckDB)
+        .columns
+        .keys()
+        .cloned()
+        .collect();
     fields.sort();
     fields
 }
 
-fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
+pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
     let mut diagnostic = error.diagnostic();
     let needle = match &error {
         LqlError::UnknownField { name, .. } => Some(name.as_str()),
@@ -1503,6 +1521,29 @@ mod tests {
         let error = analyze_source(input, &options).unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "limit 1");
+    }
+
+    #[test]
+    fn invalid_queries_return_identical_diagnostics_across_entry_points() {
+        for input in ["from events | where @#$%", "from events | where level = "] {
+            let expected = parse_diagnostics(input).unwrap_err();
+            for target in Target::ALL {
+                assert_eq!(render_query(input, target).unwrap_err(), expected);
+                assert_eq!(
+                    render_query_with_context(
+                        input,
+                        target,
+                        &serde_json::Value::Null,
+                        &serde_json::Value::Null,
+                    )
+                    .unwrap_err(),
+                    expected
+                );
+                let compat_err = compile(input, target).unwrap_err();
+                assert_eq!(compat_err.to_string(), expected.to_string());
+            }
+            assert_eq!(validate_query_diagnostics(input).unwrap_err(), expected);
+        }
     }
 
     #[test]

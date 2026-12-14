@@ -15,6 +15,13 @@ fn run(args: &[&str]) -> std::process::Output {
 /// Minimal collector that answers requests with `body` and returns each raw
 /// request so tests can inspect headers such as `Authorization`.
 fn spawn_collector(body: String) -> (u16, mpsc::Receiver<String>) {
+    spawn_collector_with_status("200 OK", body)
+}
+
+fn spawn_collector_with_status(
+    status_line: &'static str,
+    body: String,
+) -> (u16, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
     let port = listener.local_addr().unwrap().port();
     listener
@@ -63,7 +70,7 @@ fn spawn_collector(body: String) -> (u16, mpsc::Receiver<String>) {
                     }
                     let _ = tx.send(String::from_utf8_lossy(&request).into_owned());
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -616,4 +623,301 @@ fn shell_fields_prints_sorted_fields_matching_cli_fields() {
         .filter(|line| !line.is_empty())
         .collect();
     assert_eq!(shell_lines, expected);
+}
+
+fn diagnostic_error_payload() -> String {
+    serde_json::json!({
+        "error": "invalid LQL query",
+        "diagnostics": [
+            {
+                "code": "LQL102",
+                "severity": "error",
+                "message": "unknown field 'missing'",
+                "primary_span": {"start": 20, "end": 27}
+            }
+        ]
+    })
+    .to_string()
+}
+
+#[test]
+fn live_query_renders_structured_diagnostics_in_text_and_json() {
+    let (port, _) = spawn_collector_with_status("400 Bad Request", diagnostic_error_payload());
+    let dsn = format!("loza://127.0.0.1:{port}/events");
+    let query = "from events | where missing = 1";
+
+    let text_output = run(&["query", "--dsn", &dsn, "--query", query]);
+    assert!(!text_output.status.success());
+    let stderr = String::from_utf8_lossy(&text_output.stderr);
+    assert!(
+        stderr.contains("error[LQL102] at 1:21: unknown field 'missing' (\"missing\")"),
+        "expected rendered diagnostic with span: {stderr}"
+    );
+
+    let (json_port, _) = spawn_collector_with_status("400 Bad Request", diagnostic_error_payload());
+    let json_dsn = format!("loza://127.0.0.1:{json_port}/events");
+    let json_output = run(&["query", "--json", "--dsn", &json_dsn, "--query", query]);
+    assert!(!json_output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "invalid LQL query");
+    assert_eq!(body["diagnostics"][0]["code"], "LQL102");
+    assert_eq!(body["diagnostics"][0]["message"], "unknown field 'missing'");
+}
+
+#[test]
+fn live_query_falls_back_cleanly_on_non_standard_diagnostic_json() {
+    let payload = serde_json::json!({
+        "error": "query rejected",
+        "diagnostics": [{"detail": "custom server diagnostic"}]
+    })
+    .to_string();
+    let (port, _) = spawn_collector_with_status("400 Bad Request", payload);
+    let dsn = format!("loza://127.0.0.1:{port}/events");
+    let output = run(&["query", "--dsn", &dsn, "--query", "from events"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("query rejected"), "{stderr}");
+    assert!(stderr.contains("custom server diagnostic"), "{stderr}");
+}
+
+#[test]
+fn shell_renders_structured_diagnostics_on_live_query_error() {
+    let (port, _) = spawn_collector_with_status("400 Bad Request", diagnostic_error_payload());
+    let dsn = format!("loza://127.0.0.1:{port}/events");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["shell", &dsn])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        write!(stdin, "from events | where missing = 1;\n\\q\n").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error[LQL102] at 1:21: unknown field 'missing' (\"missing\")"),
+        "expected rendered diagnostic in shell stderr: {stderr}"
+    );
+}
+
+#[test]
+fn shell_connect_switches_target_when_started_with_endpoint_and_collector() {
+    let (port_a, requests_a) = spawn_collector(result_payload("a", "first"));
+    let (port_b, requests_b) = spawn_collector(result_payload("b", "second"));
+    let endpoint_a = format!("http://127.0.0.1:{port_a}");
+    let dsn_b = format!("loza://127.0.0.1:{port_b}/second?env=prod&service=api");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args([
+            "shell",
+            "--endpoint",
+            &endpoint_a,
+            "--collector",
+            "first",
+            "--env",
+            "staging",
+            "--service",
+            "billing",
+            "--api-key-env",
+            "LQL_TEST_RECONNECT_KEY",
+        ])
+        .env("LQL_TEST_RECONNECT_KEY", "session-api-key")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        write!(stdin, "\\connect {dsn_b}\nfrom events;\n\\q\n").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("connected"), "{stdout}");
+
+    assert!(
+        requests_a.try_recv().is_err(),
+        "original endpoint should not receive query after \\connect"
+    );
+    let request = requests_b
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reconnected collector should receive query");
+    let lower = request.to_ascii_lowercase();
+    assert!(
+        request.contains("/collectors/second/lql/query"),
+        "query should target new collector: {request}"
+    );
+    assert!(
+        request.contains("Bearer session-api-key"),
+        "api_key must survive \\connect: {request}"
+    );
+    assert!(
+        lower.contains("x-loza-env: prod"),
+        "new DSN env should replace old env: {request}"
+    );
+    assert!(
+        lower.contains("x-loza-service: api"),
+        "new DSN service should replace old service: {request}"
+    );
+}
+
+#[test]
+fn shell_failed_connect_rolls_back_config_and_keeps_original_connection() {
+    let (port, requests) = spawn_collector(result_payload("ok", "original"));
+    let endpoint = format!("http://127.0.0.1:{port}");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["shell", "--endpoint", &endpoint, "--collector", "original"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        write!(
+            stdin,
+            "\\connect not-a-valid-dsn\n\\database analytics\nfrom events;\n\\q\n"
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid DSN"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("database connection selected"), "{stdout}");
+
+    let request = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("original collector should still receive query after failed \\connect");
+    assert!(
+        request.contains("/collectors/original/lql/query"),
+        "original collector must stay active: {request}"
+    );
+    assert!(
+        request.contains("\"connection\":\"analytics\""),
+        "subsequent \\database should rebuild against preserved config: {request}"
+    );
+}
+
+#[test]
+fn query_rejects_unset_or_empty_credential_env_vars() {
+    let dsn = "loza://127.0.0.1:9308/events";
+
+    let unset_api_key = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args([
+            "query",
+            "--dsn",
+            dsn,
+            "--api-key-env",
+            "LQL_TEST_MISSING_API_KEY",
+            "--query",
+            "from events",
+        ])
+        .env_remove("LQL_TEST_MISSING_API_KEY")
+        .output()
+        .expect("LQL CLI should start");
+    assert!(!unset_api_key.status.success());
+    let stderr = String::from_utf8_lossy(&unset_api_key.stderr);
+    assert!(stderr.contains("LQL_TEST_MISSING_API_KEY"), "{stderr}");
+    assert!(stderr.contains("not set"), "{stderr}");
+
+    let empty_api_key = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args([
+            "query",
+            "--dsn",
+            dsn,
+            "--api-key-env",
+            "LQL_TEST_EMPTY_API_KEY",
+            "--query",
+            "from events",
+        ])
+        .env("LQL_TEST_EMPTY_API_KEY", "")
+        .output()
+        .expect("LQL CLI should start");
+    assert!(!empty_api_key.status.success());
+    let stderr = String::from_utf8_lossy(&empty_api_key.stderr);
+    assert!(stderr.contains("LQL_TEST_EMPTY_API_KEY"), "{stderr}");
+    assert!(stderr.contains("empty"), "{stderr}");
+
+    let unset_password = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args([
+            "query",
+            "--dsn",
+            dsn,
+            "--username",
+            "alice",
+            "--password-env",
+            "LQL_TEST_MISSING_PASSWORD",
+            "--query",
+            "from events",
+        ])
+        .env_remove("LQL_TEST_MISSING_PASSWORD")
+        .output()
+        .expect("LQL CLI should start");
+    assert!(!unset_password.status.success());
+    let stderr = String::from_utf8_lossy(&unset_password.stderr);
+    assert!(stderr.contains("LQL_TEST_MISSING_PASSWORD"), "{stderr}");
+    assert!(stderr.contains("not set"), "{stderr}");
+
+    let empty_password = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args([
+            "query",
+            "--dsn",
+            dsn,
+            "--username",
+            "alice",
+            "--password-env",
+            "LQL_TEST_EMPTY_PASSWORD",
+            "--query",
+            "from events",
+        ])
+        .env("LQL_TEST_EMPTY_PASSWORD", "")
+        .output()
+        .expect("LQL CLI should start");
+    assert!(!empty_password.status.success());
+    let stderr = String::from_utf8_lossy(&empty_password.stderr);
+    assert!(stderr.contains("LQL_TEST_EMPTY_PASSWORD"), "{stderr}");
+    assert!(stderr.contains("empty"), "{stderr}");
+}
+
+#[test]
+fn query_rejects_invalid_limit_flags() {
+    let dsn = "loza://127.0.0.1:9308/events";
+    for bad in ["0", "1001", "-5", "abc"] {
+        let output = run(&[
+            "query",
+            "--dsn",
+            dsn,
+            "--query",
+            "from events",
+            "--limit",
+            bad,
+        ]);
+        assert!(!output.status.success(), "expected --limit {bad} to fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--limit"), "stderr for {bad}: {stderr}");
+    }
+
+    let json_output = run(&[
+        "query",
+        "--json",
+        "--dsn",
+        dsn,
+        "--query",
+        "from events",
+        "--limit",
+        "0",
+    ]);
+    assert!(!json_output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].as_str().unwrap().contains("--limit"));
 }

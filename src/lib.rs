@@ -377,16 +377,6 @@ pub fn compile_with_options(
     compiler::render(&optimized, options.target)
 }
 
-pub(crate) fn compile_parsed_with_options(
-    parsed: ast::SpannedParsedPipeline,
-    input: &str,
-    options: &CompileOptions,
-) -> Result<CompiledQuery, DiagnosticBundle> {
-    let typed = check_parsed_with_options(parsed, input, options)?;
-    let optimized = optimize::optimize(&typed);
-    compiler::render(&optimized, options.target)
-}
-
 /// Parse and analyze source using structurally retained semantic spans.
 pub fn analyze_source(
     input: &str,

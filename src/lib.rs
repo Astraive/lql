@@ -23,7 +23,10 @@ pub mod validate;
 use crate::ast::Literal;
 use std::collections::HashSet;
 
-pub use ast::{AggExpr, Expr, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline, Statement};
+pub use ast::{
+    AggExpr, Expr, NullsOrder, Order, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline,
+    Statement,
+};
 pub use catalog::{
     language_catalog, language_catalog_json, AritySpec, FunctionCatalogEntry, LanguageCatalog,
     ReturnTypeSpec, CONTRACT_VERSION,
@@ -115,33 +118,288 @@ pub fn analyze_pipeline(
     ir::analyze(pipeline, options)
 }
 
+/// Default LQL language version used by [`CompileOptions`].
+pub const DEFAULT_LANGUAGE_VERSION: &str = "0.1";
+
+/// Schema source accepted by [`CompileOptions`].
+#[derive(Debug, Clone, Default)]
+pub enum SchemaSource {
+    /// Use the canonical default schema for the configured target.
+    #[default]
+    Default,
+    /// Use a pre-resolved [`Schema`] instance.
+    Resolved(Box<Schema>),
+    /// Resolve a schema for the query's `from` source from a JSON schema document.
+    Document(serde_json::Value),
+}
+
+impl From<Schema> for SchemaSource {
+    fn from(schema: Schema) -> Self {
+        Self::Resolved(Box::new(schema))
+    }
+}
+
+impl serde::Serialize for SchemaSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Default | Self::Resolved(_) => serializer.serialize_none(),
+            Self::Document(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SchemaSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.is_null() {
+            Ok(Self::Default)
+        } else {
+            Ok(Self::Document(value))
+        }
+    }
+}
+
+/// Canonical compilation and validation options shared across Rust, CLI,
+/// JSON-RPC, and WASM interfaces.
+#[derive(Debug, Clone)]
+pub struct CompileOptions {
+    pub target: Target,
+    pub schema: SchemaSource,
+    pub policy: QueryPolicy,
+    pub parameters: serde_json::Value,
+    pub scope: serde_json::Value,
+    pub language_version: String,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self::new(Target::DuckDB)
+    }
+}
+
+impl CompileOptions {
+    pub fn new(target: Target) -> Self {
+        Self {
+            target,
+            schema: SchemaSource::Default,
+            policy: QueryPolicy::default(),
+            parameters: serde_json::Value::Null,
+            scope: serde_json::Value::Null,
+            language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+        }
+    }
+
+    pub fn duckdb() -> Self {
+        Self::new(Target::DuckDB)
+    }
+
+    pub fn clickhouse() -> Self {
+        Self::new(Target::ClickHouse)
+    }
+
+    pub fn postgres() -> Self {
+        Self::new(Target::PostgreSQL)
+    }
+
+    /// Parse [`CompileOptions`] from a JSON/JS object representation.
+    pub fn from_value(value: &serde_json::Value) -> Result<Self, DiagnosticBundle> {
+        if value.is_null() {
+            return Ok(Self::default());
+        }
+        #[derive(Debug, Default, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawCompileOptions {
+            #[serde(default)]
+            target: Option<String>,
+            #[serde(default)]
+            schema: serde_json::Value,
+            #[serde(default)]
+            policy: serde_json::Value,
+            #[serde(default)]
+            parameters: serde_json::Value,
+            #[serde(default)]
+            scope: serde_json::Value,
+            #[serde(default)]
+            language_version: Option<String>,
+        }
+        let raw: RawCompileOptions = serde_json::from_value(value.clone()).map_err(|error| {
+            DiagnosticBundle::one(Diagnostic::error(
+                "LQL200",
+                format!("invalid compile options: {error}"),
+                None,
+            ))
+        })?;
+        let target = match raw.target.as_deref() {
+            Some(name) => Target::parse(name)
+                .map_err(|error| DiagnosticBundle::one(Diagnostic::error("LQL200", error, None)))?,
+            None => Target::DuckDB,
+        };
+        let policy = QueryPolicy::from_value(&raw.policy)
+            .map_err(|error| DiagnosticBundle::one(Diagnostic::error("LQL200", error, None)))?;
+        let schema = if raw.schema.is_null() {
+            SchemaSource::Default
+        } else {
+            SchemaSource::Document(raw.schema)
+        };
+        let language_version = raw
+            .language_version
+            .filter(|version| !version.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_LANGUAGE_VERSION.to_string());
+        Ok(Self {
+            target,
+            schema,
+            policy,
+            parameters: raw.parameters,
+            scope: raw.scope,
+            language_version,
+        })
+    }
+}
+
+/// Structured validation result returned by check adapters (e.g. WASM `check`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CheckResult {
+    pub ok: bool,
+    pub valid: bool,
+    pub target: Target,
+    pub output_schema: Vec<TypedColumn>,
+    pub language_version: String,
+}
+
+impl CheckResult {
+    pub fn from_typed(typed: &TypedPipeline) -> Self {
+        Self {
+            ok: true,
+            valid: true,
+            target: typed.target,
+            output_schema: typed.output_schema.clone(),
+            language_version: typed.language_version.clone(),
+        }
+    }
+}
+
+fn resolve_schema<'a>(
+    pipeline: &Pipeline,
+    node_spans: &ast::NodeSpans,
+    schema_source: &'a SchemaSource,
+    target: Target,
+) -> Result<std::borrow::Cow<'a, Schema>, DiagnosticBundle> {
+    match schema_source {
+        SchemaSource::Default => Ok(std::borrow::Cow::Borrowed(Schema::default_ref(target))),
+        SchemaSource::Resolved(schema) => Ok(std::borrow::Cow::Borrowed(schema.as_ref())),
+        SchemaSource::Document(document) if document.is_null() => {
+            Ok(std::borrow::Cow::Borrowed(Schema::default_ref(target)))
+        }
+        SchemaSource::Document(document) => {
+            let first_statement_span = node_spans
+                .statements
+                .first()
+                .map_or_else(|| Span::empty(0), |statement| statement.span);
+            let Some(Statement::From(source)) = pipeline.statements.first() else {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL100",
+                    "query must start with a source",
+                    Some(first_statement_span),
+                )));
+            };
+            let source_name = match source {
+                Source::Events => "events",
+                Source::Traces => "traces",
+                Source::Incidents => "incidents",
+                Source::Table(name) => name.as_str(),
+            };
+            let source_span = node_spans
+                .statements
+                .first()
+                .and_then(|statement| statement.source)
+                .unwrap_or(first_statement_span);
+            Schema::from_document(document, source_name)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|error| {
+                    DiagnosticBundle::one(Diagnostic::error("LQL110", error, Some(source_span)))
+                })
+        }
+    }
+}
+
+/// Parse, resolve schema, bind parameters, apply scope filtering, and analyze
+/// an LQL query using the canonical [`CompileOptions`] pipeline.
+pub fn check_with_options(
+    input: &str,
+    options: &CompileOptions,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    check_parsed_with_options(parsed, input, options)
+}
+
+pub(crate) fn check_parsed_with_options(
+    parsed: ast::SpannedParsedPipeline,
+    input: &str,
+    options: &CompileOptions,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    let mut pipeline = parsed.pipeline;
+    let mut node_spans = parsed.node_spans;
+    let schema = resolve_schema(&pipeline, &node_spans, &options.schema, options.target)?;
+    let synthetic_statement_index = prepare_pipeline(
+        &mut pipeline,
+        &options.parameters,
+        &options.scope,
+        &options.policy,
+        input,
+        &parsed.token_spans,
+    )?;
+    if let Some(index) = synthetic_statement_index {
+        node_spans
+            .statements
+            .insert(index, ast::StatementNodeSpans::default());
+    }
+    ir::analyze_with_node_spans_and_schema(
+        &pipeline,
+        schema.as_ref(),
+        options.target,
+        &options.policy,
+        &options.language_version,
+        input,
+        &parsed.token_spans,
+        &node_spans,
+        synthetic_statement_index,
+    )
+}
+
+/// Parse, resolve schema, bind parameters, apply scope filtering, analyze,
+/// optimize, and render a parameterized query plan using [`CompileOptions`].
+pub fn compile_with_options(
+    input: &str,
+    options: &CompileOptions,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    let typed = check_with_options(input, options)?;
+    let optimized = optimize::optimize(&typed);
+    compiler::render(&optimized, options.target)
+}
+
 /// Parse and analyze source using structurally retained semantic spans.
 pub fn analyze_source(
     input: &str,
     options: &AnalysisOptions,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
-    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
-    ir::analyze_with_node_spans(
-        &parsed.pipeline,
-        options,
+    check_with_options(
         input,
-        &parsed.token_spans,
-        &parsed.node_spans,
-        None,
+        &CompileOptions {
+            target: options.target,
+            schema: SchemaSource::from(options.schema.clone()),
+            policy: options.policy.clone(),
+            parameters: serde_json::Value::Null,
+            scope: serde_json::Value::Null,
+            language_version: options.language_version.clone(),
+        },
     )
 }
 
 /// Parse, analyze and render a parameterized query plan.
 pub fn render_query(input: &str, target: Target) -> Result<CompiledQuery, DiagnosticBundle> {
-    let options = match target {
-        Target::DuckDB => AnalysisOptions::duckdb(),
-        Target::ClickHouse => AnalysisOptions::clickhouse(),
-        Target::PostgreSQL => AnalysisOptions::postgres(),
-    };
-    let typed = analyze_source(input, &options)?;
-    let optimized = optimize::optimize(&typed);
-    compiler::render(&optimized, target)
+    compile_with_options(input, &CompileOptions::new(target))
 }
+
 /// Parse, bind named `$name` parameters, and render with trusted scope.
 pub fn render_query_with_parameters(
     input: &str,
@@ -157,13 +415,16 @@ pub fn render_query_with_context(
     parameters: &serde_json::Value,
     scope: &serde_json::Value,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    render_query_with_options(
+    compile_with_options(
         input,
-        target,
-        parameters,
-        scope,
-        Schema::default_for(target),
-        QueryPolicy::default(),
+        &CompileOptions {
+            target,
+            schema: SchemaSource::Default,
+            policy: QueryPolicy::default(),
+            parameters: parameters.clone(),
+            scope: scope.clone(),
+            language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+        },
     )
 }
 
@@ -207,35 +468,16 @@ pub fn render_query_with_compile_options(
     policy: QueryPolicy,
     optimization: OptimizationLevel,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
-    let mut pipeline = parsed.pipeline;
-    let mut node_spans = parsed.node_spans;
-    let synthetic_statement_index = prepare_pipeline(
-        &mut pipeline,
-        parameters,
-        scope,
-        &policy,
+    let typed = check_with_options(
         input,
-        &parsed.token_spans,
-    )?;
-    if let Some(index) = synthetic_statement_index {
-        node_spans
-            .statements
-            .insert(index, ast::StatementNodeSpans::default());
-    }
-    let options = AnalysisOptions {
-        schema,
-        target,
-        policy,
-        language_version: "0.1".to_string(),
-    };
-    let typed = ir::analyze_with_node_spans(
-        &pipeline,
-        &options,
-        input,
-        &parsed.token_spans,
-        &node_spans,
-        synthetic_statement_index,
+        &CompileOptions {
+            target,
+            schema: SchemaSource::from(schema),
+            policy,
+            parameters: parameters.clone(),
+            scope: scope.clone(),
+            language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+        },
     )?;
     match optimization {
         OptimizationLevel::Disabled => compiler::render(&typed, target),
@@ -291,8 +533,11 @@ fn apply_scope_filter(
         return Ok(None);
     };
     let mut predicates = Vec::new();
-    for (field, value) in [("collector", "collector"), ("environment", "environment")] {
-        if let Some(value) = scope.get(value).and_then(serde_json::Value::as_str) {
+    for (field, key) in [("collector", "collector"), ("environment", "environment")] {
+        if let Some(value) = scope.get(key).and_then(serde_json::Value::as_str) {
+            if field == "environment" && value.trim().is_empty() {
+                continue;
+            }
             predicates.push(Expr::BinaryOp {
                 left: Box::new(Expr::Column(field.to_string())),
                 op: ast::BinOp::Eq,
@@ -393,7 +638,7 @@ fn bind_pipeline(
             }
             Statement::Sort { field, .. } => bind_expr(field, parameters, &mut span_cursor)?,
             Statement::SortBy { keys } => {
-                for (field, _) in keys {
+                for (field, _, _) in keys {
                     bind_expr(field, parameters, &mut span_cursor)?;
                 }
             }
@@ -423,7 +668,7 @@ fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String
             collect_expr_parameters(expr, used)
         }
         Statement::SortBy { keys } => {
-            for (expr, _) in keys {
+            for (expr, _, _) in keys {
                 collect_expr_parameters(expr, used);
             }
         }
@@ -576,10 +821,20 @@ fn parameter_literal(
     })
 }
 
+fn bundle_to_lql_error(bundle: DiagnosticBundle) -> LqlError {
+    LqlError::Compile {
+        message: bundle.to_string(),
+        span: bundle
+            .diagnostics
+            .first()
+            .and_then(|diagnostic| diagnostic.primary_span),
+    }
+}
+
 /// Compile with an explicit policy, scope and parameters.
 ///
 /// This is the policy-aware counterpart of the compatibility `compile_to_*`
-/// wrappers. It shares the full `render_query_with_options` pipeline
+/// wrappers. It shares the full [`compile_with_options`] pipeline
 /// (parameter binding, scope filtering, and policy-aware analysis) and returns
 /// a SQL string with bind values inlined. Use this for untrusted input:
 /// `allowed_sources`, `allowed_fields`, `sensitive_fields`, `max_result_rows`,
@@ -592,78 +847,18 @@ pub fn compile_with_policy(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<String, LqlError> {
-    let parsed = parse_with_node_spans(input)?;
-    let mut pipeline = parsed.pipeline;
-    let mut node_spans = parsed.node_spans;
-    let synthetic_statement_index = prepare_pipeline(
-        &mut pipeline,
-        parameters,
-        scope,
-        &policy,
-        input,
-        &parsed.token_spans,
-    )
-    .map_err(|bundle| LqlError::Compile {
-        message: bundle.to_string(),
-        span: bundle
-            .diagnostics
-            .first()
-            .and_then(|diagnostic| diagnostic.primary_span),
-    })?;
-    if let Some(index) = synthetic_statement_index {
-        node_spans
-            .statements
-            .insert(index, ast::StatementNodeSpans::default());
-    }
-    let options = AnalysisOptions {
-        schema,
-        target,
-        policy,
-        language_version: "0.1".to_string(),
-    };
-    let typed = ir::analyze_with_node_spans(
-        &pipeline,
-        &options,
-        input,
-        &parsed.token_spans,
-        &node_spans,
-        synthetic_statement_index,
-    )
-    .map_err(|bundle| LqlError::Compile {
-        message: bundle.to_string(),
-        span: bundle
-            .diagnostics
-            .first()
-            .and_then(|diagnostic| diagnostic.primary_span),
-    })?;
-    let optimized = optimize::optimize(&typed);
-    let plan = compiler::render(&optimized, target).map_err(|bundle| LqlError::Compile {
-        message: bundle.to_string(),
-        span: bundle
-            .diagnostics
-            .first()
-            .and_then(|diagnostic| diagnostic.primary_span),
-    })?;
+    let plan = render_query_with_options(input, target, parameters, scope, schema, policy)
+        .map_err(bundle_to_lql_error)?;
     Ok(compiler::inline_parameters(&plan))
 }
 
 /// Compile a query through the same analyze + policy + parameter-binding path
-/// used by `render_query*`, then inline the bind values for the legacy
-/// string-returning API. This is the single path behind the WASM and legacy
-/// compile wrappers, so neither can bypass policy or use a different schema.
+/// used by [`compile_with_options`], then inline the bind values for the legacy
+/// string-returning API. This is the single path behind the legacy compile
+/// wrappers, so none can bypass policy or use a different schema.
 fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
-    let plan = render_query_with_options(
-        input,
-        target,
-        &serde_json::Value::Null,
-        &serde_json::Value::Null,
-        Schema::default_for(target),
-        QueryPolicy::default(),
-    )
-    .map_err(|bundle| LqlError::Compile {
-        message: bundle.to_string(),
-        span: bundle.diagnostics.first().and_then(|d| d.primary_span),
-    })?;
+    let plan =
+        compile_with_options(input, &CompileOptions::new(target)).map_err(bundle_to_lql_error)?;
     Ok(compiler::inline_parameters(&plan))
 }
 
@@ -716,8 +911,8 @@ pub fn compile_to_postgres(input: &str) -> Result<String, LqlError> {
 }
 
 /// Validate a query with explicit parameters, scope, schema and policy.
-/// This is a dry run of `render_query_with_options` and retains every
-/// diagnostic from the full analysis pipeline.
+/// This runs [`check_with_options`] and retains every diagnostic from the full
+/// analysis pipeline.
 pub fn validate_query_with_options(
     input: &str,
     target: Target,
@@ -726,28 +921,29 @@ pub fn validate_query_with_options(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<(), DiagnosticBundle> {
-    render_query_with_options(input, target, parameters, scope, schema, policy).map(|_| ())
+    check_with_options(
+        input,
+        &CompileOptions {
+            target,
+            schema: SchemaSource::from(schema),
+            policy,
+            parameters: parameters.clone(),
+            scope: scope.clone(),
+            language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+        },
+    )
+    .map(|_| ())
 }
 
 /// Validate a query against the canonical DuckDB defaults, retaining all
-/// diagnostics. This is the validation path shared by the WASM binding.
+/// diagnostics.
 pub fn validate_query_diagnostics(input: &str) -> Result<(), DiagnosticBundle> {
-    validate_query_with_options(
-        input,
-        Target::DuckDB,
-        &serde_json::Value::Null,
-        &serde_json::Value::Null,
-        Schema::default_for(Target::DuckDB),
-        QueryPolicy::default(),
-    )
+    check_with_options(input, &CompileOptions::duckdb()).map(|_| ())
 }
 
 /// Validate a LQL query against the canonical default event schema.
 pub fn validate_query(input: &str) -> Result<(), LqlError> {
-    validate_query_diagnostics(input).map_err(|bundle| LqlError::Compile {
-        message: bundle.to_string(),
-        span: bundle.diagnostics.first().and_then(|d| d.primary_span),
-    })
+    validate_query_diagnostics(input).map_err(bundle_to_lql_error)
 }
 
 /// Compatibility compile entry point using [`QueryPolicy::default()`].
@@ -796,13 +992,16 @@ pub fn ast(input: &str) -> Result<Pipeline, DiagnosticBundle> {
 }
 /// Get all known field names for autocomplete, sorted deterministically.
 pub fn known_fields() -> Vec<String> {
-    let schema = Schema::default_for(Target::DuckDB);
-    let mut fields: Vec<String> = schema.columns.keys().cloned().collect();
+    let mut fields: Vec<String> = Schema::default_ref(Target::DuckDB)
+        .columns
+        .keys()
+        .cloned()
+        .collect();
     fields.sort();
     fields
 }
 
-fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
+pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
     let mut diagnostic = error.diagnostic();
     let needle = match &error {
         LqlError::UnknownField { name, .. } => Some(name.as_str()),
@@ -817,30 +1016,65 @@ fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
     DiagnosticBundle::one(diagnostic)
 }
 
+/// Platform-neutral WASM adapter core used by the `wasm32` bindings and native
+/// cross-interface parity tests.
+pub fn wasm_compile_value(
+    input: &str,
+    options: &serde_json::Value,
+) -> Result<CompiledQuery, Vec<Diagnostic>> {
+    let options = CompileOptions::from_value(options).map_err(|bundle| bundle.diagnostics)?;
+    compile_with_options(input, &options).map_err(|bundle| bundle.diagnostics)
+}
+
+/// Platform-neutral WASM check adapter core used by the `wasm32` bindings and
+/// native cross-interface parity tests.
+pub fn wasm_check_value(
+    input: &str,
+    options: &serde_json::Value,
+) -> Result<CheckResult, Vec<Diagnostic>> {
+    let options = CompileOptions::from_value(options).map_err(|bundle| bundle.diagnostics)?;
+    check_with_options(input, &options)
+        .map(|typed| CheckResult::from_typed(&typed))
+        .map_err(|bundle| bundle.diagnostics)
+}
+
 // ── WASM bindings ──────────────────────────────────────────────────────────
 #[cfg(target_arch = "wasm32")]
 mod wasm {
+    use serde::Serialize;
     use wasm_bindgen::prelude::*;
 
-    fn parse_target_opt(target: Option<String>) -> Result<super::Target, JsValue> {
-        match target
-            .as_deref()
-            .unwrap_or("duckdb")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "duckdb" => Ok(super::Target::DuckDB),
-            "clickhouse" => Ok(super::Target::ClickHouse),
-            "postgres" | "postgresql" => Ok(super::Target::PostgreSQL),
-            other => {
-                let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
+    fn to_js_value<T: Serialize>(value: &T) -> JsValue {
+        value
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .unwrap_or(JsValue::NULL)
+    }
+
+    fn to_js_diagnostics(diagnostics: &[super::Diagnostic]) -> JsValue {
+        to_js_value(&diagnostics)
+    }
+
+    fn parse_options_value(options: JsValue) -> Result<serde_json::Value, JsValue> {
+        if options.is_undefined() || options.is_null() {
+            Ok(serde_json::Value::Null)
+        } else {
+            serde_wasm_bindgen::from_value(options).map_err(|error| {
+                let diagnostic = super::Diagnostic::error(
                     "LQL200",
-                    format!("unsupported target '{other}'"),
+                    format!("invalid compile options: {error}"),
                     None,
-                ));
-                Err(diagnostics_error(&diag))
-            }
+                );
+                to_js_diagnostics(&[diagnostic])
+            })
         }
+    }
+
+    fn parse_target_opt(target: Option<String>) -> Result<super::Target, JsValue> {
+        super::Target::parse(target.as_deref().unwrap_or("duckdb")).map_err(|message| {
+            let diag =
+                super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", message, None));
+            diagnostics_error(&diag)
+        })
     }
 
     fn analysis_options(target: super::Target) -> super::AnalysisOptions {
@@ -862,25 +1096,50 @@ mod wasm {
     }
 
     #[wasm_bindgen]
+    pub fn compile(input: &str, options: JsValue) -> Result<JsValue, JsValue> {
+        let options_value = parse_options_value(options)?;
+        super::wasm_compile_value(input, &options_value)
+            .map(|plan| to_js_value(&plan))
+            .map_err(|diagnostics| to_js_diagnostics(&diagnostics))
+    }
+
+    #[wasm_bindgen]
+    pub fn check(input: &str, options: JsValue) -> Result<JsValue, JsValue> {
+        let options_value = parse_options_value(options)?;
+        super::wasm_check_value(input, &options_value)
+            .map(|result| to_js_value(&result))
+            .map_err(|diagnostics| to_js_diagnostics(&diagnostics))
+    }
+
+    #[wasm_bindgen]
     pub fn compile_to_duckdb(input: &str) -> Result<String, JsValue> {
-        super::compile_to_duckdb(input).map_err(|e| JsValue::from_str(&e.to_string()))
+        super::compile_with_options(input, &super::CompileOptions::duckdb())
+            .map(|plan| super::compiler::inline_parameters(&plan))
+            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
     }
 
     #[wasm_bindgen]
     pub fn compile_to_clickhouse(input: &str) -> Result<String, JsValue> {
-        super::compile_to_clickhouse(input).map_err(|e| JsValue::from_str(&e.to_string()))
+        super::compile_with_options(input, &super::CompileOptions::clickhouse())
+            .map(|plan| super::compiler::inline_parameters(&plan))
+            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
     }
 
     #[wasm_bindgen]
-    pub fn validate(input: &str) -> Result<String, JsValue> {
-        super::validate_query_diagnostics(input)
-            .map(|_| "{}".to_string())
-            .map_err(|bundle| diagnostics_error(&bundle))
+    pub fn compile_to_postgres(input: &str) -> Result<String, JsValue> {
+        super::compile_with_options(input, &super::CompileOptions::postgres())
+            .map(|plan| super::compiler::inline_parameters(&plan))
+            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
     }
 
     #[wasm_bindgen]
-    pub fn known_fields() -> String {
-        serde_json::to_string(&super::known_fields()).unwrap_or_else(|_| "[]".to_string())
+    pub fn validate(input: &str) -> Result<JsValue, JsValue> {
+        check(input, JsValue::UNDEFINED)
+    }
+
+    #[wasm_bindgen]
+    pub fn known_fields() -> JsValue {
+        to_js_value(&super::known_fields())
     }
 
     #[wasm_bindgen]
@@ -1259,6 +1518,29 @@ mod tests {
         let error = analyze_source(input, &options).unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "limit 1");
+    }
+
+    #[test]
+    fn invalid_queries_return_identical_diagnostics_across_entry_points() {
+        for input in ["from events | where @#$%", "from events | where level = "] {
+            let expected = parse_diagnostics(input).unwrap_err();
+            for target in Target::ALL {
+                assert_eq!(render_query(input, target).unwrap_err(), expected);
+                assert_eq!(
+                    render_query_with_context(
+                        input,
+                        target,
+                        &serde_json::Value::Null,
+                        &serde_json::Value::Null,
+                    )
+                    .unwrap_err(),
+                    expected
+                );
+                let compat_err = compile(input, target).unwrap_err();
+                assert_eq!(compat_err.to_string(), expected.to_string());
+            }
+            assert_eq!(validate_query_diagnostics(input).unwrap_err(), expected);
+        }
     }
 
     #[test]

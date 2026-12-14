@@ -104,9 +104,12 @@ pub enum Statement {
     Sort {
         field: Expr,
         order: Order,
+        #[serde(default)]
+        nulls: NullsOrder,
     },
     SortBy {
-        keys: Vec<(Expr, Order)>,
+        #[serde(deserialize_with = "deserialize_sort_keys")]
+        keys: Vec<(Expr, Order, NullsOrder)>,
     },
     Limit(usize),
     Offset(usize),
@@ -120,6 +123,8 @@ pub enum Statement {
         count: usize,
         by: Vec<Expr>,
         order: Order,
+        #[serde(default)]
+        nulls: NullsOrder,
     },
     Timeseries {
         interval: Duration,
@@ -245,6 +250,37 @@ pub enum Order {
     Desc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NullsOrder {
+    First,
+    #[default]
+    Last,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SortKeyCompat<E> {
+    WithNulls(E, Order, NullsOrder),
+    Legacy(E, Order),
+}
+
+pub(crate) fn deserialize_sort_keys<'de, D, E>(
+    deserializer: D,
+) -> Result<Vec<(E, Order, NullsOrder)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    E: Deserialize<'de>,
+{
+    let items = Vec::<SortKeyCompat<E>>::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .map(|item| match item {
+            SortKeyCompat::WithNulls(expr, order, nulls) => (expr, order, nulls),
+            SortKeyCompat::Legacy(expr, order) => (expr, order, NullsOrder::default()),
+        })
+        .collect())
+}
+
 /// An aggregation expression used in `summarize`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AggExpr {
@@ -312,6 +348,15 @@ impl std::fmt::Display for Order {
         match self {
             Order::Asc => write!(f, "ASC"),
             Order::Desc => write!(f, "DESC"),
+        }
+    }
+}
+
+impl std::fmt::Display for NullsOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NullsOrder::First => write!(f, "NULLS FIRST"),
+            NullsOrder::Last => write!(f, "NULLS LAST"),
         }
     }
 }

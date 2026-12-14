@@ -24,7 +24,7 @@ Each stage receives the exact column list produced by its predecessor:
 - **`project <expr_list>`**: Replaces the active column set with the projected expressions. Wildcard `*` expands to all current input columns. Omitted fields are no longer visible in subsequent stages (`LQL102`).
 - **`distinct <expr_list>`**: Deduplicates and replaces the active column set with the listed expressions (same column resolution rules as `project`).
 - **`summarize <aggs> [by <groups>]`**: Replaces the active column set with group expressions followed by aggregate outputs. Duplicate output names in the same `summarize` stage are rejected (`LQL103`).
-- **`sort` / `top`**: Validates sort expressions against current columns. `top N [asc|desc] by ...` lowers to `Sort` followed by `Limit(N)`. Output columns are unchanged.
+- **`sort` / `top`**: Validates sort expressions against current columns. Every sort key renders explicit `NULLS FIRST` or `NULLS LAST` (defaulting to `NULLS LAST` when omitted) across DuckDB, ClickHouse, and PostgreSQL. `top N [asc|desc] [nulls first|last] by ...` lowers to `Sort` followed by `Limit(N)`. Output columns are unchanged.
 - **`limit N` / `offset N`**: Output columns are unchanged.
 - **`timeseries <duration>`**: Replaces the active column set with two non-nullable columns: `timestamp` (`timestamp`) and `count` (`int`).
 
@@ -71,11 +71,12 @@ When compiling via `render_query_with_parameters`, `render_query_with_context`, 
   - `int` (JSON integer)
   - `float` (JSON number)
   - `bool` (JSON boolean)
-  - `null` (any value -> SQL NULL)
+  - `null` (any value -> compiles directly to SQL `NULL` without adding a bind parameter)
   - `duration` (unsigned integer milliseconds)
   - `dynamic` (any JSON value)
-- All literal and parameter values are emitted as ordered bind parameters in `CompiledQuery.parameters` (`BoundValue`), never interpolated into SQL.
-  - DuckDB / ClickHouse placeholders: `?`
+- All non-null literal and parameter values are emitted as ordered bind parameters in `CompiledQuery.parameters` (`BoundValue`), never interpolated into SQL; `null` literals and `"type": "null"` parameters compile directly to SQL `NULL`.
+  - DuckDB placeholders: `?`
+  - ClickHouse placeholders: `{p0:Type}`, `{p1:Type}`, ...
   - PostgreSQL placeholders: `$1`, `$2`, ...
 
 ## 5. Trusted Scope Injection

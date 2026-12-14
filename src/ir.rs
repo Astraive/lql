@@ -105,7 +105,8 @@ pub enum RelationNode {
     },
     Sort {
         input: Box<RelationNode>,
-        keys: Vec<(TypedExpr, Order)>,
+        #[serde(deserialize_with = "crate::ast::deserialize_sort_keys")]
+        keys: Vec<(TypedExpr, Order, NullsOrder)>,
         columns: Vec<TypedColumn>,
     },
     Limit {
@@ -419,6 +420,24 @@ pub fn analyze(
     analyze_with_spans(pipeline, options, "", &[], None)
 }
 
+struct AnalysisContext<'a> {
+    schema: &'a Schema,
+    target: Target,
+    policy: &'a QueryPolicy,
+    language_version: &'a str,
+}
+
+impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
+    fn from(options: &'a AnalysisOptions) -> Self {
+        Self {
+            schema: &options.schema,
+            target: options.target,
+            policy: &options.policy,
+            language_version: options.language_version.as_str(),
+        }
+    }
+}
+
 /// Analyze a pipeline while resolving diagnostics against its original tokens.
 pub fn analyze_with_spans(
     pipeline: &Pipeline,
@@ -429,7 +448,7 @@ pub fn analyze_with_spans(
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     analyze_internal(
         pipeline,
-        options,
+        AnalysisContext::from(options),
         source,
         token_spans,
         None,
@@ -447,7 +466,34 @@ pub(crate) fn analyze_with_node_spans(
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     analyze_internal(
         pipeline,
-        options,
+        AnalysisContext::from(options),
+        source,
+        token_spans,
+        Some(node_spans),
+        synthetic_statement_index,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_with_node_spans_and_schema(
+    pipeline: &Pipeline,
+    schema: &Schema,
+    target: Target,
+    policy: &QueryPolicy,
+    language_version: &str,
+    source: &str,
+    token_spans: &[Span],
+    node_spans: &NodeSpans,
+    synthetic_statement_index: Option<usize>,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    analyze_internal(
+        pipeline,
+        AnalysisContext {
+            schema,
+            target,
+            policy,
+            language_version,
+        },
         source,
         token_spans,
         Some(node_spans),
@@ -457,7 +503,7 @@ pub(crate) fn analyze_with_node_spans(
 
 fn analyze_internal(
     pipeline: &Pipeline,
-    options: &AnalysisOptions,
+    options: AnalysisContext<'_>,
     source: &str,
     token_spans: &[Span],
     node_spans: Option<&NodeSpans>,
@@ -514,12 +560,12 @@ fn analyze_internal(
         || SourceSpanCursor::new(source, token_spans),
         |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
     );
-    let all_columns = schema_columns(&options.schema);
-    let restricted = has_field_restriction(&options.policy, &options.schema);
+    let all_columns = schema_columns(options.schema);
+    let restricted = has_field_restriction(options.policy, options.schema);
     let permitted_columns = if restricted {
         all_columns
             .iter()
-            .filter(|column| is_scan_column_allowed(&column.name, &options.policy, &options.schema))
+            .filter(|column| is_scan_column_allowed(&column.name, options.policy, options.schema))
             .cloned()
             .collect::<Vec<_>>()
     } else {
@@ -537,7 +583,7 @@ fn analyze_internal(
         all_columns
             .into_iter()
             .filter(|column| {
-                is_scan_column_allowed(&column.name, &options.policy, &options.schema)
+                is_scan_column_allowed(&column.name, options.policy, options.schema)
                     || synthetic_columns.contains(&column.name)
             })
             .collect::<Vec<_>>()
@@ -589,8 +635,8 @@ fn analyze_internal(
             validate_policy_fields(
                 statement,
                 &derived_fields,
-                &options.policy,
-                &options.schema,
+                options.policy,
+                options.schema,
                 policy_spans,
             )?;
         }
@@ -750,20 +796,24 @@ fn analyze_internal(
                     columns: output,
                 }
             }
-            Statement::Sort { field, order } => {
+            Statement::Sort {
+                field,
+                order,
+                nulls,
+            } => {
                 let typed = type_expr(field, &columns, options.target, spans)?;
                 RelationNode::Sort {
                     input: Box::new(root),
-                    keys: vec![(typed, *order)],
+                    keys: vec![(typed, *order, *nulls)],
                     columns: columns.clone(),
                 }
             }
             Statement::SortBy { keys } => {
                 let typed = keys
                     .iter()
-                    .map(|(field, order)| {
+                    .map(|(field, order, nulls)| {
                         type_expr(field, &columns, options.target, spans)
-                            .map(|typed| (typed, *order))
+                            .map(|typed| (typed, *order, *nulls))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 RelationNode::Sort {
@@ -772,10 +822,17 @@ fn analyze_internal(
                     columns: columns.clone(),
                 }
             }
-            Statement::Top { count, by, order } => {
+            Statement::Top {
+                count,
+                by,
+                order,
+                nulls,
+            } => {
                 let keys = by
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans).map(|t| (t, *order)))
+                    .map(|e| {
+                        type_expr(e, &columns, options.target, spans).map(|t| (t, *order, *nulls))
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let sorted = RelationNode::Sort {
                     input: Box::new(root),
@@ -894,7 +951,7 @@ fn analyze_internal(
     Ok(TypedPipeline {
         output_schema: columns,
         root,
-        language_version: options.language_version.clone(),
+        language_version: options.language_version.to_string(),
         target: options.target,
     })
 }
@@ -990,7 +1047,7 @@ fn validate_policy_fields(
 ) -> Result<(), DiagnosticBundle> {
     let expressions: Vec<&Expr> = match statement {
         Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
-        Statement::SortBy { keys } => keys.iter().map(|(expr, _)| expr).collect(),
+        Statement::SortBy { keys } => keys.iter().map(|(expr, _, _)| expr).collect(),
         Statement::Summarize { aggregations, by } => aggregations
             .iter()
             .filter_map(|aggregation| aggregation.arg.as_ref())

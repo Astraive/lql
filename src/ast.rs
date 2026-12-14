@@ -94,14 +94,6 @@ impl Default for AggregateNodeSpans {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SortKey {
-    pub field: Expr,
-    pub order: Order,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nulls: Option<NullsOrder>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtendAssignment {
     pub name: String,
     pub expr: Expr,
@@ -124,11 +116,12 @@ pub enum Statement {
     Sort {
         field: Expr,
         order: Order,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        nulls: Option<NullsOrder>,
+        #[serde(default)]
+        nulls: NullsOrder,
     },
     SortBy {
-        keys: Vec<SortKey>,
+        #[serde(deserialize_with = "deserialize_sort_keys")]
+        keys: Vec<(Expr, Order, NullsOrder)>,
     },
     Limit(usize),
     Offset(usize),
@@ -147,6 +140,8 @@ pub enum Statement {
         count: usize,
         by: Vec<Expr>,
         order: Order,
+        #[serde(default)]
+        nulls: NullsOrder,
     },
     Timeseries {
         interval: Duration,
@@ -272,12 +267,36 @@ pub enum Order {
     Desc,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum NullsOrder {
     First,
+    #[default]
     Last,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SortKeyCompat<E> {
+    WithNulls(E, Order, NullsOrder),
+    Legacy(E, Order),
+}
+
+pub(crate) fn deserialize_sort_keys<'de, D, E>(
+    deserializer: D,
+) -> Result<Vec<(E, Order, NullsOrder)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    E: Deserialize<'de>,
+{
+    let items = Vec::<SortKeyCompat<E>>::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .map(|item| match item {
+            SortKeyCompat::WithNulls(expr, order, nulls) => (expr, order, nulls),
+            SortKeyCompat::Legacy(expr, order) => (expr, order, NullsOrder::default()),
+        })
+        .collect())
+}
 /// An aggregation expression used in `summarize`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AggExpr {

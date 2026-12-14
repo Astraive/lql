@@ -232,6 +232,28 @@ impl Parser {
         });
     }
 
+    fn parse_optional_nulls_order(&mut self) -> Result<Option<NullsOrder>, LqlError> {
+        if !self.check(&Token::Nulls) {
+            return Ok(None);
+        }
+        self.advance();
+        match self.current() {
+            Token::Ident(word) if word.eq_ignore_ascii_case("first") => {
+                self.advance();
+                Ok(Some(NullsOrder::First))
+            }
+            Token::Ident(word) if word.eq_ignore_ascii_case("last") => {
+                self.advance();
+                Ok(Some(NullsOrder::Last))
+            }
+            _ => Err(self.unexpected("'first' or 'last' after 'nulls'")),
+        }
+    }
+
+    fn parse_nulls_order(&mut self) -> Result<NullsOrder, LqlError> {
+        Ok(self.parse_optional_nulls_order()?.unwrap_or_default())
+    }
+
     fn parse_sort(&mut self) -> Result<Statement, LqlError> {
         self.expect_keyword(&Token::Sort)?;
         if self.check(&Token::By) {
@@ -249,39 +271,19 @@ impl Parser {
             } else {
                 Order::Desc
             };
-            let nulls = if matches!(self.current(), Token::Ident(word) if word.eq_ignore_ascii_case("nulls"))
-            {
-                self.advance();
-                match self.current() {
-                    Token::Ident(word) if word.eq_ignore_ascii_case("first") => {
-                        self.advance();
-                        Some(NullsOrder::First)
-                    }
-                    Token::Ident(word) if word.eq_ignore_ascii_case("last") => {
-                        self.advance();
-                        Some(NullsOrder::Last)
-                    }
-                    _ => return Err(self.unexpected("first or last after nulls")),
-                }
-            } else {
-                None
-            };
-            keys.push(SortKey {
-                field,
-                order,
-                nulls,
-            });
+            let nulls = self.parse_nulls_order()?;
+            keys.push((field, order, nulls));
             if !self.check(&Token::Comma) {
                 break;
             }
             self.advance();
         }
         if keys.len() == 1 {
-            let key = keys.pop().expect("one sort key");
+            let (field, order, nulls) = keys.pop().expect("one sort key");
             Ok(Statement::Sort {
-                field: key.field,
-                order: key.order,
-                nulls: key.nulls,
+                field,
+                order,
+                nulls,
             })
         } else {
             Ok(Statement::SortBy { keys })
@@ -396,18 +398,40 @@ impl Parser {
                 self.advance();
                 let n = self.expect_integer()?;
                 let count = Self::checked_count(n, "top count")?;
-                let order = if self.check(&Token::Asc) {
+                let mut has_leading_order = false;
+                let mut order = if self.check(&Token::Asc) {
                     self.advance();
+                    has_leading_order = true;
                     Order::Asc
                 } else if self.check(&Token::Desc) {
                     self.advance();
+                    has_leading_order = true;
                     Order::Desc
                 } else {
                     Order::Desc
                 };
+                let leading_nulls = self.parse_optional_nulls_order()?;
                 self.expect_keyword(&Token::By)?;
                 let by = self.parse_expr_list()?;
-                Ok(Statement::Top { count, by, order })
+                if !has_leading_order && leading_nulls.is_none() {
+                    if self.check(&Token::Asc) {
+                        self.advance();
+                        order = Order::Asc;
+                    } else if self.check(&Token::Desc) {
+                        self.advance();
+                        order = Order::Desc;
+                    }
+                }
+                let nulls = match leading_nulls {
+                    Some(nulls) => nulls,
+                    None => self.parse_nulls_order()?,
+                };
+                Ok(Statement::Top {
+                    count,
+                    by,
+                    order,
+                    nulls,
+                })
             }
             Token::Timeseries => {
                 self.advance();
@@ -1197,12 +1221,88 @@ mod tests {
     #[test]
     fn sort_desc() {
         let p = parse("from events | sort duration_ms desc | limit 5");
-        if let Statement::Sort { order, .. } = &p.statements[1] {
+        if let Statement::Sort { order, nulls, .. } = &p.statements[1] {
             assert_eq!(*order, Order::Desc);
+            assert_eq!(*nulls, NullsOrder::Last);
         } else {
             panic!("expected Sort");
         }
     }
+
+    #[test]
+    fn sort_nulls_first_and_last() {
+        let p = parse("from events | sort duration_ms desc nulls first");
+        assert!(matches!(
+            &p.statements[1],
+            Statement::Sort {
+                order: Order::Desc,
+                nulls: NullsOrder::First,
+                ..
+            }
+        ));
+
+        let p = parse("from events | sort duration_ms asc nulls last");
+        assert!(matches!(
+            &p.statements[1],
+            Statement::Sort {
+                order: Order::Asc,
+                nulls: NullsOrder::Last,
+                ..
+            }
+        ));
+
+        let p = parse("from events | sort duration_ms nulls first");
+        assert!(matches!(
+            &p.statements[1],
+            Statement::Sort {
+                order: Order::Desc,
+                nulls: NullsOrder::First,
+                ..
+            }
+        ));
+
+        let tokens = Lexer::new("from events | sort duration_ms desc nulls")
+            .tokenize()
+            .unwrap();
+        assert!(Parser::new(tokens).parse().is_err());
+    }
+
+    #[test]
+    fn top_with_optional_nulls_order() {
+        let p = parse("from events | top 3 by duration_ms");
+        assert!(matches!(
+            &p.statements[1],
+            Statement::Top {
+                count: 3,
+                order: Order::Desc,
+                nulls: NullsOrder::Last,
+                ..
+            }
+        ));
+
+        let p = parse("from events | top 3 asc nulls first by duration_ms");
+        assert!(matches!(
+            &p.statements[1],
+            Statement::Top {
+                count: 3,
+                order: Order::Asc,
+                nulls: NullsOrder::First,
+                ..
+            }
+        ));
+
+        let p = parse("from events | top 3 by duration_ms desc nulls first");
+        assert!(matches!(
+            &p.statements[1],
+            Statement::Top {
+                count: 3,
+                order: Order::Desc,
+                nulls: NullsOrder::First,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn sort_multiple_keys() {
         let p = parse("from events | sort timestamp asc, event_id asc");
@@ -1211,16 +1311,18 @@ mod tests {
             &p.statements[1],
             Statement::SortBy { keys }
                 if keys == &vec![
-                    SortKey {
-                        field: Expr::Column("timestamp".to_string()),
-                        order: Order::Asc,
-                        nulls: None,
-                    },
-                    SortKey {
-                        field: Expr::Column("event_id".to_string()),
-                        order: Order::Asc,
-                        nulls: None,
-                    },
+                    (Expr::Column("timestamp".to_string()), Order::Asc, NullsOrder::Last),
+                    (Expr::Column("event_id".to_string()), Order::Asc, NullsOrder::Last),
+                ]
+        ));
+
+        let p = parse("from events | sort duration_ms desc nulls first, event_id asc nulls last");
+        assert!(matches!(
+            &p.statements[1],
+            Statement::SortBy { keys }
+                if keys == &vec![
+                    (Expr::Column("duration_ms".to_string()), Order::Desc, NullsOrder::First),
+                    (Expr::Column("event_id".to_string()), Order::Asc, NullsOrder::Last),
                 ]
         ));
     }

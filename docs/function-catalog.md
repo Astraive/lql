@@ -70,8 +70,8 @@ Aggregate functions are defined in `AGGREGATE_CATALOG` (`src/functions.rs`) and 
 | `percentile` | `quantile` | 2 (`expr, 0..=100`) | `percentile_<p>_<arg>` | `float` (nullable) | `quantile_cont(x, p/100)` | `quantile(p/100)(x)` | `percentile_cont(p/100) WITHIN GROUP (ORDER BY x)` |
 | `arg_min` | — | 2 (`order_expr, value_expr`) | `arg_min` | `<arg 1 type>` (nullable) | `arg_min(val, ord)` | `argMin(val, ord)` | `(array_agg(val ORDER BY ord ASC))[1]` |
 | `arg_max` | — | 2 (`order_expr, value_expr`) | `arg_max` | `<arg 1 type>` (nullable) | `arg_max(val, ord)` | `argMax(val, ord)` | `(array_agg(val ORDER BY ord DESC))[1]` |
-| `first` | — | 1 | `first_<arg>` | `<arg type>` (nullable) | `FIRST(x)` | `any(x)` | `(array_agg(x))[1]` |
-| `last` | — | 1 | `last_<arg>` | `<arg type>` (nullable) | `LAST(x)` | `anyLast(x)` | `(array_agg(x))[array_length(array_agg(x), 1)]` |
+| `first` | — | 1 | `first_<arg>` | `<arg type>` (nullable) | `FIRST(x)` | `any_respect_nulls(x)` | `(array_agg(x))[1]` |
+| `last` | — | 1 | `last_<arg>` | `<arg type>` (nullable) | `LAST(x)` | `anyLast_respect_nulls(x)` | `(array_agg(x))[array_length(array_agg(x), 1)]` |
 | `histogram` | — | 2 (numeric, positive int) | `histogram` | `dynamic` (nullable) | `histogram(x, equi_width_bins(..., n))` | `histogram(n)(x)` | Unsupported (`LQL202`) |
 
 ## 3. Planned Functions (Not Yet Shipped in `0.5.1`)

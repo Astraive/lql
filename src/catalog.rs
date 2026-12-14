@@ -143,6 +143,7 @@ pub fn language_catalog() -> LanguageCatalog {
             "true",
             "false",
             "null",
+            "nulls",
         ]
         .into_iter()
         .map(String::from)

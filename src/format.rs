@@ -76,22 +76,18 @@ fn format_statement(statement: &Statement, out: &mut String) {
             format_expr(field, out);
             out.push(' ');
             format_order(*order, out);
-            if let Some(nulls) = nulls {
-                format_nulls_order(*nulls, out);
-            }
+            format_nulls_order(*nulls, out);
         }
         Statement::SortBy { keys } => {
             out.push_str("sort ");
-            for (i, key) in keys.iter().enumerate() {
+            for (i, (field, order, nulls)) in keys.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                format_expr(&key.field, out);
+                format_expr(field, out);
                 out.push(' ');
-                format_order(key.order, out);
-                if let Some(nulls) = key.nulls {
-                    format_nulls_order(nulls, out);
-                }
+                format_order(*order, out);
+                format_nulls_order(*nulls, out);
             }
         }
         Statement::Limit(n) => {
@@ -142,11 +138,17 @@ fn format_statement(statement: &Statement, out: &mut String) {
             out.push_str(" = ");
             format_expr(expr, out);
         }
-        Statement::Top { count, by, order } => {
+        Statement::Top {
+            count,
+            by,
+            order,
+            nulls,
+        } => {
             out.push_str("top ");
             out.push_str(&count.to_string());
             out.push(' ');
             format_order(*order, out);
+            format_nulls_order(*nulls, out);
             out.push_str(" by ");
             format_expr_list(by, out);
         }
@@ -165,9 +167,8 @@ fn format_order(order: Order, out: &mut String) {
 }
 
 fn format_nulls_order(nulls: NullsOrder, out: &mut String) {
-    match nulls {
-        NullsOrder::First => out.push_str(" nulls first"),
-        NullsOrder::Last => out.push_str(" nulls last"),
+    if matches!(nulls, NullsOrder::First) {
+        out.push_str(" nulls first");
     }
 }
 

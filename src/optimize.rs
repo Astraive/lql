@@ -38,6 +38,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             source,
             mut columns,
             mut physical_columns,
+            filtered,
         } => {
             if let RequiredColumns::Subset(req) = required {
                 columns.retain(|column| req.contains(&column.name));
@@ -47,6 +48,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                 source,
                 columns,
                 physical_columns,
+                filtered,
             }
         }
         RelationNode::Filter {
@@ -75,8 +77,8 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                 RequiredColumns::All => RequiredColumns::All,
                 RequiredColumns::Subset(mut req) => {
                     let mut needs_all = false;
-                    for key in &keys {
-                        if collect_expr_columns(&key.expr.expr, &mut req) {
+                    for (expr, _, _) in &keys {
+                        if collect_expr_columns(&expr.expr, &mut req) {
                             needs_all = true;
                         }
                     }
@@ -460,7 +462,7 @@ fn collect_expr_columns(expr: &Expr, out: &mut HashSet<String>) -> bool {
 /// Expressions containing division/modulo, regex matching, type casts,
 /// domain-restricted math (`log`, `sqrt`), `substring`, `bin`, `round`, or
 /// unknown functions are conservatively treated as fallible and preserved.
-fn is_safe_to_eliminate(expr: &Expr) -> bool {
+pub(crate) fn is_safe_to_eliminate(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_) | Expr::Literal(_) | Expr::Parameter(_) => true,
         Expr::Wildcard => false,

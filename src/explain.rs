@@ -404,17 +404,12 @@ impl ExplainCollector {
                 self.visit_node(input);
                 let parts: Vec<String> = keys
                     .iter()
-                    .map(|key| {
-                        let nulls = match key.nulls {
-                            Some(crate::ast::NullsOrder::First) => " nulls first",
-                            Some(crate::ast::NullsOrder::Last) => " nulls last",
-                            None => "",
-                        };
+                    .map(|(expr, order, nulls)| {
                         format!(
-                            "{} {}{}",
-                            self.redact_typed_expr(&key.expr),
-                            key.order.to_string().to_ascii_lowercase(),
-                            nulls
+                            "{} {} {}",
+                            self.redact_typed_expr(expr),
+                            order.to_string().to_ascii_lowercase(),
+                            nulls.to_string().to_ascii_lowercase()
                         )
                     })
                     .collect();

@@ -314,9 +314,9 @@ fn render_relation(
             let inner = render_relation(input, ctx)?;
             let values = keys
                 .iter()
-                .map(|(expr, order)| {
+                .map(|(expr, order, nulls)| {
                     let mut item = render_expr(expr, ctx, "q")?;
-                    item.push_str(&format!(" {}", order));
+                    item.push_str(&format!(" {} {}", order, nulls));
                     Ok(item)
                 })
                 .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
@@ -687,12 +687,12 @@ fn render_aggregate_expr(
         // dialect-appropriate aggregate functions instead.
         (AggFunction::First, Some(value)) => match ctx.target {
             Target::DuckDB => SqlFragment::wrap("FIRST(", value, ")"),
-            Target::ClickHouse => SqlFragment::wrap("any(", value, ")"),
+            Target::ClickHouse => SqlFragment::wrap("any_respect_nulls(", value, ")"),
             Target::PostgreSQL => SqlFragment::wrap("(array_agg(", value, "))[1]"),
         },
         (AggFunction::Last, Some(value)) => match ctx.target {
             Target::DuckDB => SqlFragment::wrap("LAST(", value, ")"),
-            Target::ClickHouse => SqlFragment::wrap("anyLast(", value, ")"),
+            Target::ClickHouse => SqlFragment::wrap("anyLast_respect_nulls(", value, ")"),
             Target::PostgreSQL => {
                 let mut out = SqlFragment::literal("(array_agg(");
                 out.push_fragment_ref(&value);

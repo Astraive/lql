@@ -4,6 +4,7 @@ use crate::escape::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 /// Metadata for a single field in the Loza event schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldInfo {
@@ -189,10 +190,10 @@ impl Schema {
                 "source '{source}' has too many fields (limit {MAX_SCHEMA_FIELDS})"
             ));
         }
-        let mut columns = HashMap::new();
-        let mut nullability = HashMap::new();
+        let mut columns = HashMap::with_capacity(fields.len());
+        let mut nullability = HashMap::with_capacity(fields.len());
         let mut sensitivity = HashSet::new();
-        let mut physical_columns = HashMap::new();
+        let mut physical_columns = HashMap::with_capacity(fields.len());
         let mut raw_column = String::new();
         for field in fields {
             let name = field
@@ -313,19 +314,28 @@ impl Schema {
         })
     }
 
+    /// Borrow the cached bundled revisioned LOZA schema for a target.
+    pub fn loza_v1_ref(target: crate::compiler::Target) -> &'static Self {
+        match target {
+            crate::compiler::Target::ClickHouse | crate::compiler::Target::PostgreSQL => {
+                bundled_loza_v1_loza_events()
+            }
+            crate::compiler::Target::DuckDB => bundled_loza_v1_events(),
+        }
+    }
+
     /// Load the bundled revisioned LOZA schema for a target.
     pub fn loza_v1(target: crate::compiler::Target) -> Self {
-        let document: Value = serde_json::from_str(include_str!("../schemas/loza-v1.json"))
-            .expect("valid bundled LOZA schema");
-        let mut schema =
-            Self::from_document(&document, "events").expect("valid bundled LOZA events schema");
-        if matches!(
-            target,
-            crate::compiler::Target::ClickHouse | crate::compiler::Target::PostgreSQL
-        ) {
-            schema.table = "loza_events".to_string();
-        }
-        schema
+        Self::loza_v1_ref(target).clone()
+    }
+
+    /// Borrow the canonical default schema for a target.
+    ///
+    /// Every public entry point (WASM, CLI, RPC and the compatibility wrappers)
+    /// must use this single default so query validity does not depend on which
+    /// interface a caller happens to use.
+    pub fn default_ref(target: crate::compiler::Target) -> &'static Self {
+        Self::loza_v1_ref(target)
     }
 
     /// Canonical default schema for a target.
@@ -334,7 +344,7 @@ impl Schema {
     /// must use this single default so query validity does not depend on which
     /// interface a caller happens to use.
     pub fn default_for(target: crate::compiler::Target) -> Self {
-        Self::loza_v1(target)
+        Self::default_ref(target).clone()
     }
 
     /// Create the legacy flat ClickHouse schema.
@@ -432,6 +442,24 @@ impl Schema {
     pub fn field_names(&self) -> Vec<&str> {
         self.columns.keys().map(|s| s.as_str()).collect()
     }
+}
+
+fn bundled_loza_v1_events() -> &'static Schema {
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let document: Value = serde_json::from_str(include_str!("../schemas/loza-v1.json"))
+            .expect("valid bundled LOZA schema");
+        Schema::from_document(&document, "events").expect("valid bundled LOZA events schema")
+    })
+}
+
+fn bundled_loza_v1_loza_events() -> &'static Schema {
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let mut schema = bundled_loza_v1_events().clone();
+        schema.table = "loza_events".to_string();
+        schema
+    })
 }
 
 /// Returns true when two dot-delimited field paths are identical or one is a
@@ -551,6 +579,75 @@ mod tests {
             schema.column_expr("service", crate::compiler::Target::ClickHouse),
             "`svc_name`"
         );
+    }
+
+    #[test]
+    fn default_ref_returns_identical_static_references_per_target() {
+        use crate::compiler::Target;
+        let duckdb_a = Schema::default_ref(Target::DuckDB);
+        let duckdb_b = Schema::default_ref(Target::DuckDB);
+        let postgres = Schema::default_ref(Target::PostgreSQL);
+        let clickhouse_a = Schema::default_ref(Target::ClickHouse);
+        let clickhouse_b = Schema::default_ref(Target::ClickHouse);
+
+        assert!(std::ptr::eq(duckdb_a, duckdb_b));
+        assert!(std::ptr::eq(clickhouse_a, clickhouse_b));
+        assert!(std::ptr::eq(clickhouse_a, postgres));
+        assert!(!std::ptr::eq(duckdb_a, clickhouse_a));
+        assert!(!std::ptr::eq(duckdb_a, postgres));
+        assert!(std::ptr::eq(duckdb_a, Schema::loza_v1_ref(Target::DuckDB)));
+        assert!(std::ptr::eq(
+            clickhouse_a,
+            Schema::loza_v1_ref(Target::ClickHouse)
+        ));
+        assert!(std::ptr::eq(
+            postgres,
+            Schema::loza_v1_ref(Target::PostgreSQL)
+        ));
+    }
+
+    #[test]
+    fn cached_default_schemas_match_fresh_from_document_across_targets() {
+        use crate::compiler::Target;
+        let document: Value = serde_json::from_str(include_str!("../schemas/loza-v1.json"))
+            .expect("valid bundled LOZA schema");
+        for target in Target::ALL {
+            let mut fresh = Schema::from_document(&document, "events").expect("fresh schema");
+            if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
+                fresh.table = "loza_events".to_string();
+            }
+            let cached = Schema::default_ref(target);
+            assert_eq!(cached.source, fresh.source);
+            assert_eq!(cached.table, fresh.table);
+            assert_eq!(cached.raw_column, fresh.raw_column);
+            assert_eq!(cached.ts_column, fresh.ts_column);
+            assert_eq!(cached.columns.len(), fresh.columns.len());
+            for (name, fresh_field) in &fresh.columns {
+                let cached_field = cached
+                    .columns
+                    .get(name)
+                    .expect("cached schema missing field");
+                assert_eq!(cached_field.name, fresh_field.name);
+                assert_eq!(cached_field.field_type, fresh_field.field_type);
+                assert_eq!(cached_field.description, fresh_field.description);
+                assert_eq!(cached_field.is_nested, fresh_field.is_nested);
+                assert_eq!(cached.nullable(name), fresh.nullable(name));
+                assert_eq!(cached.is_sensitive(name), fresh.is_sensitive(name));
+                assert_eq!(cached.physical_column(name), fresh.physical_column(name));
+                assert_eq!(cached.physical_storage(name), fresh.physical_storage(name));
+            }
+        }
+    }
+
+    #[test]
+    fn owned_default_for_clone_is_independent_from_cache() {
+        use crate::compiler::Target;
+        let mut owned = Schema::default_for(Target::DuckDB);
+        owned.table = "mutated_events".to_string();
+        owned.columns.remove("service");
+        let cached = Schema::default_ref(Target::DuckDB);
+        assert_eq!(cached.table, "events");
+        assert!(cached.has_field("service"));
     }
 
     #[test]

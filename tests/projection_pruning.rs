@@ -781,16 +781,29 @@ fn eval_relation(node: &RelationNode, source_rows: &[Row]) -> Vec<Row> {
         RelationNode::Sort { input, keys, .. } => {
             let mut rows = eval_relation(input, source_rows);
             rows.sort_by(|a, b| {
-                for (expr, order) in keys {
+                for (expr, order, nulls) in keys {
                     let va = eval_expr(&expr.expr, a);
                     let vb = eval_expr(&expr.expr, b);
-                    let cmp = match (va.as_f64(), vb.as_f64()) {
-                        (Some(fa), Some(fb)) => fa.total_cmp(&fb),
-                        _ => va.to_string().cmp(&vb.to_string()),
-                    };
-                    let ordered = match order {
-                        Order::Asc => cmp,
-                        Order::Desc => cmp.reverse(),
+                    let ordered = match (va.is_null(), vb.is_null()) {
+                        (true, true) => std::cmp::Ordering::Equal,
+                        (true, false) => match nulls {
+                            lql::NullsOrder::First => std::cmp::Ordering::Less,
+                            lql::NullsOrder::Last => std::cmp::Ordering::Greater,
+                        },
+                        (false, true) => match nulls {
+                            lql::NullsOrder::First => std::cmp::Ordering::Greater,
+                            lql::NullsOrder::Last => std::cmp::Ordering::Less,
+                        },
+                        (false, false) => {
+                            let cmp = match (va.as_f64(), vb.as_f64()) {
+                                (Some(fa), Some(fb)) => fa.total_cmp(&fb),
+                                _ => va.to_string().cmp(&vb.to_string()),
+                            };
+                            match order {
+                                Order::Asc => cmp,
+                                Order::Desc => cmp.reverse(),
+                            }
+                        }
                     };
                     if ordered != std::cmp::Ordering::Equal {
                         return ordered;

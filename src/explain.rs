@@ -346,11 +346,12 @@ impl ExplainCollector {
                 self.visit_node(input);
                 let parts: Vec<String> = keys
                     .iter()
-                    .map(|(expr, order)| {
+                    .map(|(expr, order, nulls)| {
                         format!(
-                            "{} {}",
+                            "{} {} {}",
                             self.redact_typed_expr(expr),
-                            order.to_string().to_ascii_lowercase()
+                            order.to_string().to_ascii_lowercase(),
+                            nulls.to_string().to_ascii_lowercase()
                         )
                     })
                     .collect();

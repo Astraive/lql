@@ -1,7 +1,7 @@
 pub mod clickhouse;
 pub mod duckdb;
 
-use crate::ast::{AggFunction, BinOp, Expr, Literal, Order, UnaryOp};
+use crate::ast::{AggFunction, BinOp, Expr, Literal, NullsOrder, Order, UnaryOp};
 use crate::error::{Diagnostic, DiagnosticBundle, Span};
 use crate::escape::{quote_identifier, quote_string_literal};
 use crate::functions::{is_builtin_function, validate_function_arity};
@@ -19,6 +19,7 @@ use std::fmt::Write;
 pub enum Target {
     DuckDB,
     ClickHouse,
+    #[serde(alias = "postgres")]
     PostgreSQL,
 }
 impl Target {
@@ -29,6 +30,16 @@ impl Target {
             Self::DuckDB => "duckdb",
             Self::ClickHouse => "clickhouse",
             Self::PostgreSQL => "postgresql",
+        }
+    }
+
+    /// Parse a target dialect name (`duckdb`, `clickhouse`, `postgres`, `postgresql`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "duckdb" => Ok(Self::DuckDB),
+            "clickhouse" => Ok(Self::ClickHouse),
+            "postgres" | "postgresql" => Ok(Self::PostgreSQL),
+            _ => Err(format!("unsupported target '{value}'")),
         }
     }
 }
@@ -109,7 +120,7 @@ struct SelectBlock<'a> {
     from: FromSource<'a>,
     where_clauses: Vec<&'a TypedExpr>,
     projection: Projection<'a>,
-    order_by: Option<&'a [(TypedExpr, Order)]>,
+    order_by: Option<&'a [(TypedExpr, Order, NullsOrder)]>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -140,14 +151,14 @@ impl<'a> SelectBlock<'a> {
             && self.offset.is_none()
     }
 
-    fn can_accept_sort(&self, keys: &[(TypedExpr, Order)]) -> bool {
+    fn can_accept_sort(&self, keys: &[(TypedExpr, Order, NullsOrder)]) -> bool {
         if self.order_by.is_some() || self.limit.is_some() || self.offset.is_some() {
             return false;
         }
         match &self.projection {
             Projection::Wildcard => true,
             Projection::PhysicalScan { .. } | Projection::TimeSeries { .. } => false,
-            Projection::Extend { name, .. } => keys.iter().all(|(expr, _)| {
+            Projection::Extend { name, .. } => keys.iter().all(|(expr, _, _)| {
                 crate::optimizer::collect_column_refs(&expr.expr)
                     .is_some_and(|refs| !refs.contains(*name))
             }),
@@ -159,7 +170,7 @@ impl<'a> SelectBlock<'a> {
             } => {
                 let passthrough =
                     crate::optimizer::passthrough_columns(expressions, columns, input_columns);
-                keys.iter().all(|(expr, _)| {
+                keys.iter().all(|(expr, _, _)| {
                     crate::optimizer::collect_column_refs(&expr.expr)
                         .is_some_and(|refs| refs.iter().all(|c| passthrough.contains(c.as_str())))
                 })
@@ -168,7 +179,7 @@ impl<'a> SelectBlock<'a> {
                 groups, columns, ..
             } => {
                 let group_keys = crate::optimizer::unaliased_group_keys(groups, columns);
-                keys.iter().all(|(expr, _)| {
+                keys.iter().all(|(expr, _, _)| {
                     crate::optimizer::collect_column_refs(&expr.expr)
                         .is_some_and(|refs| refs.iter().all(|c| group_keys.contains(c.as_str())))
                 })
@@ -191,8 +202,10 @@ fn build_select_block(node: &RelationNode) -> SelectBlock<'_> {
             source,
             columns,
             physical_columns,
+            filtered,
         } => {
-            let needs_physical_projection = columns.is_empty() || !physical_columns.is_empty();
+            let needs_physical_projection =
+                columns.is_empty() || !physical_columns.is_empty() || *filtered;
             SelectBlock {
                 from: FromSource::Table(source),
                 where_clauses: Vec::new(),
@@ -378,7 +391,18 @@ fn write_select_block(
                                     Some(Span::empty(0)),
                                 ))
                             })?;
-                            out.push_str(expression);
+                            if ctx.target == Target::DuckDB {
+                                let raw_col = quote_identifier(&mapping.physical, ctx.target);
+                                out.push_str("CASE WHEN json_valid(");
+                                out.push_str(&table);
+                                out.push('.');
+                                out.push_str(&raw_col);
+                                out.push_str(") THEN ");
+                                out.push_str(expression);
+                                out.push_str(" END");
+                            } else {
+                                out.push_str(expression);
+                            }
                         }
                         Some(mapping) => {
                             out.push_str(&table);
@@ -534,12 +558,12 @@ fn write_select_block(
     // ORDER BY clause
     if let Some(keys) = block.order_by {
         out.push_str(" ORDER BY ");
-        for (idx, (expr, order)) in keys.iter().enumerate() {
+        for (idx, (expr, order, nulls)) in keys.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
             }
             write_expr(expr, out, ctx, "q")?;
-            let _ = write!(out, " {order}");
+            let _ = write!(out, " {order} {nulls}");
         }
     }
 
@@ -628,7 +652,7 @@ fn write_aggregate(
                 out.push(')');
             }
             Target::ClickHouse => {
-                out.push_str("any(");
+                out.push_str("any_respect_nulls(");
                 write_expr(arg, out, ctx, alias)?;
                 out.push(')');
             }
@@ -645,7 +669,7 @@ fn write_aggregate(
                 out.push(')');
             }
             Target::ClickHouse => {
-                out.push_str("anyLast(");
+                out.push_str("anyLast_respect_nulls(");
                 write_expr(arg, out, ctx, alias)?;
                 out.push(')');
             }
@@ -746,10 +770,11 @@ fn write_raw_expr_with_span(
             }
             Ok(())
         }
-        Expr::Parameter(_) => {
-            bind_into(out, ctx, ValueType::Dynamic, Value::Null);
-            Ok(())
-        }
+        Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL103",
+            format!("missing parameter '${name}'"),
+            Some(span),
+        ))),
         Expr::Literal(lit) => {
             write_literal(lit, &ValueType::Unknown, out, ctx);
             Ok(())
@@ -893,6 +918,11 @@ fn write_raw_expr_with_span(
             values,
             negated,
         } => {
+            let has_null_literal = values.iter().any(is_null_expr);
+            let wrap_ch_null = ctx.target == Target::ClickHouse && has_null_literal;
+            if wrap_ch_null {
+                out.push('(');
+            }
             write_raw_expr(value, out, ctx, alias)?;
             if *negated {
                 out.push_str(" NOT IN (");
@@ -906,6 +936,15 @@ fn write_raw_expr_with_span(
                 write_raw_expr(v, out, ctx, alias)?;
             }
             out.push(')');
+            // ClickHouse's default `transform_null_in = 0` treats NULL in an IN/NOT IN
+            // tuple as non-matching instead of applying SQL three-valued logic.
+            if wrap_ch_null {
+                if *negated {
+                    out.push_str(" AND NULL)");
+                } else {
+                    out.push_str(" OR NULL)");
+                }
+            }
             Ok(())
         }
         Expr::Between {
@@ -1110,7 +1149,10 @@ fn write_raw_expr_with_span(
                     }
                     out.push(')');
                 }
-                "now" => out.push_str("NOW()"),
+                "now" => match ctx.target {
+                    Target::DuckDB => out.push_str("CAST(NOW() AS TIMESTAMP)"),
+                    _ => out.push_str("NOW()"),
+                },
                 "isempty" => {
                     out.push('(');
                     write_raw_expr(&args[0], out, ctx, alias)?;
@@ -1288,7 +1330,7 @@ fn write_typeof(
             write_type_expr(arg, out, ctx, alias)?;
             out.push_str(" LIKE 'map%' THEN 'object' WHEN ");
             write_type_expr(arg, out, ctx, alias)?;
-            out.push_str(" = 'sqlnull' THEN 'unknown' ELSE ");
+            out.push_str(" IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE ");
             write_type_expr(arg, out, ctx, alias)?;
             out.push_str(" END");
         }
@@ -1365,6 +1407,10 @@ fn write_literal(lit: &Literal, ty: &ValueType, out: &mut String, ctx: &mut Rend
         write_duration(duration, out, ctx);
         return;
     }
+    if matches!(lit, Literal::Null) {
+        out.push_str("NULL");
+        return;
+    }
     let (value, inferred) = match lit {
         Literal::String(s) => (json!(s), ValueType::String),
         Literal::Timestamp(s) => (json!(s), ValueType::Timestamp),
@@ -1372,8 +1418,7 @@ fn write_literal(lit: &Literal, ty: &ValueType, out: &mut String, ctx: &mut Rend
         Literal::Integer(n) => (json!(n), ValueType::Int),
         Literal::Float(n) => (json!(n), ValueType::Float),
         Literal::Bool(b) => (json!(b), ValueType::Bool),
-        Literal::Null => (Value::Null, ValueType::Unknown),
-        Literal::Duration(_) => unreachable!("duration handled above"),
+        Literal::Null | Literal::Duration(_) => unreachable!("null and duration handled above"),
     };
     let bound_ty = if *ty == ValueType::Unknown {
         inferred
@@ -1603,7 +1648,9 @@ mod tests {
         let optimized = crate::optimize::optimize(&typed);
         let sql = render(&optimized, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.message') AS \"message\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\""
+        ));
         assert!(!sql.contains("\"events\".\"ts\""));
         assert!(!sql.contains("'$.attrs'"));
     }
@@ -1632,7 +1679,9 @@ mod tests {
         let typed = crate::ir::analyze(&pipeline, &options).unwrap();
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
-        assert!(sql.contains("json_extract_string(\"events\".\"raw\", '$.raw') AS \"raw\""));
+        assert!(sql.contains(
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.raw') END AS \"raw\""
+        ));
     }
 
     #[test]
@@ -1699,6 +1748,7 @@ mod tests {
                             storage: "column".to_string(),
                             expression: None,
                         }],
+                        filtered: false,
                     }),
                     name: alias.to_string(),
                     expr: TypedExpr {
@@ -1746,6 +1796,7 @@ mod tests {
                     storage: "raw".to_string(),
                     expression: None,
                 }],
+                filtered: false,
             },
             output_schema: columns,
             language_version: "0.1".to_string(),

@@ -667,17 +667,27 @@ fn eval_node(node: &RelationNode, base_rows: &[Row]) -> Result<Vec<Row>, String>
             let mut keyed = Vec::with_capacity(rows.len());
             for row in rows.drain(..) {
                 let mut k = Vec::with_capacity(keys.len());
-                for (expr, order) in keys {
-                    k.push((eval_expr(&expr.expr, &row)?, *order));
+                for (expr, order, nulls) in keys {
+                    k.push((eval_expr(&expr.expr, &row)?, *order, *nulls));
                 }
                 keyed.push((k, row));
             }
             keyed.sort_by(|(ka, _), (kb, _)| {
-                for ((va, order), (vb, _)) in ka.iter().zip(kb.iter()) {
-                    let ord = compare_cells(va, vb);
-                    let ord = match order {
-                        Order::Asc => ord,
-                        Order::Desc => ord.reverse(),
+                for ((va, order, nulls), (vb, _, _)) in ka.iter().zip(kb.iter()) {
+                    let ord = match (va, vb) {
+                        (Cell::Null, Cell::Null) => std::cmp::Ordering::Equal,
+                        (Cell::Null, _) => match nulls {
+                            lql::ast::NullsOrder::First => std::cmp::Ordering::Less,
+                            lql::ast::NullsOrder::Last => std::cmp::Ordering::Greater,
+                        },
+                        (_, Cell::Null) => match nulls {
+                            lql::ast::NullsOrder::First => std::cmp::Ordering::Greater,
+                            lql::ast::NullsOrder::Last => std::cmp::Ordering::Less,
+                        },
+                        _ => match order {
+                            Order::Asc => compare_cells(va, vb),
+                            Order::Desc => compare_cells(va, vb).reverse(),
+                        },
                     };
                     if ord != std::cmp::Ordering::Equal {
                         return ord;

@@ -348,6 +348,42 @@ fn write_select_block(
     out: &mut String,
     ctx: &mut RenderContext,
 ) -> Result<(), DiagnosticBundle> {
+    if ctx.target == Target::ClickHouse {
+        if let Projection::TimeSeries { interval } = &block.projection {
+            let ts_col = quote_identifier("timestamp", ctx.target);
+            let count_col = quote_identifier("count", ctx.target);
+            let _ = write!(
+                out,
+                "SELECT b.{ts_col} AS {ts_col}, COUNT(*) AS {count_col} FROM (SELECT "
+            );
+            write_timeseries_bucket(interval, out, ctx);
+            let _ = write!(out, " AS {ts_col}");
+            write_from_and_where(block, out, ctx)?;
+            let _ = write!(out, ") AS b GROUP BY b.{ts_col}");
+            write_order_limit_offset(block, out, ctx)?;
+            return Ok(());
+        }
+    }
+
+    if let Projection::Aggregate {
+        groups,
+        aggregations,
+        columns,
+    } = &block.projection
+    {
+        if let Some(plan) = build_dedup_aggregate_plan(aggregations, ctx.target) {
+            return write_dedup_aggregate_block(
+                block,
+                groups,
+                aggregations,
+                columns,
+                &plan,
+                out,
+                ctx,
+            );
+        }
+    }
+
     out.push_str("SELECT ");
     match &block.projection {
         Projection::Wildcard => {
@@ -484,11 +520,40 @@ fn write_select_block(
             }
         }
         Projection::TimeSeries { interval } => {
+            let ts_col = quote_identifier("timestamp", ctx.target);
+            let count_col = quote_identifier("count", ctx.target);
             write_timeseries_bucket(interval, out, ctx);
-            out.push_str(" AS \"timestamp\", COUNT(*) AS \"count\"");
+            let _ = write!(out, " AS {ts_col}, COUNT(*) AS {count_col}");
         }
     }
 
+    write_from_and_where(block, out, ctx)?;
+
+    // GROUP BY clause
+    match &block.projection {
+        Projection::Aggregate { groups, .. } if !groups.is_empty() => {
+            write_group_by(groups, out, ctx)?;
+        }
+        Projection::TimeSeries { interval } => {
+            out.push_str(" GROUP BY ");
+            match ctx.target {
+                Target::ClickHouse => write_timeseries_bucket(interval, out, ctx),
+                Target::DuckDB | Target::PostgreSQL => out.push('1'),
+            }
+        }
+        _ => {}
+    }
+
+    write_order_limit_offset(block, out, ctx)?;
+
+    Ok(())
+}
+
+fn write_from_and_where(
+    block: &SelectBlock<'_>,
+    out: &mut String,
+    ctx: &mut RenderContext,
+) -> Result<(), DiagnosticBundle> {
     // FROM clause
     out.push_str(" FROM ");
     match &block.from {
@@ -522,39 +587,44 @@ fn write_select_block(
         }
     }
 
-    // GROUP BY clause
-    match &block.projection {
-        Projection::Aggregate { groups, .. } if !groups.is_empty() => {
-            out.push_str(" GROUP BY ");
-            match ctx.target {
-                Target::ClickHouse => {
-                    for (idx, expr) in groups.iter().enumerate() {
-                        if idx > 0 {
-                            out.push_str(", ");
-                        }
-                        write_expr(expr, out, ctx, "q")?;
-                    }
-                }
-                Target::DuckDB | Target::PostgreSQL => {
-                    for ordinal in 1..=groups.len() {
-                        if ordinal > 1 {
-                            out.push_str(", ");
-                        }
-                        let _ = write!(out, "{ordinal}");
-                    }
-                }
-            }
-        }
-        Projection::TimeSeries { interval } => {
-            out.push_str(" GROUP BY ");
-            match ctx.target {
-                Target::ClickHouse => write_timeseries_bucket(interval, out, ctx),
-                Target::DuckDB | Target::PostgreSQL => out.push('1'),
-            }
-        }
-        _ => {}
-    }
+    Ok(())
+}
 
+fn write_group_by(
+    groups: &[TypedExpr],
+    out: &mut String,
+    ctx: &mut RenderContext,
+) -> Result<(), DiagnosticBundle> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    out.push_str(" GROUP BY ");
+    match ctx.target {
+        Target::ClickHouse => {
+            for (idx, expr) in groups.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(expr, out, ctx, "q")?;
+            }
+        }
+        Target::DuckDB | Target::PostgreSQL => {
+            for ordinal in 1..=groups.len() {
+                if ordinal > 1 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{ordinal}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_order_limit_offset(
+    block: &SelectBlock<'_>,
+    out: &mut String,
+    ctx: &mut RenderContext,
+) -> Result<(), DiagnosticBundle> {
     // ORDER BY clause
     if let Some(keys) = block.order_by {
         out.push_str(" ORDER BY ");
@@ -585,26 +655,297 @@ fn write_timeseries_bucket(
     out: &mut String,
     ctx: &mut RenderContext,
 ) {
+    let ts_col = quote_identifier("timestamp", ctx.target);
     match ctx.target {
         Target::DuckDB => {
             out.push_str("time_bucket(");
             write_duration(interval, out, ctx);
-            out.push_str(", q.\"timestamp\")");
+            let _ = write!(out, ", q.{ts_col})");
         }
         Target::ClickHouse => {
-            out.push_str("toStartOfInterval(q.\"timestamp\", ");
+            let _ = write!(out, "toStartOfInterval(q.{ts_col}, ");
             write_duration(interval, out, ctx);
             out.push(')');
         }
         Target::PostgreSQL => {
             out.push_str("date_bin(");
             write_duration(interval, out, ctx);
-            out.push_str(", q.\"timestamp\", TIMESTAMP 'epoch')");
+            let _ = write!(out, ", q.{ts_col}, TIMESTAMP 'epoch')");
         }
     }
 }
 
-fn write_aggregate(
+fn percentile_fraction(func: &AggFunction) -> Option<f64> {
+    match func {
+        AggFunction::P50 => Some(0.5),
+        AggFunction::P95 => Some(0.95),
+        AggFunction::P99 => Some(0.99),
+        AggFunction::Percentile(p) => Some(*p / 100.0),
+        _ => None,
+    }
+}
+
+struct PercentileBatch<'a> {
+    arg: &'a TypedExpr,
+    members: Vec<(usize, f64)>,
+}
+
+enum AggPlan {
+    Direct,
+    BatchedPercentile { batch_index: usize, position: usize },
+    PostgresLast { last_index: usize },
+}
+
+struct DedupAggregatePlan<'a> {
+    percentile_batches: Vec<PercentileBatch<'a>>,
+    pg_last_args: Vec<&'a TypedExpr>,
+    plans: Vec<AggPlan>,
+}
+
+fn build_dedup_aggregate_plan<'a>(
+    aggregations: &'a [TypedAggregation],
+    target: Target,
+) -> Option<DedupAggregatePlan<'a>> {
+    let mut percentile_batches: Vec<PercentileBatch<'a>> = Vec::new();
+    let mut pg_last_args: Vec<&'a TypedExpr> = Vec::new();
+    let mut plans = Vec::with_capacity(aggregations.len());
+
+    for (idx, agg) in aggregations.iter().enumerate() {
+        if let Some(pct) = percentile_fraction(&agg.function) {
+            if let Some(arg) = &agg.arg {
+                if let Some((batch_index, batch)) = percentile_batches
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, b)| b.arg.expr == arg.expr)
+                {
+                    batch.members.push((idx, pct));
+                    plans.push(AggPlan::BatchedPercentile {
+                        batch_index,
+                        position: batch.members.len(),
+                    });
+                } else {
+                    let batch_index = percentile_batches.len();
+                    percentile_batches.push(PercentileBatch {
+                        arg,
+                        members: vec![(idx, pct)],
+                    });
+                    plans.push(AggPlan::BatchedPercentile {
+                        batch_index,
+                        position: 1,
+                    });
+                }
+                continue;
+            }
+        }
+        if target == Target::PostgreSQL && matches!(agg.function, AggFunction::Last) {
+            if let Some(arg) = &agg.arg {
+                let last_index = if let Some(existing) = pg_last_args
+                    .iter()
+                    .position(|existing| existing.expr == arg.expr)
+                {
+                    existing
+                } else {
+                    let next = pg_last_args.len();
+                    pg_last_args.push(arg);
+                    next
+                };
+                plans.push(AggPlan::PostgresLast { last_index });
+                continue;
+            }
+        }
+        plans.push(AggPlan::Direct);
+    }
+
+    // Demote single-member percentile batches back to direct rendering so
+    // single-percentile queries keep their flat SQL shape unchanged.
+    for plan in &mut plans {
+        if let AggPlan::BatchedPercentile { batch_index, .. } = plan {
+            if percentile_batches[*batch_index].members.len() < 2 {
+                *plan = AggPlan::Direct;
+            }
+        }
+    }
+
+    let has_batched_percentiles = percentile_batches.iter().any(|b| b.members.len() >= 2);
+    let has_pg_last = !pg_last_args.is_empty();
+    if !has_batched_percentiles && !has_pg_last {
+        return None;
+    }
+
+    Some(DedupAggregatePlan {
+        percentile_batches,
+        pg_last_args,
+        plans,
+    })
+}
+
+fn write_dedup_aggregate_block(
+    block: &SelectBlock<'_>,
+    groups: &[TypedExpr],
+    aggregations: &[TypedAggregation],
+    columns: &[TypedColumn],
+    dedup: &DedupAggregatePlan<'_>,
+    out: &mut String,
+    ctx: &mut RenderContext,
+) -> Result<(), DiagnosticBundle> {
+    let wrap_for_order = block.order_by.is_some();
+    if wrap_for_order {
+        out.push_str("SELECT * FROM (");
+    }
+
+    // Outer SELECT (no bind parameters — only references aliases on `a`)
+    out.push_str("SELECT ");
+    let mut first_outer = true;
+    for i in 0..groups.len() {
+        if !first_outer {
+            out.push_str(", ");
+        }
+        first_outer = false;
+        let inner_alias = quote_identifier(&format!("__lql_g_{i}"), ctx.target);
+        if let Some(column) = columns.get(i) {
+            let out_alias = quote_identifier(&column.name, ctx.target);
+            let _ = write!(out, "a.{inner_alias} AS {out_alias}");
+        } else {
+            let _ = write!(out, "a.{inner_alias}");
+        }
+    }
+    for (idx, (agg, plan)) in aggregations.iter().zip(dedup.plans.iter()).enumerate() {
+        if !first_outer {
+            out.push_str(", ");
+        }
+        first_outer = false;
+        let out_alias = quote_identifier(&agg.alias, ctx.target);
+        match plan {
+            AggPlan::Direct => {
+                let inner_alias = quote_identifier(&format!("__lql_agg_{idx}"), ctx.target);
+                let _ = write!(out, "a.{inner_alias} AS {out_alias}");
+            }
+            AggPlan::BatchedPercentile {
+                batch_index,
+                position,
+            } => {
+                let inner_alias = quote_identifier(&format!("__lql_pct_{batch_index}"), ctx.target);
+                let _ = write!(out, "a.{inner_alias}[{position}] AS {out_alias}");
+            }
+            AggPlan::PostgresLast { last_index } => {
+                let inner_alias = quote_identifier(&format!("__lql_last_{last_index}"), ctx.target);
+                let _ = write!(
+                    out,
+                    "a.{inner_alias}[array_length(a.{inner_alias}, 1)] AS {out_alias}"
+                );
+            }
+        }
+    }
+
+    // Inner aggregate SELECT
+    out.push_str(" FROM (SELECT ");
+    let mut first_inner = true;
+    for (i, group_expr) in groups.iter().enumerate() {
+        if !first_inner {
+            out.push_str(", ");
+        }
+        first_inner = false;
+        let inner_alias = quote_identifier(&format!("__lql_g_{i}"), ctx.target);
+        write_expr(group_expr, out, ctx, "q")?;
+        let _ = write!(out, " AS {inner_alias}");
+    }
+
+    let mut emitted_batches = vec![false; dedup.percentile_batches.len()];
+    let mut emitted_lasts = vec![false; dedup.pg_last_args.len()];
+
+    for (idx, (agg, plan)) in aggregations.iter().zip(dedup.plans.iter()).enumerate() {
+        match plan {
+            AggPlan::Direct => {
+                if !first_inner {
+                    out.push_str(", ");
+                }
+                first_inner = false;
+                write_aggregate_expr(agg, out, ctx, "q")?;
+                let inner_alias = quote_identifier(&format!("__lql_agg_{idx}"), ctx.target);
+                let _ = write!(out, " AS {inner_alias}");
+            }
+            AggPlan::BatchedPercentile { batch_index, .. } => {
+                if !emitted_batches[*batch_index] {
+                    emitted_batches[*batch_index] = true;
+                    if !first_inner {
+                        out.push_str(", ");
+                    }
+                    first_inner = false;
+                    let batch = &dedup.percentile_batches[*batch_index];
+                    match ctx.target {
+                        Target::DuckDB => {
+                            out.push_str("quantile_cont(");
+                            write_expr(batch.arg, out, ctx, "q")?;
+                            out.push_str(", [");
+                            for (i, (_, pct)) in batch.members.iter().enumerate() {
+                                if i > 0 {
+                                    out.push_str(", ");
+                                }
+                                bind_into(out, ctx, ValueType::Float, json!(pct));
+                            }
+                            out.push_str("])");
+                        }
+                        Target::ClickHouse => {
+                            out.push_str("quantiles(");
+                            for (i, (_, pct)) in batch.members.iter().enumerate() {
+                                if i > 0 {
+                                    out.push_str(", ");
+                                }
+                                bind_into(out, ctx, ValueType::Float, json!(pct));
+                            }
+                            out.push_str(")(");
+                            write_expr(batch.arg, out, ctx, "q")?;
+                            out.push(')');
+                        }
+                        Target::PostgreSQL => {
+                            out.push_str("percentile_cont(ARRAY[");
+                            for (i, (_, pct)) in batch.members.iter().enumerate() {
+                                if i > 0 {
+                                    out.push_str(", ");
+                                }
+                                bind_into(out, ctx, ValueType::Float, json!(pct));
+                            }
+                            out.push_str("]::double precision[]) WITHIN GROUP (ORDER BY ");
+                            write_expr(batch.arg, out, ctx, "q")?;
+                            out.push(')');
+                        }
+                    }
+                    let inner_alias =
+                        quote_identifier(&format!("__lql_pct_{batch_index}"), ctx.target);
+                    let _ = write!(out, " AS {inner_alias}");
+                }
+            }
+            AggPlan::PostgresLast { last_index } => {
+                if !emitted_lasts[*last_index] {
+                    emitted_lasts[*last_index] = true;
+                    if !first_inner {
+                        out.push_str(", ");
+                    }
+                    first_inner = false;
+                    out.push_str("array_agg(");
+                    write_expr(dedup.pg_last_args[*last_index], out, ctx, "q")?;
+                    out.push(')');
+                    let inner_alias =
+                        quote_identifier(&format!("__lql_last_{last_index}"), ctx.target);
+                    let _ = write!(out, " AS {inner_alias}");
+                }
+            }
+        }
+    }
+
+    write_from_and_where(block, out, ctx)?;
+    write_group_by(groups, out, ctx)?;
+    out.push_str(") AS a");
+
+    if wrap_for_order {
+        out.push_str(") AS q");
+    }
+
+    write_order_limit_offset(block, out, ctx)?;
+    Ok(())
+}
+
+fn write_aggregate_expr(
     agg: &TypedAggregation,
     out: &mut String,
     ctx: &mut RenderContext,
@@ -682,13 +1023,7 @@ fn write_aggregate(
             }
         },
         (func, Some(arg)) => {
-            let pct = match func {
-                AggFunction::P50 => 0.5,
-                AggFunction::P95 => 0.95,
-                AggFunction::P99 => 0.99,
-                AggFunction::Percentile(p) => *p / 100.0,
-                _ => 0.5,
-            };
+            let pct = percentile_fraction(func).unwrap_or(0.5);
             match ctx.target {
                 Target::DuckDB => {
                     out.push_str("quantile_cont(");
@@ -721,6 +1056,16 @@ fn write_aggregate(
             )))
         }
     }
+    Ok(())
+}
+
+fn write_aggregate(
+    agg: &TypedAggregation,
+    out: &mut String,
+    ctx: &mut RenderContext,
+    alias: &str,
+) -> Result<(), DiagnosticBundle> {
+    write_aggregate_expr(agg, out, ctx, alias)?;
     out.push_str(" AS ");
     out.push_str(&quote_identifier(&agg.alias, ctx.target));
     Ok(())
@@ -861,10 +1206,11 @@ fn write_raw_expr_with_span(
                         out.push(')');
                     }
                     Target::PostgreSQL => {
+                        out.push_str("starts_with(reverse(");
                         write_raw_expr(left, out, ctx, alias)?;
-                        out.push_str(" LIKE ('%' || REPLACE(REPLACE(REPLACE(");
+                        out.push_str("), reverse(");
                         write_raw_expr(right, out, ctx, alias)?;
-                        out.push_str(", '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'");
+                        out.push_str("))");
                     }
                 },
                 BinOp::Matches | BinOp::NotMatches => match ctx.target {
@@ -953,16 +1299,15 @@ fn write_raw_expr_with_span(
             high,
             negated,
         } => {
-            if *negated {
-                out.push_str("NOT ");
-            }
             out.push('(');
             write_raw_expr(value, out, ctx, alias)?;
-            out.push_str(" >= ");
+            if *negated {
+                out.push_str(" NOT BETWEEN ");
+            } else {
+                out.push_str(" BETWEEN ");
+            }
             write_raw_expr(low, out, ctx, alias)?;
             out.push_str(" AND ");
-            write_raw_expr(value, out, ctx, alias)?;
-            out.push_str(" <= ");
             write_raw_expr(high, out, ctx, alias)?;
             out.push(')');
             Ok(())
@@ -1154,18 +1499,14 @@ fn write_raw_expr_with_span(
                     _ => out.push_str("NOW()"),
                 },
                 "isempty" => {
-                    out.push('(');
+                    out.push_str("(COALESCE(");
                     write_raw_expr(&args[0], out, ctx, alias)?;
-                    out.push_str(" IS NULL OR ");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
-                    out.push_str(" = '')");
+                    out.push_str(", '') = '')");
                 }
                 "isnotempty" => {
-                    out.push('(');
+                    out.push_str("(COALESCE(");
                     write_raw_expr(&args[0], out, ctx, alias)?;
-                    out.push_str(" IS NOT NULL AND ");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
-                    out.push_str(" != '')");
+                    out.push_str(", '') != '')");
                 }
                 "array_length" => {
                     match ctx.target {

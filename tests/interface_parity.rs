@@ -59,6 +59,7 @@ impl<'a> ParityCase<'a> {
             parameters: self.parameters.clone(),
             scope: self.scope.clone(),
             language_version: LANGUAGE_VERSION.to_string(),
+            offset: None,
         }
     }
 

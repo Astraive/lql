@@ -246,6 +246,7 @@ pub struct AnalysisOptions {
     pub target: Target,
     pub policy: QueryPolicy,
     pub language_version: String,
+    pub offset: Option<usize>,
 }
 
 impl AnalysisOptions {
@@ -255,6 +256,7 @@ impl AnalysisOptions {
             target: Target::DuckDB,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
     pub fn clickhouse() -> Self {
@@ -263,6 +265,7 @@ impl AnalysisOptions {
             target: Target::ClickHouse,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
     pub fn postgres() -> Self {
@@ -271,6 +274,7 @@ impl AnalysisOptions {
             target: Target::PostgreSQL,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
 }
@@ -425,6 +429,7 @@ struct AnalysisContext<'a> {
     target: Target,
     policy: &'a QueryPolicy,
     language_version: &'a str,
+    offset: Option<usize>,
 }
 
 impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
@@ -434,6 +439,7 @@ impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
             target: options.target,
             policy: &options.policy,
             language_version: options.language_version.as_str(),
+            offset: options.offset,
         }
     }
 }
@@ -481,6 +487,7 @@ pub(crate) fn analyze_with_node_spans_and_schema(
     target: Target,
     policy: &QueryPolicy,
     language_version: &str,
+    offset: Option<usize>,
     source: &str,
     token_spans: &[Span],
     node_spans: &NodeSpans,
@@ -493,6 +500,7 @@ pub(crate) fn analyze_with_node_spans_and_schema(
             target,
             policy,
             language_version,
+            offset,
         },
         source,
         token_spans,
@@ -927,6 +935,15 @@ fn analyze_internal(
             "no columns are allowed by policy for this source",
             Some(source_span),
         )));
+    }
+    if let Some(offset) = options.offset {
+        if offset > 0 {
+            root = RelationNode::Offset {
+                input: Box::new(root),
+                count: offset,
+                columns: columns.clone(),
+            };
+        }
     }
     if let Some(max_rows) = options.policy.max_result_rows {
         root = RelationNode::Limit {

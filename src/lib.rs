@@ -169,6 +169,7 @@ pub struct CompileOptions {
     pub parameters: serde_json::Value,
     pub scope: serde_json::Value,
     pub language_version: String,
+    pub offset: Option<usize>,
 }
 
 impl Default for CompileOptions {
@@ -186,6 +187,7 @@ impl CompileOptions {
             parameters: serde_json::Value::Null,
             scope: serde_json::Value::Null,
             language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
         }
     }
 
@@ -221,6 +223,8 @@ impl CompileOptions {
             scope: serde_json::Value,
             #[serde(default)]
             language_version: Option<String>,
+            #[serde(default)]
+            offset: Option<usize>,
         }
         let raw: RawCompileOptions = serde_json::from_value(value.clone()).map_err(|error| {
             DiagnosticBundle::one(Diagnostic::error(
@@ -252,6 +256,7 @@ impl CompileOptions {
             parameters: raw.parameters,
             scope: raw.scope,
             language_version,
+            offset: raw.offset,
         })
     }
 }
@@ -359,6 +364,7 @@ pub(crate) fn check_parsed_with_options(
         options.target,
         &options.policy,
         &options.language_version,
+        options.offset,
         input,
         &parsed.token_spans,
         &node_spans,
@@ -372,9 +378,8 @@ pub fn compile_with_options(
     input: &str,
     options: &CompileOptions,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let typed = check_with_options(input, options)?;
-    let optimized = optimize::optimize(&typed);
-    compiler::render(&optimized, options.target)
+    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
+    compile_parsed_with_options(parsed, input, options)
 }
 
 /// Parse and analyze source using structurally retained semantic spans.
@@ -391,6 +396,7 @@ pub fn analyze_source(
             parameters: serde_json::Value::Null,
             scope: serde_json::Value::Null,
             language_version: options.language_version.clone(),
+            offset: options.offset,
         },
     )
 }
@@ -424,6 +430,7 @@ pub fn render_query_with_context(
             parameters: parameters.clone(),
             scope: scope.clone(),
             language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
         },
     )
 }
@@ -457,6 +464,29 @@ pub fn render_query_with_options(
     )
 }
 
+pub fn render_query_with_offset(
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+    offset: Option<usize>,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    compile_with_options(
+        input,
+        &CompileOptions {
+            target,
+            schema: SchemaSource::from(schema),
+            policy,
+            parameters: parameters.clone(),
+            scope: scope.clone(),
+            language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset,
+        },
+    )
+}
+
 /// Parse, bind parameters, apply trusted scope, analyze, optionally optimize,
 /// and render a parameterized query plan.
 pub fn render_query_with_compile_options(
@@ -477,6 +507,7 @@ pub fn render_query_with_compile_options(
             parameters: parameters.clone(),
             scope: scope.clone(),
             language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
         },
     )?;
     match optimization {
@@ -933,6 +964,7 @@ pub fn validate_query_with_options(
             parameters: parameters.clone(),
             scope: scope.clone(),
             language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
         },
     )
     .map(|_| ())

@@ -407,6 +407,28 @@ mod tests {
     }
 
     #[test]
+    fn unexpected_token_uses_exact_byte_span_in_diagnostic() {
+        let source = "from events\n| where level = \"café\" | bogus_stage";
+        let start = source.find("bogus_stage").unwrap();
+        let span = Span::new(start, start + "bogus_stage".len());
+        let err = LqlError::UnexpectedToken {
+            token: "bogus_stage".to_string(),
+            expected: "statement".to_string(),
+            span,
+        };
+        assert_eq!(err.span(), Some(span));
+        let diagnostic = err.diagnostic();
+        assert_eq!(diagnostic.code, "LQL003");
+        assert_eq!(diagnostic.primary_span, Some(span));
+        let rendered = diagnostic.render(source);
+        assert!(rendered.contains("at 2:26:"), "rendered was: {rendered}");
+        assert!(
+            rendered.contains("\"bogus_stage\""),
+            "rendered was: {rendered}"
+        );
+    }
+
+    #[test]
     fn unexpected_char_span_uses_utf8_byte_width() {
         let source = "aé日💡z";
         for (pos, ch) in source.char_indices() {

@@ -449,6 +449,18 @@ pub fn compile_with_options_and_limits(
     compiler::render(&optimized, options.target)
 }
 
+pub(crate) fn compile_parsed_with_options_and_budget(
+    parsed: ast::SpannedParsedPipeline,
+    input: &str,
+    options: &CompileOptions,
+    limits: &CompileLimits,
+    budget: &mut CompileBudget,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    let typed = check_parsed_with_options_and_budget(parsed, input, options, limits, budget)?;
+    let optimized = optimize::optimize(&typed);
+    compiler::render(&optimized, options.target)
+}
+
 /// Parse and analyze source using structurally retained semantic spans.
 pub fn analyze_source(
     input: &str,
@@ -1820,6 +1832,44 @@ mod tests {
         let error = analyze_source(input, &options).unwrap_err();
         let span = error.diagnostics[0].primary_span.unwrap();
         assert_eq!(&input[span.start..span.end], "limit 1");
+    }
+
+    #[test]
+    fn parse_diagnostics_reports_exact_byte_span_for_unexpected_token() {
+        let input = "from events | where service = \"café\"\n| limit invalid_limit";
+        let bundle = parse_diagnostics(input).unwrap_err();
+        assert_eq!(bundle.diagnostics.len(), 1);
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, "LQL003");
+        let span = diag.primary_span.expect("expected primary_span");
+        assert_eq!(&input[span.start..span.end], "invalid_limit");
+    }
+
+    #[test]
+    fn wasm_compile_helpers_return_structured_diagnostics_with_spans() {
+        let input = "from events | where servce = \"checkout\"";
+        for target in ["duckdb", "clickhouse", "postgres"] {
+            let diagnostics =
+                wasm_compile_value(input, &serde_json::json!({ "target": target })).unwrap_err();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, "LQL102");
+            assert_eq!(diagnostics[0].severity, Severity::Error);
+            let span = diagnostics[0].primary_span.expect("expected primary_span");
+            assert_eq!(&input[span.start..span.end], "servce");
+        }
+    }
+
+    #[test]
+    fn wasm_compile_helpers_preserve_syntax_error_spans() {
+        let input = "from events\n| limit not_a_number";
+        for target in ["duckdb", "clickhouse", "postgres"] {
+            let diagnostics =
+                wasm_compile_value(input, &serde_json::json!({ "target": target })).unwrap_err();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, "LQL003");
+            let span = diagnostics[0].primary_span.expect("expected primary_span");
+            assert_eq!(&input[span.start..span.end], "not_a_number");
+        }
     }
 
     #[test]

@@ -320,12 +320,39 @@ fn handle(request: RpcRequest) -> RpcResponse {
 }
 
 fn compile(id: Value, params: Value) -> RpcResponse {
-    let (query, options) = match parse_compile_request(id.clone(), params) {
+    let (query, mut options) = match parse_compile_request(id.clone(), params) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
     let effective_limits = CompileLimits::default().with_policy(&options.policy);
-    match crate::compile_with_options_and_limits(&query, &options, &effective_limits) {
+    let result = if let SchemaSource::Document(document) = &options.schema {
+        let (parsed, mut budget) = match crate::parse_with_node_spans_and_budget(
+            &query,
+            &effective_limits,
+            effective_limits.budget(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let bundle = crate::structured_error(&query, error);
+                return failure(id, "compile_failed", "LQL compilation failed", Some(bundle));
+            }
+        };
+        let schema = match schema_for_query(&parsed.pipeline, document, options.target) {
+            Ok(schema) => schema,
+            Err(error) => return failure(id, "invalid_schema", &error, None),
+        };
+        options.schema = SchemaSource::Resolved(Box::new(schema.into_owned()));
+        crate::compile_parsed_with_options_and_budget(
+            parsed,
+            &query,
+            &options,
+            &effective_limits,
+            &mut budget,
+        )
+    } else {
+        crate::compile_with_options_and_limits(&query, &options, &effective_limits)
+    };
+    match result {
         Ok(plan) => success(id, json!({ "plan": plan })),
         Err(bundle) => failure(id, "compile_failed", "LQL compilation failed", Some(bundle)),
     }
@@ -820,8 +847,8 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["error"]["code"], "compile_failed");
-        assert!(response["error"]["diagnostics"][0]["message"]
+        assert_eq!(response["error"]["code"], "invalid_schema");
+        assert!(response["error"]["message"]
             .as_str()
             .unwrap()
             .contains("invalid raw_decrypt_function"));

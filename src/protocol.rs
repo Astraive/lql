@@ -297,7 +297,19 @@ fn compile(id: Value, params: Value) -> RpcResponse {
     };
     match crate::compile_with_options(&query, &options) {
         Ok(plan) => success(id, json!({ "plan": plan })),
-        Err(bundle) => failure(id, "compile_failed", "LQL compilation failed", Some(bundle)),
+        Err(bundle) => {
+            if matches!(&options.schema, SchemaSource::Document(doc) if !doc.is_null()) {
+                if let [diag] = bundle.diagnostics.as_slice() {
+                    if diag.code == "LQL110"
+                        && !diag.message.contains("is not allowed by query policy")
+                    {
+                        let message = diag.message.clone();
+                        return failure(id, "invalid_schema", &message, Some(bundle));
+                    }
+                }
+            }
+            failure(id, "compile_failed", "LQL compilation failed", Some(bundle))
+        }
     }
 }
 
@@ -789,8 +801,8 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["error"]["code"], "compile_failed");
-        assert!(response["error"]["diagnostics"][0]["message"]
+        assert_eq!(response["error"]["code"], "invalid_schema");
+        assert!(response["error"]["message"]
             .as_str()
             .unwrap()
             .contains("invalid raw_decrypt_function"));

@@ -19,8 +19,8 @@ All scalar function names are matched case-insensitively during validation and S
 | `if` | Exact(3) | `Arg(1)` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` |
 | `is_null` | Exact(1) | `bool` | `(x IS NULL)` | `(x IS NULL)` | `(x IS NULL)` |
 | `is_not_null` | Exact(1) | `bool` | `(x IS NOT NULL)` | `(x IS NOT NULL)` | `(x IS NOT NULL)` |
-| `isempty` | Exact(1) | `bool` | `(x IS NULL OR x = '')` | `(x IS NULL OR x = '')` | `(x IS NULL OR x = '')` |
-| `isnotempty` | Exact(1) | `bool` | `(x IS NOT NULL AND x != '')` | `(x IS NOT NULL AND x != '')` | `(x IS NOT NULL AND x != '')` |
+| `isempty` | Exact(1) | `bool` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` |
+| `isnotempty` | Exact(1) | `bool` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` |
 | `get` | Exact(2) | `dynamic` | `json_extract(obj, path)` | `JSONExtractRaw(obj, key)` | `(obj -> key)` |
 | `strlen` | Exact(1) | `int` | `LENGTH(s)` | `LENGTH(s)` | `LENGTH(s)` |
 | `tolower` | Exact(1) | `string` | `LOWER(s)` | `LOWER(s)` | `LOWER(s)` |

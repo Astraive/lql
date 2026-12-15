@@ -366,54 +366,7 @@ fn render_relation(
             aggregations,
             groups,
             columns,
-        } => {
-            let inner = render_relation(input, ctx)?;
-            let group_exprs = groups
-                .iter()
-                .map(|expr| render_expr(expr, ctx, "q"))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut values = group_exprs
-                .iter()
-                .enumerate()
-                .map(|(index, expr)| {
-                    if let Some(column) = columns.get(index) {
-                        let mut item = expr.clone();
-                        item.push_str(" AS ");
-                        item.push_str(&quote_identifier(&column.name, ctx.target));
-                        item
-                    } else {
-                        expr.clone()
-                    }
-                })
-                .collect::<Vec<_>>();
-            values.extend(
-                aggregations
-                    .iter()
-                    .map(|agg| render_aggregate(agg, ctx, "q"))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-            let mut sql = SqlFragment::literal("SELECT ");
-            sql.push_joined(&values, ", ");
-            sql.push_str(" FROM (");
-            sql.push_fragment(inner);
-            sql.push_str(") AS q");
-            if !groups.is_empty() {
-                sql.push_str(" GROUP BY ");
-                match ctx.target {
-                    Target::ClickHouse => {
-                        sql.push_joined(&group_exprs, ", ");
-                    }
-                    Target::DuckDB | Target::PostgreSQL => {
-                        let ordinals = (1..=groups.len())
-                            .map(|ordinal| ordinal.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        sql.push_str(&ordinals);
-                    }
-                }
-            }
-            Ok(sql)
-        }
+        } => render_aggregate_relation(input, aggregations, groups, columns, ctx),
         RelationNode::Sort { input, keys, .. } => {
             let inner = render_relation(input, ctx)?;
             let values = keys
@@ -454,32 +407,322 @@ fn render_relation(
         } => {
             let inner = render_relation(input, ctx)?;
             let duration = render_duration(interval, ctx);
-            let bucket = match ctx.target {
-                Target::DuckDB => SqlFragment::wrap("time_bucket(", duration, ", q.\"timestamp\")"),
-                Target::ClickHouse => {
-                    SqlFragment::wrap("toStartOfInterval(q.\"timestamp\", ", duration, ")")
-                }
-                Target::PostgreSQL => SqlFragment::wrap(
-                    "date_bin(",
-                    duration,
-                    ", q.\"timestamp\", TIMESTAMP 'epoch')",
-                ),
-            };
-            let mut sql = SqlFragment::literal("SELECT ");
-            sql.push_fragment_ref(&bucket);
-            sql.push_str(" AS \"timestamp\", COUNT(*) AS \"count\" FROM (");
-            sql.push_fragment(inner);
-            sql.push_str(") AS q GROUP BY ");
+            let ts_col = quote_identifier("timestamp", ctx.target);
+            let count_col = quote_identifier("count", ctx.target);
             match ctx.target {
-                Target::ClickHouse => sql.push_fragment_ref(&bucket),
-                Target::DuckDB | Target::PostgreSQL => sql.push_str("1"),
+                Target::DuckDB => {
+                    let mut sql = SqlFragment::literal("SELECT time_bucket(");
+                    sql.push_fragment(duration);
+                    sql.push_str(&format!(
+                        ", q.{ts_col}) AS {ts_col}, COUNT(*) AS {count_col} FROM ("
+                    ));
+                    sql.push_fragment(inner);
+                    sql.push_str(") AS q GROUP BY 1");
+                    Ok(sql)
+                }
+                Target::ClickHouse => {
+                    let mut sql = SqlFragment::literal(format!(
+                        "SELECT b.{ts_col} AS {ts_col}, COUNT(*) AS {count_col} FROM (SELECT toStartOfInterval(q.{ts_col}, "
+                    ));
+                    sql.push_fragment(duration);
+                    sql.push_str(&format!(") AS {ts_col} FROM ("));
+                    sql.push_fragment(inner);
+                    sql.push_str(&format!(") AS q) AS b GROUP BY b.{ts_col}"));
+                    Ok(sql)
+                }
+                Target::PostgreSQL => {
+                    let mut sql = SqlFragment::literal("SELECT date_bin(");
+                    sql.push_fragment(duration);
+                    sql.push_str(&format!(
+                        ", q.{ts_col}, TIMESTAMP 'epoch') AS {ts_col}, COUNT(*) AS {count_col} FROM ("
+                    ));
+                    sql.push_fragment(inner);
+                    sql.push_str(") AS q GROUP BY 1");
+                    Ok(sql)
+                }
             }
-            Ok(sql)
         }
     }
 }
 
-fn render_aggregate(
+fn percentile_fraction(func: &AggFunction) -> Option<f64> {
+    match func {
+        AggFunction::P50 => Some(0.5),
+        AggFunction::P95 => Some(0.95),
+        AggFunction::P99 => Some(0.99),
+        AggFunction::Percentile(p) => Some(*p / 100.0),
+        _ => None,
+    }
+}
+
+struct PercentileBatch<'a> {
+    arg: &'a TypedExpr,
+    members: Vec<(usize, f64)>,
+}
+
+enum AggPlan {
+    Direct,
+    BatchedPercentile { batch_index: usize, position: usize },
+    PostgresLast { last_index: usize },
+}
+
+fn render_aggregate_relation(
+    input: &RelationNode,
+    aggregations: &[TypedAggregation],
+    groups: &[TypedExpr],
+    columns: &[TypedColumn],
+    ctx: &mut RenderContext,
+) -> Result<SqlFragment, DiagnosticBundle> {
+    let mut percentile_batches: Vec<PercentileBatch<'_>> = Vec::new();
+    let mut pg_last_args: Vec<&TypedExpr> = Vec::new();
+    let mut plans = Vec::with_capacity(aggregations.len());
+
+    for (idx, agg) in aggregations.iter().enumerate() {
+        if let Some(pct) = percentile_fraction(&agg.function) {
+            if let Some(arg) = agg.args.first() {
+                if let Some((batch_index, batch)) = percentile_batches
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, b)| b.arg.expr == arg.expr)
+                {
+                    batch.members.push((idx, pct));
+                    plans.push(AggPlan::BatchedPercentile {
+                        batch_index,
+                        position: batch.members.len(),
+                    });
+                } else {
+                    let batch_index = percentile_batches.len();
+                    percentile_batches.push(PercentileBatch {
+                        arg,
+                        members: vec![(idx, pct)],
+                    });
+                    plans.push(AggPlan::BatchedPercentile {
+                        batch_index,
+                        position: 1,
+                    });
+                }
+                continue;
+            }
+        }
+        if ctx.target == Target::PostgreSQL && matches!(agg.function, AggFunction::Last) {
+            if let Some(arg) = agg.args.first() {
+                let last_index = if let Some(existing) = pg_last_args
+                    .iter()
+                    .position(|existing| existing.expr == arg.expr)
+                {
+                    existing
+                } else {
+                    let next = pg_last_args.len();
+                    pg_last_args.push(arg);
+                    next
+                };
+                plans.push(AggPlan::PostgresLast { last_index });
+                continue;
+            }
+        }
+        plans.push(AggPlan::Direct);
+    }
+
+    // Demote single-member percentile batches back to direct rendering so
+    // single-percentile queries keep their flat SQL shape unchanged.
+    for plan in &mut plans {
+        if let AggPlan::BatchedPercentile { batch_index, .. } = plan {
+            if percentile_batches[*batch_index].members.len() < 2 {
+                *plan = AggPlan::Direct;
+            }
+        }
+    }
+
+    let has_batched_percentiles = percentile_batches.iter().any(|b| b.members.len() >= 2);
+    let has_pg_last = !pg_last_args.is_empty();
+    let needs_outer = has_batched_percentiles || has_pg_last;
+
+    let inner = render_relation(input, ctx)?;
+    let group_exprs = groups
+        .iter()
+        .map(|expr| render_expr(expr, ctx, "q"))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if !needs_outer {
+        let mut values = group_exprs
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| {
+                if let Some(column) = columns.get(index) {
+                    let mut item = expr.clone();
+                    item.push_str(" AS ");
+                    item.push_str(&quote_identifier(&column.name, ctx.target));
+                    item
+                } else {
+                    expr.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        values.extend(
+            aggregations
+                .iter()
+                .map(|agg| render_aggregate(agg, ctx, "q"))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        let mut sql = SqlFragment::literal("SELECT ");
+        sql.push_joined(&values, ", ");
+        sql.push_str(" FROM (");
+        sql.push_fragment(inner);
+        sql.push_str(") AS q");
+        if !groups.is_empty() {
+            sql.push_str(" GROUP BY ");
+            match ctx.target {
+                Target::ClickHouse => {
+                    sql.push_joined(&group_exprs, ", ");
+                }
+                Target::DuckDB | Target::PostgreSQL => {
+                    let ordinals = (1..=groups.len())
+                        .map(|ordinal| ordinal.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    sql.push_str(&ordinals);
+                }
+            }
+        }
+        return Ok(sql);
+    }
+
+    let mut inner_selects: Vec<SqlFragment> = Vec::new();
+    let mut outer_selects: Vec<SqlFragment> = Vec::with_capacity(groups.len() + aggregations.len());
+
+    for (i, group_expr) in group_exprs.iter().enumerate() {
+        let inner_alias = quote_identifier(&format!("__lql_g_{i}"), ctx.target);
+        let mut inner_item = group_expr.clone();
+        inner_item.push_str(" AS ");
+        inner_item.push_str(&inner_alias);
+        inner_selects.push(inner_item);
+        if let Some(column) = columns.get(i) {
+            outer_selects.push(SqlFragment::literal(format!(
+                "a.{inner_alias} AS {}",
+                quote_identifier(&column.name, ctx.target)
+            )));
+        } else {
+            outer_selects.push(SqlFragment::literal(format!("a.{inner_alias}")));
+        }
+    }
+
+    let mut batch_aliases: Vec<Option<String>> = vec![None; percentile_batches.len()];
+    let mut last_aliases: Vec<Option<String>> = vec![None; pg_last_args.len()];
+
+    for (idx, (agg, plan)) in aggregations.iter().zip(plans.iter()).enumerate() {
+        let out_alias = quote_identifier(&agg.alias, ctx.target);
+        match plan {
+            AggPlan::Direct => {
+                let mut expr_sql = render_aggregate_expr(agg, ctx, "q")?;
+                let inner_alias = quote_identifier(&format!("__lql_agg_{idx}"), ctx.target);
+                expr_sql.push_str(" AS ");
+                expr_sql.push_str(&inner_alias);
+                inner_selects.push(expr_sql);
+                outer_selects.push(SqlFragment::literal(format!(
+                    "a.{inner_alias} AS {out_alias}"
+                )));
+            }
+            AggPlan::BatchedPercentile {
+                batch_index,
+                position,
+            } => {
+                let inner_alias = if let Some(existing) = &batch_aliases[*batch_index] {
+                    existing.clone()
+                } else {
+                    let batch = &percentile_batches[*batch_index];
+                    let target_expr = render_expr(batch.arg, ctx, "q")?;
+                    let placeholders = batch
+                        .members
+                        .iter()
+                        .map(|(_, pct)| bind(ctx, ValueType::Float, json!(pct)))
+                        .collect::<Vec<_>>();
+                    let mut batch_sql = match ctx.target {
+                        Target::DuckDB => {
+                            let mut out = SqlFragment::literal("quantile_cont(");
+                            out.push_fragment(target_expr);
+                            out.push_str(", [");
+                            out.push_joined(&placeholders, ", ");
+                            out.push_str("])");
+                            out
+                        }
+                        Target::ClickHouse => {
+                            let mut out = SqlFragment::literal("quantiles(");
+                            out.push_joined(&placeholders, ", ");
+                            out.push_str(")(");
+                            out.push_fragment(target_expr);
+                            out.push_str(")");
+                            out
+                        }
+                        Target::PostgreSQL => {
+                            let mut out = SqlFragment::literal("percentile_cont(ARRAY[");
+                            out.push_joined(&placeholders, ", ");
+                            out.push_str("]::double precision[]) WITHIN GROUP (ORDER BY ");
+                            out.push_fragment(target_expr);
+                            out.push_str(")");
+                            out
+                        }
+                    };
+                    let alias = quote_identifier(&format!("__lql_pct_{batch_index}"), ctx.target);
+                    batch_sql.push_str(" AS ");
+                    batch_sql.push_str(&alias);
+                    inner_selects.push(batch_sql);
+                    batch_aliases[*batch_index] = Some(alias.clone());
+                    alias
+                };
+                outer_selects.push(SqlFragment::literal(format!(
+                    "a.{inner_alias}[{position}] AS {out_alias}"
+                )));
+            }
+            AggPlan::PostgresLast { last_index } => {
+                let inner_alias = if let Some(existing) = &last_aliases[*last_index] {
+                    existing.clone()
+                } else {
+                    let target_expr = render_expr(pg_last_args[*last_index], ctx, "q")?;
+                    let alias = quote_identifier(&format!("__lql_last_{last_index}"), ctx.target);
+                    let mut last_sql = SqlFragment::wrap("array_agg(", target_expr, ")");
+                    last_sql.push_str(" AS ");
+                    last_sql.push_str(&alias);
+                    inner_selects.push(last_sql);
+                    last_aliases[*last_index] = Some(alias.clone());
+                    alias
+                };
+                outer_selects.push(SqlFragment::literal(format!(
+                    "a.{inner_alias}[array_length(a.{inner_alias}, 1)] AS {out_alias}"
+                )));
+            }
+        }
+    }
+
+    let mut inner_sql = SqlFragment::literal("SELECT ");
+    inner_sql.push_joined(&inner_selects, ", ");
+    inner_sql.push_str(" FROM (");
+    inner_sql.push_fragment(inner);
+    inner_sql.push_str(") AS q");
+    if !groups.is_empty() {
+        inner_sql.push_str(" GROUP BY ");
+        match ctx.target {
+            Target::ClickHouse => {
+                inner_sql.push_joined(&group_exprs, ", ");
+            }
+            Target::DuckDB | Target::PostgreSQL => {
+                let ordinals = (1..=groups.len())
+                    .map(|ordinal| ordinal.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                inner_sql.push_str(&ordinals);
+            }
+        }
+    }
+
+    let mut out = SqlFragment::literal("SELECT ");
+    out.push_joined(&outer_selects, ", ");
+    out.push_str(" FROM (");
+    out.push_fragment(inner_sql);
+    out.push_str(") AS a");
+    Ok(out)
+}
+
+fn render_aggregate_expr(
     agg: &TypedAggregation,
     ctx: &mut RenderContext,
     alias: &str,
@@ -506,7 +749,7 @@ fn render_aggregate(
         .iter()
         .map(|e| render_expr(e, ctx, alias))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut function = match (&agg.function, rendered_args.as_slice()) {
+    let function = match (&agg.function, rendered_args.as_slice()) {
         (AggFunction::Count, []) => SqlFragment::literal("COUNT(*)"),
         (AggFunction::Count, [value]) => SqlFragment::wrap("COUNT(", value.clone(), ")"),
         (AggFunction::CountIf, [predicate]) => match ctx.target {
@@ -670,18 +913,12 @@ fn render_aggregate(
         },
         (func @ (AggFunction::P50 | AggFunction::P95 | AggFunction::P99), [value])
         | (func @ AggFunction::Percentile(_), [value] | [value, _]) => {
-            let pct = match func {
-                AggFunction::P50 => 0.5,
-                AggFunction::P95 => 0.95,
-                AggFunction::P99 => 0.99,
-                AggFunction::Percentile(p) => *p / 100.0,
-                _ => {
-                    return Err(DiagnosticBundle::one(Diagnostic::error(
-                        "LQL201",
-                        "aggregate has invalid arguments",
-                        Some(agg.span),
-                    )));
-                }
+            let Some(pct) = percentile_fraction(func) else {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL201",
+                    "aggregate has invalid arguments",
+                    Some(agg.span),
+                )));
             };
             let placeholder = bind(ctx, ValueType::Float, json!(pct));
             match ctx.target {
@@ -719,6 +956,15 @@ fn render_aggregate(
             )))
         }
     };
+    Ok(function)
+}
+
+fn render_aggregate(
+    agg: &TypedAggregation,
+    ctx: &mut RenderContext,
+    alias: &str,
+) -> Result<SqlFragment, DiagnosticBundle> {
+    let mut function = render_aggregate_expr(agg, ctx, alias)?;
     function.push_str(" AS ");
     function.push_str(&quote_identifier(&agg.alias, ctx.target));
     Ok(function)
@@ -826,10 +1072,11 @@ fn render_expr(
                         out
                     }
                     Target::PostgreSQL => {
-                        let mut out = left_value;
-                        out.push_str(" LIKE ('%' || REPLACE(REPLACE(REPLACE(");
+                        let mut out = SqlFragment::literal("starts_with(reverse(");
+                        out.push_fragment(left_value);
+                        out.push_str("), reverse(");
                         out.push_fragment(right_value);
-                        out.push_str(", '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'");
+                        out.push_str("))");
                         out
                     }
                 },
@@ -916,13 +1163,15 @@ fn render_expr(
             let value = render_expr(&typed_child(value), ctx, alias)?;
             let low = render_expr(&typed_child(low), ctx, alias)?;
             let high = render_expr(&typed_child(high), ctx, alias)?;
-            let mut out = SqlFragment::literal(if *negated { "NOT (" } else { "(" });
-            out.push_fragment_ref(&value);
-            out.push_str(" >= ");
+            let mut out = SqlFragment::literal("(");
+            out.push_fragment(value);
+            out.push_str(if *negated {
+                " NOT BETWEEN "
+            } else {
+                " BETWEEN "
+            });
             out.push_fragment(low);
             out.push_str(" AND ");
-            out.push_fragment_ref(&value);
-            out.push_str(" <= ");
             out.push_fragment(high);
             out.push_str(")");
             Ok(out)
@@ -1092,24 +1341,8 @@ fn render_expr(
                     Target::DuckDB => SqlFragment::literal("CAST(NOW() AS TIMESTAMP)"),
                     _ => SqlFragment::literal("NOW()"),
                 },
-                "isempty" => {
-                    let value = next_arg();
-                    let mut out = SqlFragment::literal("(");
-                    out.push_fragment_ref(&value);
-                    out.push_str(" IS NULL OR ");
-                    out.push_fragment_ref(&value);
-                    out.push_str(" = '')");
-                    out
-                }
-                "isnotempty" => {
-                    let value = next_arg();
-                    let mut out = SqlFragment::literal("(");
-                    out.push_fragment_ref(&value);
-                    out.push_str(" IS NOT NULL AND ");
-                    out.push_fragment_ref(&value);
-                    out.push_str(" != '')");
-                    out
-                }
+                "isempty" => SqlFragment::wrap("(COALESCE(", next_arg(), ", '') = '')"),
+                "isnotempty" => SqlFragment::wrap("(COALESCE(", next_arg(), ", '') != '')"),
                 "is_null" => SqlFragment::wrap("(", next_arg(), " IS NULL)"),
                 "is_not_null" => SqlFragment::wrap("(", next_arg(), " IS NOT NULL)"),
                 "date_part" => {

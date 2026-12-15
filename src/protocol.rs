@@ -291,28 +291,11 @@ fn handle(request: RpcRequest) -> RpcResponse {
 }
 
 fn compile(id: Value, params: Value) -> RpcResponse {
-    let (query, mut options) = match parse_compile_request(id.clone(), params) {
+    let (query, options) = match parse_compile_request(id.clone(), params) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    let result = if let SchemaSource::Document(document) = &options.schema {
-        let parsed = match crate::parse_with_node_spans(&query) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                let bundle = crate::structured_error(&query, error);
-                return failure(id, "compile_failed", "LQL compilation failed", Some(bundle));
-            }
-        };
-        let schema = match schema_for_query(&parsed.pipeline, document, options.target) {
-            Ok(schema) => schema,
-            Err(error) => return failure(id, "invalid_schema", &error, None),
-        };
-        options.schema = SchemaSource::Resolved(Box::new(schema.into_owned()));
-        crate::compile_parsed_with_options(parsed, &query, &options)
-    } else {
-        crate::compile_with_options(&query, &options)
-    };
-    match result {
+    match crate::compile_with_options(&query, &options) {
         Ok(plan) => success(id, json!({ "plan": plan })),
         Err(bundle) => failure(id, "compile_failed", "LQL compilation failed", Some(bundle)),
     }
@@ -802,8 +785,9 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["error"]["code"], "invalid_schema");
-        assert!(response["error"]["message"]
+        assert_eq!(response["error"]["code"], "compile_failed");
+        assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL110");
+        assert!(response["error"]["diagnostics"][0]["message"]
             .as_str()
             .unwrap()
             .contains("invalid raw_decrypt_function"));

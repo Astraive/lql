@@ -18,10 +18,13 @@ fn analysis_options(target: Target) -> AnalysisOptions {
 fn count_raw_json_extractions(sql: &str, target: Target) -> usize {
     match target {
         Target::DuckDB => sql.matches("json_extract_string(").count(),
-        Target::ClickHouse => sql.matches("JSONExtractString(").count(),
-        Target::PostgreSQL => {
-            sql.matches("::jsonb ->>").count() + sql.matches("::jsonb #>>").count()
+        Target::ClickHouse => {
+            sql.matches("JSONExtract(").count() + sql.matches("JSONExtractString(").count()
         }
+        Target::PostgreSQL => sql
+            .split(" AS \"")
+            .filter(|part| part.contains("::jsonb"))
+            .count(),
     }
 }
 
@@ -151,7 +154,8 @@ fn filtered_timeseries_scans_only_level_and_timestamp() {
         let expected_level = match target {
             Target::DuckDB => "\"events\".\"level\" AS \"level\"".to_string(),
             Target::ClickHouse => {
-                "JSONExtractString(`loza_events`.`raw`, 'level') AS `level`".to_string()
+                "JSONExtract(`loza_events`.`raw`, 'level', 'Nullable(String)') AS `level`"
+                    .to_string()
             }
             Target::PostgreSQL => {
                 "(\"loza_events\".\"raw\"::jsonb ->> 'level') AS \"level\"".to_string()

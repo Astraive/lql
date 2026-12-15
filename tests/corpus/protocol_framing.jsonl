@@ -1,0 +1,7 @@
+{not valid json
+
+{"id": 1, "method": "handshake", "protocol_version": 1, "language_version": "0.1", "params": {}}
+{"id": 2, "method": "handshake", "protocol_version": 999, "language_version": "0.1", "params": {}}
+{"id": 3, "method": "unknown_method", "protocol_version": 1, "language_version": "0.1", "params": {}}
+{"id": 4, "method": "compile", "protocol_version": 1, "language_version": "0.1", "params": {"query": "from events | where ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))", "target": "duckdb"}}
+{"id": 5, "method": "check", "protocol_version": 1, "language_version": "0.1", "params": {"query": "from events | where message = \"\u65e5\u672c\u8a9e\ud83d\ude80\"", "target": "clickhouse"}}

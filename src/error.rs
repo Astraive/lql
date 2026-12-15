@@ -225,10 +225,6 @@ impl LqlError {
 }
 
 pub fn line_column(source: &str, byte_offset: usize) -> (usize, usize) {
-    let mut offset = byte_offset.min(source.len());
-    while offset > 0 && !source.is_char_boundary(offset) {
-        offset -= 1;
-    }
     // Clamp to a valid UTF-8 char boundary before slicing: a caller-supplied
     // offset may land in the middle of a multi-byte character, which would
     // otherwise panic on `&source[..offset]`.
@@ -342,6 +338,28 @@ mod tests {
         assert_eq!(
             line_column(source, usize::MAX),
             line_column(source, source.len())
+        );
+    }
+
+    #[test]
+    fn unexpected_token_uses_exact_byte_span_in_diagnostic() {
+        let source = "from events\n| where level = \"café\" | bogus_stage";
+        let start = source.find("bogus_stage").unwrap();
+        let span = Span::new(start, start + "bogus_stage".len());
+        let err = LqlError::UnexpectedToken {
+            token: "bogus_stage".to_string(),
+            expected: "statement".to_string(),
+            span,
+        };
+        assert_eq!(err.span(), Some(span));
+        let diagnostic = err.diagnostic();
+        assert_eq!(diagnostic.code, "LQL003");
+        assert_eq!(diagnostic.primary_span, Some(span));
+        let rendered = diagnostic.render(source);
+        assert!(rendered.contains("at 2:26:"), "rendered was: {rendered}");
+        assert!(
+            rendered.contains("\"bogus_stage\""),
+            "rendered was: {rendered}"
         );
     }
 

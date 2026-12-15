@@ -1413,7 +1413,6 @@
       "dataset": "loza_events_v1",
       "lql": "from events | where event_id in (\"evt-05\", \"evt-09\") | project event_id, message | sort event_id asc",
       "ordering": "ordered",
-      "dialect_rule": "clickhouse_json_extract_null_as_empty",
       "expect": {
         "kind": "rows",
         "columns": ["event_id", "message"],

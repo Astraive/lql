@@ -2,26 +2,6 @@
   "contract_version": "1.0",
   "doc_path": "docs/dialect-contract-v1.md",
   "description": "Machine-readable dialect-difference contract and auditable known-failure manifest for LQL conformance v1",
-  "dialect_differences": [
-    {
-      "id": "clickhouse_json_extract_null_as_empty",
-      "summary": "ClickHouse JSONExtractString returns empty string '' rather than SQL NULL when a JSON property is missing or JSON null, whereas DuckDB json_extract_string and PostgreSQL jsonb ->> return SQL NULL.",
-      "validation_mode": "per_engine_expected",
-      "per_engine_expected": {
-        "duckdb": {
-          "columns": ["event_id", "message"],
-          "rows": [["evt-05", ""], ["evt-09", null]]
-        },
-        "clickhouse": {
-          "columns": ["event_id", "message"],
-          "rows": [["evt-05", ""], ["evt-09", ""]]
-        },
-        "postgresql": {
-          "columns": ["event_id", "message"],
-          "rows": [["evt-05", ""], ["evt-09", null]]
-        }
-      }
-    }
-  ],
+  "dialect_differences": [],
   "known_failures": []
 }

@@ -802,8 +802,8 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["error"]["code"], "compile_failed");
-        assert!(response["error"]["diagnostics"][0]["message"]
+        assert_eq!(response["error"]["code"], "invalid_schema");
+        assert!(response["error"]["message"]
             .as_str()
             .unwrap()
             .contains("invalid raw_decrypt_function"));

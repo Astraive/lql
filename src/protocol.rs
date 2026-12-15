@@ -786,6 +786,7 @@ mod tests {
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(response["error"]["code"], "compile_failed");
+        assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL110");
         assert!(response["error"]["diagnostics"][0]["message"]
             .as_str()
             .unwrap()

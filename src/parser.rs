@@ -1567,6 +1567,23 @@ mod tests {
     }
 
     #[test]
+    fn unexpected_token_reports_exact_utf8_byte_span() {
+        let input = "from events | where message = \"café\"\n| limit nope";
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens).parse().unwrap_err();
+        let expected_span = source_span(input, "nope");
+        match &err {
+            LqlError::UnexpectedToken { token, span, .. } => {
+                assert_eq!(token, "nope");
+                assert_eq!(*span, expected_span);
+            }
+            other => panic!("expected UnexpectedToken, got {other:?}"),
+        }
+        assert_eq!(err.span(), Some(expected_span));
+        assert_eq!(&input[expected_span.start..expected_span.end], "nope");
+    }
+
+    #[test]
     fn unexpected_token_uses_utf8_byte_offset_when_spanned() {
         let input = "from events | where message = \"café💡\" | limit \"bad\"";
         let expected_byte_pos = input.find("\"bad\"").unwrap();

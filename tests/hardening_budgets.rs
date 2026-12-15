@@ -262,8 +262,7 @@ fn cross_dialect_single_evaluation_sql_for_between_isempty_isnotempty_and_extend
         )
         .expect("valid not between");
         assert_eq!(not_between.parameters.len(), 2);
-        assert!(not_between.sql.contains("NOT ("));
-        assert!(not_between.sql.contains("BETWEEN"));
+        assert!(not_between.sql.contains("NOT BETWEEN"));
 
         let null_between = render_query(
             "from events | where duration_ms between null and 20",

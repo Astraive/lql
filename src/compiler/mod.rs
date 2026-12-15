@@ -215,6 +215,7 @@ fn render_relation_into(
     }
 
     // Emit prefixes from outermost stage down to Scan.
+    let mut agg_needs_outer: Vec<bool> = Vec::new();
     for node in &stages {
         match node {
             RelationNode::Scan {
@@ -342,32 +343,52 @@ fn render_relation_into(
                 columns,
                 ..
             } => {
-                ctx.push_str("SELECT ")?;
-                let mut first = true;
-                for (index, expr) in groups.iter().enumerate() {
-                    if !first {
-                        ctx.push_str(", ")?;
-                    }
-                    first = false;
-                    render_typed_expr_into(expr, ctx, "q")?;
-                    if let Some(column) = columns.get(index) {
-                        ctx.push_str(" AS ")?;
-                        ctx.push_quoted_ident(&column.name)?;
-                    }
-                }
-                for agg in aggregations {
-                    if !first {
-                        ctx.push_str(", ")?;
-                    }
-                    first = false;
-                    render_aggregate_into(agg, ctx, "q")?;
-                }
-                ctx.push_str(" FROM (")?;
+                let agg_plan = plan_aggregations(aggregations, ctx.target);
+                agg_needs_outer.push(agg_plan.needs_outer);
+                render_aggregate_prefix_into(&agg_plan, aggregations, groups, columns, ctx)?;
             }
             RelationNode::TimeSeries { interval, .. } => {
-                ctx.push_str("SELECT ")?;
-                render_timeseries_bucket_into(interval, ctx)?;
-                ctx.push_str(" AS \"timestamp\", COUNT(*) AS \"count\" FROM (")?;
+                let ts_col = quote_identifier("timestamp", ctx.target);
+                let count_col = quote_identifier("count", ctx.target);
+                match ctx.target {
+                    Target::DuckDB => {
+                        ctx.push_str("SELECT time_bucket(")?;
+                        render_duration_into(interval, ctx)?;
+                        ctx.push_str(", q.")?;
+                        ctx.push_str(&ts_col)?;
+                        ctx.push_str(") AS ")?;
+                        ctx.push_str(&ts_col)?;
+                        ctx.push_str(", COUNT(*) AS ")?;
+                        ctx.push_str(&count_col)?;
+                        ctx.push_str(" FROM (")?;
+                    }
+                    Target::ClickHouse => {
+                        ctx.push_str("SELECT b.")?;
+                        ctx.push_str(&ts_col)?;
+                        ctx.push_str(" AS ")?;
+                        ctx.push_str(&ts_col)?;
+                        ctx.push_str(", COUNT(*) AS ")?;
+                        ctx.push_str(&count_col)?;
+                        ctx.push_str(" FROM (SELECT toStartOfInterval(q.")?;
+                        ctx.push_str(&ts_col)?;
+                        ctx.push_str(", ")?;
+                        render_duration_into(interval, ctx)?;
+                        ctx.push_str(") AS ")?;
+                        ctx.push_str(&ts_col)?;
+                        ctx.push_str(" FROM (")?;
+                    }
+                    Target::PostgreSQL => {
+                        ctx.push_str("SELECT date_bin(")?;
+                        render_duration_into(interval, ctx)?;
+                        ctx.push_str(", q.")?;
+                        ctx.push_str(&ts_col)?;
+                        ctx.push_str(", TIMESTAMP 'epoch') AS ")?;
+                        ctx.push_str(&ts_col)?;
+                        ctx.push_str(", COUNT(*) AS ")?;
+                        ctx.push_str(&count_col)?;
+                        ctx.push_str(" FROM (")?;
+                    }
+                }
             }
         }
     }
@@ -408,6 +429,9 @@ fn render_relation_into(
                         }
                     }
                 }
+                if agg_needs_outer.pop().unwrap_or(false) {
+                    ctx.push_str(") AS a")?;
+                }
             }
             RelationNode::Sort { keys, .. } => {
                 ctx.push_str(") AS q ORDER BY ")?;
@@ -430,43 +454,306 @@ fn render_relation_into(
                 ctx.push_str(") AS q OFFSET ")?;
                 ctx.push_bind(ValueType::Int, json!(*count))?;
             }
-            RelationNode::TimeSeries { interval, .. } => {
-                ctx.push_str(") AS q GROUP BY ")?;
-                match ctx.target {
-                    Target::ClickHouse => render_timeseries_bucket_into(interval, ctx)?,
-                    Target::DuckDB | Target::PostgreSQL => ctx.push_char('1')?,
+            RelationNode::TimeSeries { .. } => match ctx.target {
+                Target::ClickHouse => {
+                    ctx.push_str(") AS q) AS b GROUP BY b.")?;
+                    ctx.push_quoted_ident("timestamp")?;
                 }
-            }
+                Target::DuckDB | Target::PostgreSQL => {
+                    ctx.push_str(") AS q GROUP BY 1")?;
+                }
+            },
         }
     }
 
     Ok(())
 }
 
-fn render_timeseries_bucket_into(
-    interval: &crate::ast::Duration,
-    ctx: &mut RenderContext,
-) -> Result<(), DiagnosticBundle> {
-    match ctx.target {
-        Target::DuckDB => {
-            ctx.push_str("time_bucket(")?;
-            render_duration_into(interval, ctx)?;
-            ctx.push_str(", q.\"timestamp\")")
-        }
-        Target::ClickHouse => {
-            ctx.push_str("toStartOfInterval(q.\"timestamp\", ")?;
-            render_duration_into(interval, ctx)?;
-            ctx.push_char(')')
-        }
-        Target::PostgreSQL => {
-            ctx.push_str("date_bin(")?;
-            render_duration_into(interval, ctx)?;
-            ctx.push_str(", q.\"timestamp\", TIMESTAMP 'epoch')")
-        }
+fn percentile_fraction(func: &AggFunction) -> Option<f64> {
+    match func {
+        AggFunction::P50 => Some(0.5),
+        AggFunction::P95 => Some(0.95),
+        AggFunction::P99 => Some(0.99),
+        AggFunction::Percentile(p) => Some(*p / 100.0),
+        _ => None,
     }
 }
 
-fn render_aggregate_into(
+struct PercentileBatch<'a> {
+    arg: &'a TypedExpr,
+    members: Vec<(usize, f64)>,
+}
+
+enum AggPlan {
+    Direct,
+    BatchedPercentile { batch_index: usize, position: usize },
+    PostgresLast { last_index: usize },
+}
+
+struct AggregateRenderPlan<'a> {
+    plans: Vec<AggPlan>,
+    percentile_batches: Vec<PercentileBatch<'a>>,
+    pg_last_args: Vec<&'a TypedExpr>,
+    needs_outer: bool,
+}
+
+fn plan_aggregations<'a>(
+    aggregations: &'a [TypedAggregation],
+    target: Target,
+) -> AggregateRenderPlan<'a> {
+    let mut percentile_batches: Vec<PercentileBatch<'a>> = Vec::new();
+    let mut pg_last_args: Vec<&'a TypedExpr> = Vec::new();
+    let mut plans = Vec::with_capacity(aggregations.len());
+
+    for (idx, agg) in aggregations.iter().enumerate() {
+        if let Some(pct) = percentile_fraction(&agg.function) {
+            if let Some(arg) = &agg.arg {
+                if let Some((batch_index, batch)) = percentile_batches
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, b)| b.arg.expr == arg.expr)
+                {
+                    batch.members.push((idx, pct));
+                    plans.push(AggPlan::BatchedPercentile {
+                        batch_index,
+                        position: batch.members.len(),
+                    });
+                } else {
+                    let batch_index = percentile_batches.len();
+                    percentile_batches.push(PercentileBatch {
+                        arg,
+                        members: vec![(idx, pct)],
+                    });
+                    plans.push(AggPlan::BatchedPercentile {
+                        batch_index,
+                        position: 1,
+                    });
+                }
+                continue;
+            }
+        }
+        if target == Target::PostgreSQL && matches!(agg.function, AggFunction::Last) {
+            if let Some(arg) = &agg.arg {
+                let last_index = if let Some(existing) = pg_last_args
+                    .iter()
+                    .position(|existing| existing.expr == arg.expr)
+                {
+                    existing
+                } else {
+                    let next = pg_last_args.len();
+                    pg_last_args.push(arg);
+                    next
+                };
+                plans.push(AggPlan::PostgresLast { last_index });
+                continue;
+            }
+        }
+        plans.push(AggPlan::Direct);
+    }
+
+    // Demote single-member percentile batches back to direct rendering so
+    // single-percentile queries keep their flat SQL shape unchanged.
+    for plan in &mut plans {
+        if let AggPlan::BatchedPercentile { batch_index, .. } = plan {
+            if percentile_batches[*batch_index].members.len() < 2 {
+                *plan = AggPlan::Direct;
+            }
+        }
+    }
+
+    let has_batched_percentiles = percentile_batches.iter().any(|b| b.members.len() >= 2);
+    let has_pg_last = !pg_last_args.is_empty();
+    let needs_outer = has_batched_percentiles || has_pg_last;
+
+    AggregateRenderPlan {
+        plans,
+        percentile_batches,
+        pg_last_args,
+        needs_outer,
+    }
+}
+
+fn render_aggregate_prefix_into(
+    agg_plan: &AggregateRenderPlan<'_>,
+    aggregations: &[TypedAggregation],
+    groups: &[TypedExpr],
+    columns: &[TypedColumn],
+    ctx: &mut RenderContext,
+) -> Result<(), DiagnosticBundle> {
+    if !agg_plan.needs_outer {
+        ctx.push_str("SELECT ")?;
+        let mut first = true;
+        for (index, expr) in groups.iter().enumerate() {
+            if !first {
+                ctx.push_str(", ")?;
+            }
+            first = false;
+            render_typed_expr_into(expr, ctx, "q")?;
+            if let Some(column) = columns.get(index) {
+                ctx.push_str(" AS ")?;
+                ctx.push_quoted_ident(&column.name)?;
+            }
+        }
+        for agg in aggregations {
+            if !first {
+                ctx.push_str(", ")?;
+            }
+            first = false;
+            render_aggregate_into(agg, ctx, "q")?;
+        }
+        return ctx.push_str(" FROM (");
+    }
+
+    // Emit outer SELECT list referencing aliased inner columns.
+    ctx.push_str("SELECT ")?;
+    let mut first = true;
+    for i in 0..groups.len() {
+        if !first {
+            ctx.push_str(", ")?;
+        }
+        first = false;
+        let inner_alias = quote_identifier(&format!("__lql_g_{i}"), ctx.target);
+        ctx.push_str("a.")?;
+        ctx.push_str(&inner_alias)?;
+        if let Some(column) = columns.get(i) {
+            ctx.push_str(" AS ")?;
+            ctx.push_quoted_ident(&column.name)?;
+        }
+    }
+    for (idx, (agg, plan)) in aggregations.iter().zip(agg_plan.plans.iter()).enumerate() {
+        if !first {
+            ctx.push_str(", ")?;
+        }
+        first = false;
+        match plan {
+            AggPlan::Direct => {
+                let inner_alias = quote_identifier(&format!("__lql_agg_{idx}"), ctx.target);
+                ctx.push_str("a.")?;
+                ctx.push_str(&inner_alias)?;
+                ctx.push_str(" AS ")?;
+                ctx.push_quoted_ident(&agg.alias)?;
+            }
+            AggPlan::BatchedPercentile {
+                batch_index,
+                position,
+            } => {
+                let inner_alias = quote_identifier(&format!("__lql_pct_{batch_index}"), ctx.target);
+                ctx.push_str("a.")?;
+                ctx.push_str(&inner_alias)?;
+                ctx.push_char('[')?;
+                ctx.push_str(&position.to_string())?;
+                ctx.push_str("] AS ")?;
+                ctx.push_quoted_ident(&agg.alias)?;
+            }
+            AggPlan::PostgresLast { last_index } => {
+                let inner_alias = quote_identifier(&format!("__lql_last_{last_index}"), ctx.target);
+                ctx.push_str("a.")?;
+                ctx.push_str(&inner_alias)?;
+                ctx.push_str("[array_length(a.")?;
+                ctx.push_str(&inner_alias)?;
+                ctx.push_str(", 1)] AS ")?;
+                ctx.push_quoted_ident(&agg.alias)?;
+            }
+        }
+    }
+
+    // Emit inner SELECT list computing deduplicated aggregates.
+    ctx.push_str(" FROM (SELECT ")?;
+    let mut inner_first = true;
+    for (i, expr) in groups.iter().enumerate() {
+        if !inner_first {
+            ctx.push_str(", ")?;
+        }
+        inner_first = false;
+        render_typed_expr_into(expr, ctx, "q")?;
+        ctx.push_str(" AS ")?;
+        ctx.push_quoted_ident(&format!("__lql_g_{i}"))?;
+    }
+
+    let mut emitted_batches = vec![false; agg_plan.percentile_batches.len()];
+    let mut emitted_lasts = vec![false; agg_plan.pg_last_args.len()];
+
+    for (idx, (agg, plan)) in aggregations.iter().zip(agg_plan.plans.iter()).enumerate() {
+        match plan {
+            AggPlan::Direct => {
+                if !inner_first {
+                    ctx.push_str(", ")?;
+                }
+                inner_first = false;
+                render_aggregate_expr_into(agg, ctx, "q")?;
+                ctx.push_str(" AS ")?;
+                ctx.push_quoted_ident(&format!("__lql_agg_{idx}"))?;
+            }
+            AggPlan::BatchedPercentile { batch_index, .. } => {
+                if !emitted_batches[*batch_index] {
+                    emitted_batches[*batch_index] = true;
+                    if !inner_first {
+                        ctx.push_str(", ")?;
+                    }
+                    inner_first = false;
+                    let batch = &agg_plan.percentile_batches[*batch_index];
+                    match ctx.target {
+                        Target::DuckDB => {
+                            ctx.push_str("quantile_cont(")?;
+                            render_typed_expr_into(batch.arg, ctx, "q")?;
+                            ctx.push_str(", [")?;
+                            for (j, (_, pct)) in batch.members.iter().enumerate() {
+                                if j > 0 {
+                                    ctx.push_str(", ")?;
+                                }
+                                ctx.push_bind(ValueType::Float, json!(pct))?;
+                            }
+                            ctx.push_str("])")?;
+                        }
+                        Target::ClickHouse => {
+                            ctx.push_str("quantiles(")?;
+                            for (j, (_, pct)) in batch.members.iter().enumerate() {
+                                if j > 0 {
+                                    ctx.push_str(", ")?;
+                                }
+                                ctx.push_bind(ValueType::Float, json!(pct))?;
+                            }
+                            ctx.push_str(")(")?;
+                            render_typed_expr_into(batch.arg, ctx, "q")?;
+                            ctx.push_char(')')?;
+                        }
+                        Target::PostgreSQL => {
+                            ctx.push_str("percentile_cont(ARRAY[")?;
+                            for (j, (_, pct)) in batch.members.iter().enumerate() {
+                                if j > 0 {
+                                    ctx.push_str(", ")?;
+                                }
+                                ctx.push_bind(ValueType::Float, json!(pct))?;
+                            }
+                            ctx.push_str("]::double precision[]) WITHIN GROUP (ORDER BY ")?;
+                            render_typed_expr_into(batch.arg, ctx, "q")?;
+                            ctx.push_char(')')?;
+                        }
+                    }
+                    ctx.push_str(" AS ")?;
+                    ctx.push_quoted_ident(&format!("__lql_pct_{batch_index}"))?;
+                }
+            }
+            AggPlan::PostgresLast { last_index } => {
+                if !emitted_lasts[*last_index] {
+                    emitted_lasts[*last_index] = true;
+                    if !inner_first {
+                        ctx.push_str(", ")?;
+                    }
+                    inner_first = false;
+                    ctx.push_str("array_agg(")?;
+                    render_typed_expr_into(agg_plan.pg_last_args[*last_index], ctx, "q")?;
+                    ctx.push_str(") AS ")?;
+                    ctx.push_quoted_ident(&format!("__lql_last_{last_index}"))?;
+                }
+            }
+        }
+    }
+
+    ctx.push_str(" FROM (")
+}
+
+fn render_aggregate_expr_into(
     agg: &TypedAggregation,
     ctx: &mut RenderContext,
     alias: &str,
@@ -543,13 +830,7 @@ fn render_aggregate_into(
             }
         },
         (func, Some(value)) => {
-            let pct = match func {
-                AggFunction::P50 => 0.5,
-                AggFunction::P95 => 0.95,
-                AggFunction::P99 => 0.99,
-                AggFunction::Percentile(p) => *p / 100.0,
-                _ => 0.5,
-            };
+            let pct = percentile_fraction(func).unwrap_or(0.5);
             match ctx.target {
                 Target::DuckDB => {
                     ctx.push_str("quantile_cont(")?;
@@ -582,6 +863,15 @@ fn render_aggregate_into(
             )))
         }
     }
+    Ok(())
+}
+
+fn render_aggregate_into(
+    agg: &TypedAggregation,
+    ctx: &mut RenderContext,
+    alias: &str,
+) -> Result<(), DiagnosticBundle> {
+    render_aggregate_expr_into(agg, ctx, alias)?;
     ctx.push_str(" AS ")?;
     ctx.push_quoted_ident(&agg.alias)
 }
@@ -730,10 +1020,11 @@ fn render_expr_into(
                         ctx.push_char(')')?;
                     }
                     Target::PostgreSQL => {
+                        ctx.push_str("starts_with(reverse(")?;
                         render_expr_into(left, None, Span::empty(0), ctx, alias)?;
-                        ctx.push_str(" LIKE ('%' || REPLACE(REPLACE(REPLACE(")?;
+                        ctx.push_str("), reverse(")?;
                         render_expr_into(right, None, Span::empty(0), ctx, alias)?;
-                        ctx.push_str(", '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'")?;
+                        ctx.push_str("))")?;
                     }
                 },
                 BinOp::Matches | BinOp::NotMatches => match ctx.target {
@@ -814,13 +1105,13 @@ fn render_expr_into(
             high,
             negated,
         } => {
-            if *negated {
-                ctx.push_str("NOT (")?;
-            } else {
-                ctx.push_char('(')?;
-            }
+            ctx.push_char('(')?;
             render_expr_into(value, None, Span::empty(0), ctx, alias)?;
-            ctx.push_str(" BETWEEN ")?;
+            ctx.push_str(if *negated {
+                " NOT BETWEEN "
+            } else {
+                " BETWEEN "
+            })?;
             render_expr_into(low, None, Span::empty(0), ctx, alias)?;
             ctx.push_str(" AND ")?;
             render_expr_into(high, None, Span::empty(0), ctx, alias)?;

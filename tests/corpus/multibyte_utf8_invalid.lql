@@ -1,0 +1,1 @@
+from events | where 🚀_bad_field = "unterminated 日本語🔥

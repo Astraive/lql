@@ -521,12 +521,30 @@ fn clickhouse_grouping_uses_expressions_not_ordinals() {
 
     let timeseries = render_query("from events | timeseries 5m", Target::ClickHouse).unwrap();
     assert!(
-        timeseries
-            .sql
-            .contains("GROUP BY toStartOfInterval(q.\"timestamp\", toIntervalMinute("),
+        timeseries.sql.contains(
+            "SELECT b.`timestamp` AS `timestamp`, COUNT(*) AS `count` FROM (SELECT toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `timestamp` FROM ("
+        ),
         "{}",
         timeseries.sql
     );
+    assert!(
+        timeseries.sql.ends_with(") AS b GROUP BY b.`timestamp`"),
+        "{}",
+        timeseries.sql
+    );
+    assert_eq!(
+        timeseries.sql.matches("toStartOfInterval(").count(),
+        1,
+        "{}",
+        timeseries.sql
+    );
+    assert!(
+        !timeseries.sql.contains("\"timestamp\"") && !timeseries.sql.contains("\"count\""),
+        "{}",
+        timeseries.sql
+    );
+    assert_eq!(timeseries.parameters.len(), 1);
+    assert_eq!(timeseries.parameters[0].value, serde_json::json!(5));
     assert!(!timeseries.sql.contains("GROUP BY 1"), "{}", timeseries.sql);
 }
 
@@ -858,14 +876,24 @@ fn distinct_projects_unique_values() {
 #[test]
 fn between_is_inclusive_and_clickhouse_parity_exists() {
     let duckdb = compile_to_duckdb("from events | where duration_ms between 100 and 200").unwrap();
-    assert!(duckdb.contains("\"duration_ms\" >= 100"));
-    assert!(duckdb.contains("\"duration_ms\" <= 200"));
+    assert!(
+        duckdb.contains("(q.\"duration_ms\" BETWEEN 100 AND 200)"),
+        "{duckdb}"
+    );
 
     let clickhouse =
         compile_to_clickhouse("from events | where duration_ms not between 100 and 200").unwrap();
-    assert!(clickhouse.contains("NOT ("));
-    assert!(clickhouse.contains(">= 100"));
-    assert!(clickhouse.contains("<= 200"));
+    assert!(
+        clickhouse.contains("(q.`duration_ms` NOT BETWEEN 100 AND 200)"),
+        "{clickhouse}"
+    );
+
+    let postgres =
+        compile_to_postgres("from events | where duration_ms between 100 and 200").unwrap();
+    assert!(
+        postgres.contains("(q.\"duration_ms\" BETWEEN 100 AND 200)"),
+        "{postgres}"
+    );
 }
 
 #[test]
@@ -1125,14 +1153,28 @@ fn parameter_order_follows_generated_sql_text() {
 }
 
 #[test]
-fn repeated_positional_expressions_repeat_their_bindings() {
+fn isempty_and_between_evaluate_operands_once() {
     let empty = render_query(r#"from events | project isempty("x")"#, Target::DuckDB).unwrap();
-    assert_eq!(empty.sql.matches('?').count(), 2);
-    assert_eq!(empty.parameters.len(), 2);
-    assert_eq!(empty.parameters[0], empty.parameters[1]);
+    assert_eq!(empty.sql.matches('?').count(), 1, "{}", empty.sql);
+    assert_eq!(empty.parameters.len(), 1);
+    assert!(
+        empty.sql.contains("(COALESCE(?, '') = '')"),
+        "{}",
+        empty.sql
+    );
+
+    let nonempty =
+        render_query(r#"from events | project isnotempty("x")"#, Target::DuckDB).unwrap();
+    assert_eq!(nonempty.sql.matches('?').count(), 1, "{}", nonempty.sql);
+    assert_eq!(nonempty.parameters.len(), 1);
+    assert!(
+        nonempty.sql.contains("(COALESCE(?, '') != '')"),
+        "{}",
+        nonempty.sql
+    );
 
     let between = render_query("from events | where 5 between 1 and 10", Target::DuckDB).unwrap();
-    assert_eq!(between.sql.matches('?').count(), 4);
+    assert_eq!(between.sql.matches('?').count(), 3, "{}", between.sql);
     assert_eq!(
         between
             .parameters
@@ -1142,7 +1184,6 @@ fn repeated_positional_expressions_repeat_their_bindings() {
         vec![
             serde_json::json!(5),
             serde_json::json!(1),
-            serde_json::json!(5),
             serde_json::json!(10)
         ]
     );
@@ -1194,7 +1235,7 @@ fn non_equality_null_literals_emit_sql_null_without_bind_parameters() {
         ),
         (
             "from events | where isempty(null) and not isnotempty(null) | project event_id",
-            "(NULL IS NULL OR NULL = '')",
+            "(COALESCE(NULL, '') = '') AND NOT ((COALESCE(NULL, '') != ''))",
             0usize,
         ),
         ("from events | project t = typeof(null)", "(NULL)", 0usize),
@@ -1343,8 +1384,13 @@ fn first_and_last_aggregates_render_as_dialect_aggregates() {
     assert!(!postgres_first.contains("FIRST_VALUE"), "{postgres_first}");
 
     let postgres_last = compile_to_postgres("from events | summarize last(service)").unwrap();
+    assert_eq!(
+        postgres_last.matches("array_agg(q.\"service\")").count(),
+        1,
+        "{postgres_last}"
+    );
     assert!(
-        postgres_last.contains("array_agg(q.\"service\")"),
+        postgres_last.contains("array_length(a.\"__lql_last_0\", 1)"),
         "{postgres_last}"
     );
     assert!(!postgres_last.contains("LAST_VALUE"), "{postgres_last}");
@@ -1582,10 +1628,14 @@ fn postgres_startswith_and_endswith_escape_wildcards() {
     )
     .unwrap();
     assert!(
-        ends.sql.contains(
-            r#"q."service" LIKE ('%' || REPLACE(REPLACE(REPLACE($1, '!', '!!'), '%', '!%'), '_', '!_')) ESCAPE '!'"#
-        ),
-        "PostgreSQL endswith must escape LIKE wildcards: {}",
+        ends.sql
+            .contains(r#"starts_with(reverse(q."service"), reverse($1))"#),
+        "PostgreSQL endswith must use starts_with(reverse(...), reverse(...)): {}",
+        ends.sql
+    );
+    assert!(
+        !ends.sql.contains("LIKE"),
+        "PostgreSQL endswith must not emit LIKE: {}",
         ends.sql
     );
 }
@@ -2049,6 +2099,82 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     assert!(lql::parse_with_max_depth(shallow, 10).is_ok());
 }
 
+fn find_scan_node(node: &lql::RelationNode) -> &lql::RelationNode {
+    match node {
+        lql::RelationNode::Scan { .. } => node,
+        lql::RelationNode::Filter { input, .. }
+        | lql::RelationNode::Extend { input, .. }
+        | lql::RelationNode::Project { input, .. }
+        | lql::RelationNode::Aggregate { input, .. }
+        | lql::RelationNode::Distinct { input, .. }
+        | lql::RelationNode::Sort { input, .. }
+        | lql::RelationNode::Limit { input, .. }
+        | lql::RelationNode::Offset { input, .. }
+        | lql::RelationNode::TimeSeries { input, .. } => find_scan_node(input),
+    }
+}
+
+#[test]
+fn scan_prunes_unreferenced_raw_fields_for_narrowing_queries() {
+    let query = r#"from events | where deployment.environment = "prod" | project event_id"#;
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let options = match target {
+            Target::DuckDB => lql::AnalysisOptions::duckdb(),
+            Target::ClickHouse => lql::AnalysisOptions::clickhouse(),
+            Target::PostgreSQL => lql::AnalysisOptions::postgres(),
+        };
+        let typed = lql::analyze_source(query, &options).expect("analyze");
+        let optimized = lql::optimize(&typed);
+        let lql::RelationNode::Scan {
+            columns,
+            physical_columns,
+            ..
+        } = find_scan_node(&optimized.root)
+        else {
+            unreachable!()
+        };
+        let mut names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["deployment.environment", "event_id"]);
+        let mut phys_names: Vec<&str> = physical_columns
+            .iter()
+            .map(|p| p.logical.as_str())
+            .collect();
+        phys_names.sort();
+        assert_eq!(phys_names, vec!["deployment.environment", "event_id"]);
+
+        let plan = render_query(query, target).expect("render");
+        assert!(plan.sql.contains("deployment.environment"), "{}", plan.sql);
+        assert!(plan.sql.contains("event_id"), "{}", plan.sql);
+        assert!(!plan.sql.contains("delivery_attempts"), "{}", plan.sql);
+        assert!(!plan.sql.contains("error.retriable"), "{}", plan.sql);
+        assert!(!plan.sql.contains("checkpoints"), "{}", plan.sql);
+    }
+}
+
+#[test]
+fn scan_retains_all_columns_for_wildcard_and_non_narrowing_queries() {
+    let full_count = Schema::default_for(Target::DuckDB).columns.len();
+    for query in [
+        r#"from events | where deployment.environment = "prod""#,
+        r#"from events | where deployment.environment = "prod" | limit 10"#,
+        r#"from events | project *"#,
+        r#"from events | distinct *"#,
+        r#"from events | extend extra = delivery_attempts + 1"#,
+    ] {
+        let typed = lql::analyze_source(query, &lql::AnalysisOptions::duckdb()).expect("analyze");
+        let optimized = lql::optimize(&typed);
+        let lql::RelationNode::Scan { columns, .. } = find_scan_node(&optimized.root) else {
+            unreachable!()
+        };
+        assert!(
+            columns.len() >= full_count,
+            "query {query} should retain all schema columns, got {}",
+            columns.len()
+        );
+    }
+}
+
 fn loza_schema_with_private_fields(target: Target, private_fields: &[&str]) -> Schema {
     let mut document: serde_json::Value =
         serde_json::from_str(include_str!("../schemas/loza-v1.json")).expect("bundled schema");
@@ -2063,6 +2189,10 @@ fn loza_schema_with_private_fields(target: Target, private_fields: &[&str]) -> S
         }
     }
     let mut schema = Schema::from_document(&document, "events").expect("valid schema");
+    if let Some(col) = schema.columns.get_mut("collector") {
+        col.field_type = lql::schema::FieldType::String;
+        col.is_nested = false;
+    }
     if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
         schema.table = "loza_events".to_string();
     }
@@ -2212,6 +2342,117 @@ fn unprojected_queries_with_allowed_fields_render_explicit_select_across_all_tar
 }
 
 #[test]
+fn scan_pruning_tracks_extend_summarize_distinct_and_timeseries() {
+    // Extend + Project
+    let typed = lql::analyze_source(
+        "from events | extend attempts_plus = delivery_attempts + 1 | project event_id, attempts_plus",
+        &lql::AnalysisOptions::duckdb(),
+    )
+    .expect("analyze extend+project");
+    let optimized = lql::optimize(&typed);
+    let lql::RelationNode::Scan { columns, .. } = find_scan_node(&optimized.root) else {
+        unreachable!()
+    };
+    let mut names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["delivery_attempts", "event_id"]);
+
+    // Unused extend is not scanned
+    let typed = lql::analyze_source(
+        "from events | extend unused = message | project event_id",
+        &lql::AnalysisOptions::duckdb(),
+    )
+    .expect("analyze unused extend");
+    let optimized = lql::optimize(&typed);
+    let lql::RelationNode::Scan { columns, .. } = find_scan_node(&optimized.root) else {
+        unreachable!()
+    };
+    assert_eq!(
+        columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["event_id"]
+    );
+
+    // Summarize
+    let typed = lql::analyze_source(
+        "from events | summarize avg(delivery_attempts) by deployment.environment",
+        &lql::AnalysisOptions::clickhouse(),
+    )
+    .expect("analyze summarize");
+    let optimized = lql::optimize(&typed);
+    let lql::RelationNode::Scan { columns, .. } = find_scan_node(&optimized.root) else {
+        unreachable!()
+    };
+    let mut names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["delivery_attempts", "deployment.environment"]);
+
+    // TimeSeries only needs timestamp
+    let typed = lql::analyze_source(
+        "from events | timeseries 5m",
+        &lql::AnalysisOptions::postgres(),
+    )
+    .expect("analyze timeseries");
+    let optimized = lql::optimize(&typed);
+    let lql::RelationNode::Scan { columns, .. } = find_scan_node(&optimized.root) else {
+        unreachable!()
+    };
+    assert_eq!(
+        columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["timestamp"]
+    );
+}
+
+#[test]
+fn raw_nested_typed_and_null_queries_compile_across_all_targets() {
+    // 1. Nested string raw field
+    let q_nested = r#"from events | where deployment.environment = "prod" | project event_id"#;
+    assert!(compile_to_duckdb(q_nested).unwrap().contains(
+        "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.deployment.environment') END AS \"deployment.environment\""
+    ));
+    assert!(compile_to_clickhouse(q_nested)
+        .unwrap()
+        .contains("JSONExtract(`loza_events`.`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`"));
+    assert!(compile_to_postgres(q_nested).unwrap().contains(
+        "(\"loza_events\".\"raw\"::jsonb -> 'deployment' ->> 'environment') AS \"deployment.environment\""
+    ));
+
+    // 2. Numeric raw field
+    let q_int = "from events | where delivery_attempts > 1 | project event_id";
+    assert!(compile_to_duckdb(q_int)
+        .unwrap()
+        .contains("CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END AS \"delivery_attempts\""));
+    assert!(compile_to_clickhouse(q_int).unwrap().contains(
+        "JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
+    ));
+    assert!(compile_to_postgres(q_int)
+        .unwrap()
+        .contains("CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\""));
+
+    // 3. Boolean nested raw field
+    let q_bool = "from events | where error.retriable = true | project event_id";
+    assert!(compile_to_duckdb(q_bool)
+        .unwrap()
+        .contains("CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.error.retriable') AS BOOLEAN) END AS \"error.retriable\""));
+    assert!(compile_to_clickhouse(q_bool).unwrap().contains(
+        "JSONExtract(`loza_events`.`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
+    ));
+    assert!(compile_to_postgres(q_bool)
+        .unwrap()
+        .contains("CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\""));
+
+    // 4. Null check on ClickHouse uses Nullable(String) extraction + IS NULL
+    let q_null = "from events | where environment = null | project event_id";
+    let ch_null = compile_to_clickhouse(q_null).unwrap();
+    assert!(
+        ch_null.contains(
+            "JSONExtract(`loza_events`.`raw`, 'environment', 'Nullable(String)') AS `environment`"
+        ),
+        "{ch_null}"
+    );
+    assert!(ch_null.contains("IS NULL"), "{ch_null}");
+}
+
+#[test]
 fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_targets() {
     for target in Target::ALL {
         let policy = QueryPolicy {
@@ -2286,6 +2527,155 @@ fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_ta
         .expect_err("explicit reference to non-allowlisted scope column must fail");
         assert_eq!(err.diagnostics[0].code, "LQL121", "{target:?}: {err}");
     }
+}
+
+#[test]
+fn iterative_drop_handles_twenty_thousand_deep_trees_on_two_mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // 1. Deep Expr (binary chain, 25,000 nodes)
+            let mut expr = lql::Expr::Literal(lql::ast::Literal::Integer(1));
+            for _ in 0..25_000 {
+                expr = lql::Expr::BinaryOp {
+                    left: Box::new(expr),
+                    op: lql::ast::BinOp::Add,
+                    right: Box::new(lql::Expr::Literal(lql::ast::Literal::Integer(1))),
+                };
+            }
+            drop(expr);
+
+            // 2. Deep Expr (InList chain, 25,000 nodes)
+            let mut in_expr = lql::Expr::Literal(lql::ast::Literal::Integer(1));
+            for _ in 0..25_000 {
+                in_expr = lql::Expr::InList {
+                    expr: Box::new(lql::Expr::Column("x".to_string())),
+                    values: vec![in_expr],
+                    negated: false,
+                };
+            }
+            drop(in_expr);
+
+            // 3. Deep ExprNodeSpans (25,000 nodes)
+            let mut span_tree = lql::ast::ExprNodeSpans::default();
+            for i in 0..25_000 {
+                span_tree = lql::ast::ExprNodeSpans {
+                    span: lql::Span::new(0, i),
+                    name: None,
+                    alias: None,
+                    children: vec![span_tree],
+                };
+            }
+            drop(span_tree);
+
+            // 4. Deep RelationNode (25,000 nodes)
+            let mut relation = lql::RelationNode::Scan {
+                source: "events".to_string(),
+                columns: Vec::new(),
+                physical_columns: Vec::new(),
+                filtered: false,
+            };
+            for _ in 0..25_000 {
+                relation = lql::RelationNode::Limit {
+                    input: Box::new(relation),
+                    count: 10,
+                    columns: Vec::new(),
+                };
+            }
+            drop(relation);
+        })
+        .expect("spawn 2 MiB thread");
+    handle
+        .join()
+        .expect("2 MiB thread should drop deep trees cleanly");
+}
+
+#[test]
+fn adversarial_queries_return_structured_diagnostics_on_two_mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let nested_in = format!(
+                "from events | where {}1{}",
+                "level in (".repeat(2_500),
+                ")".repeat(2_500)
+            );
+            assert!(nested_in.len() > 17_500);
+            let err = lql::render_query(&nested_in, Target::DuckDB).unwrap_err();
+            assert_eq!(err.diagnostics[0].code, "LQL004");
+
+            let or_chain = format!(
+                "from events | where {}",
+                (0..4_000)
+                    .map(|_| "level = \"error\"")
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            );
+            assert!(or_chain.len() > 32_000);
+            let err = lql::render_query(&or_chain, Target::DuckDB).unwrap_err();
+            assert_eq!(err.diagnostics[0].code, "LQL004");
+
+            let pipe_chain = format!("from events{}", " | limit 10".repeat(4_000));
+            assert!(pipe_chain.len() > 44_000);
+            let err = lql::render_query(&pipe_chain, Target::DuckDB).unwrap_err();
+            assert!(!err.diagnostics.is_empty());
+
+            // Verify stdio protocol server rejects all three and stays alive for valid queries.
+            let requests = [
+                serde_json::json!({
+                    "id": 1,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": nested_in, "target": "duckdb" }
+                }),
+                serde_json::json!({
+                    "id": 2,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": or_chain, "target": "duckdb" }
+                }),
+                serde_json::json!({
+                    "id": 3,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": pipe_chain, "target": "duckdb" }
+                }),
+                serde_json::json!({
+                    "id": 4,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": "from events | where service = \"checkout\" | limit 5", "target": "duckdb" }
+                }),
+            ];
+            let stdin_payload = requests
+                .iter()
+                .map(|r| serde_json::to_string(r).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            let mut stdout = Vec::new();
+            lql::protocol::serve_stdio(std::io::Cursor::new(stdin_payload), &mut stdout)
+                .expect("serve_stdio should complete cleanly");
+            let responses: Vec<serde_json::Value> = String::from_utf8(stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(responses.len(), 4);
+            assert!(responses[0]["error"].is_object());
+            assert_eq!(responses[0]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert!(responses[1]["error"].is_object());
+            assert_eq!(responses[1]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert!(responses[2]["error"].is_object());
+            assert!(responses[3]["result"]["plan"]["sql"].is_string());
+            assert!(responses[3]["error"].is_null());
+        })
+        .expect("spawn 2 MiB thread");
+    handle.join().expect("2 MiB thread should not overflow");
 }
 
 #[test]
@@ -2408,6 +2798,263 @@ fn custom_schema_with_declared_ts_compiles_cleanly() {
     .unwrap();
     assert!(sql.contains("\"ts\""), "{sql}");
     assert!(!sql.contains("\"raw\""), "{sql}");
+}
+
+#[test]
+fn multi_percentile_aggregations_batch_per_target_expression_across_dialects() {
+    let query = "from events | summarize med = p50(duration_ms), cnt = count(), high = p95(duration_ms), tail = p99(duration_ms) by service";
+
+    let duckdb = render_query(query, Target::DuckDB).unwrap();
+    assert_eq!(
+        duckdb.sql.matches("quantile_cont(").count(),
+        1,
+        "{}",
+        duckdb.sql
+    );
+    assert!(
+        duckdb
+            .sql
+            .contains("quantile_cont(q.\"duration_ms\", [?, ?, ?]) AS \"__lql_pct_0\""),
+        "{}",
+        duckdb.sql
+    );
+    assert!(
+        duckdb.sql.starts_with(
+            "SELECT a.\"__lql_g_0\" AS \"service\", a.\"__lql_pct_0\"[1] AS \"med\", a.\"__lql_agg_1\" AS \"cnt\", a.\"__lql_pct_0\"[2] AS \"high\", a.\"__lql_pct_0\"[3] AS \"tail\" FROM ("
+        ),
+        "{}",
+        duckdb.sql
+    );
+    assert_eq!(
+        duckdb
+            .parameters
+            .iter()
+            .map(|p| p.value.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            serde_json::json!(0.5),
+            serde_json::json!(0.95),
+            serde_json::json!(0.99)
+        ]
+    );
+    assert_eq!(
+        duckdb
+            .output_schema
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["service", "med", "cnt", "high", "tail"]
+    );
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert_eq!(
+        clickhouse.sql.matches("quantiles(").count(),
+        1,
+        "{}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains(
+            "quantiles({p0:Float64}, {p1:Float64}, {p2:Float64})(q.`duration_ms`) AS `__lql_pct_0`"
+        ),
+        "{}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.starts_with(
+            "SELECT a.`__lql_g_0` AS `service`, a.`__lql_pct_0`[1] AS `med`, a.`__lql_agg_1` AS `cnt`, a.`__lql_pct_0`[2] AS `high`, a.`__lql_pct_0`[3] AS `tail` FROM ("
+        ),
+        "{}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains("GROUP BY q.`service`"),
+        "{}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 3);
+
+    let postgres = render_query(query, Target::PostgreSQL).unwrap();
+    assert_eq!(
+        postgres.sql.matches("percentile_cont(").count(),
+        1,
+        "{}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.contains(
+            "percentile_cont(ARRAY[$1, $2, $3]::double precision[]) WITHIN GROUP (ORDER BY q.\"duration_ms\") AS \"__lql_pct_0\""
+        ),
+        "{}",
+        postgres.sql
+    );
+    assert!(
+        postgres.sql.starts_with(
+            "SELECT a.\"__lql_g_0\" AS \"service\", a.\"__lql_pct_0\"[1] AS \"med\", a.\"__lql_agg_1\" AS \"cnt\", a.\"__lql_pct_0\"[2] AS \"high\", a.\"__lql_pct_0\"[3] AS \"tail\" FROM ("
+        ),
+        "{}",
+        postgres.sql
+    );
+    assert!(postgres.sql.contains("GROUP BY 1"), "{}", postgres.sql);
+    assert_eq!(postgres.parameters.len(), 3);
+
+    // Distinct target expressions form separate batches.
+    let multi_col = render_query(
+        "from events | summarize p50(duration_ms), p95(duration_ms), p50(status_code), p99(status_code)",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert_eq!(
+        multi_col.sql.matches("percentile_cont(").count(),
+        2,
+        "{}",
+        multi_col.sql
+    );
+    assert_eq!(multi_col.parameters.len(), 4);
+
+    // Single-percentile queries retain their flat SQL shape without an outer wrapper.
+    for target in Target::ALL {
+        let single = render_query(
+            "from events | summarize p95(duration_ms) by service",
+            target,
+        )
+        .unwrap();
+        assert!(!single.sql.contains(") AS a"), "{target:?}: {}", single.sql);
+        assert_eq!(single.parameters.len(), 1, "{target:?}");
+    }
+}
+
+#[test]
+fn postgres_last_aggregate_deduplicates_array_agg_with_and_without_groups() {
+    let grouped = render_query(
+        "from events | summarize last_svc = last(service), first_svc = first(service) by level",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert_eq!(
+        grouped.sql.matches("array_agg(q.\"service\")").count(),
+        2,
+        "one array_agg for last() and one for first(): {}",
+        grouped.sql
+    );
+    assert!(
+        grouped
+            .sql
+            .contains("a.\"__lql_last_0\"[array_length(a.\"__lql_last_0\", 1)] AS \"last_svc\""),
+        "{}",
+        grouped.sql
+    );
+    assert!(!grouped.sql.contains("cardinality"), "{}", grouped.sql);
+    assert!(grouped.sql.contains("GROUP BY 1"), "{}", grouped.sql);
+    assert_eq!(
+        grouped
+            .output_schema
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["level", "last_svc", "first_svc"]
+    );
+
+    // Repeated last() on the same expression reuses a single array_agg call.
+    let repeated = render_query(
+        "from events | summarize a = last(service), b = last(service)",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert_eq!(
+        repeated.sql.matches("array_agg(q.\"service\")").count(),
+        1,
+        "{}",
+        repeated.sql
+    );
+}
+
+#[test]
+fn postgres_startswith_and_endswith_avoid_like_wildcards() {
+    let plan = render_query(
+        r#"from events | where service startswith "100%_" and message endswith "_50%""#,
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        plan.sql.contains("starts_with(q.\"service\", $1)"),
+        "{}",
+        plan.sql
+    );
+    assert!(
+        plan.sql
+            .contains("starts_with(reverse(q.\"message\"), reverse($2))"),
+        "{}",
+        plan.sql
+    );
+    assert!(!plan.sql.contains("LIKE"), "{}", plan.sql);
+    assert_eq!(plan.parameters.len(), 2);
+    assert_eq!(plan.parameters[0].value, serde_json::json!("100%_"));
+    assert_eq!(plan.parameters[1].value, serde_json::json!("_50%"));
+
+    let inlined = compile_to_postgres(
+        r#"from events | where service startswith "100%_" and message endswith "_50%""#,
+    )
+    .unwrap();
+    assert!(
+        inlined.contains("starts_with(q.\"service\", '100%_')"),
+        "{inlined}"
+    );
+    assert!(
+        inlined.contains("starts_with(reverse(q.\"message\"), reverse('_50%'))"),
+        "{inlined}"
+    );
+    assert!(!inlined.contains("LIKE"), "{inlined}");
+}
+
+#[test]
+fn between_and_emptiness_predicates_evaluate_operands_once_across_dialects() {
+    for target in Target::ALL {
+        let between =
+            render_query("from events | where duration_ms between 10 and 20", target).unwrap();
+        assert!(
+            between.sql.contains("BETWEEN ") && !between.sql.contains("NOT BETWEEN"),
+            "{target:?}: {}",
+            between.sql
+        );
+        assert_eq!(between.parameters.len(), 2, "{target:?}");
+
+        let not_between = render_query(
+            "from events | where duration_ms not between 10 and 20",
+            target,
+        )
+        .unwrap();
+        assert!(
+            not_between.sql.contains("NOT BETWEEN "),
+            "{target:?}: {}",
+            not_between.sql
+        );
+        assert_eq!(not_between.parameters.len(), 2, "{target:?}");
+
+        let empty = render_query("from events | where isempty(message)", target).unwrap();
+        assert!(
+            empty.sql.contains("COALESCE(") && empty.sql.contains(", '') = '')"),
+            "{target:?}: {}",
+            empty.sql
+        );
+        assert!(
+            !empty.sql.contains("IS NULL OR"),
+            "{target:?}: {}",
+            empty.sql
+        );
+
+        let nonempty = render_query("from events | where isnotempty(message)", target).unwrap();
+        assert!(
+            nonempty.sql.contains("COALESCE(") && nonempty.sql.contains(", '') != '')"),
+            "{target:?}: {}",
+            nonempty.sql
+        );
+        assert!(
+            !nonempty.sql.contains("IS NOT NULL AND"),
+            "{target:?}: {}",
+            nonempty.sql
+        );
+    }
 }
 
 #[test]
@@ -2548,13 +3195,13 @@ fn ordered_first_last_over_nullable_column_parity_across_all_targets() {
         "{postgres}"
     );
     assert!(
-        postgres.contains(r#"(array_agg(q."duration_ms"))[1] AS "f""#),
+        postgres.contains(r#"(array_agg(q."duration_ms"))[1] AS "__lql_agg_0""#)
+            && postgres.contains(r#"a."__lql_agg_0" AS "f""#),
         "{postgres}"
     );
     assert!(
-        postgres.contains(
-            r#"(array_agg(q."duration_ms"))[array_length(array_agg(q."duration_ms"), 1)] AS "l""#
-        ),
+        postgres.contains(r#"array_agg(q."duration_ms") AS "__lql_last_0""#)
+            && postgres.contains(r#"a."__lql_last_0"[array_length(a."__lql_last_0", 1)] AS "l""#),
         "{postgres}"
     );
 }

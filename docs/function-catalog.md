@@ -16,8 +16,8 @@ All scalar function names are matched case-insensitively during validation and S
 | `now` | Exact(0) | `timestamp` | `NOW()` | `NOW()` | `NOW()` |
 | `coalesce` | AtLeast(1) | `CommonFrom(0)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` |
 | `if` | Exact(3) | `CommonFrom(1)` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` |
-| `isempty` | Exact(1) | `bool` | `(x IS NULL OR x = '')` | `(x IS NULL OR x = '')` | `(x IS NULL OR x = '')` |
-| `isnotempty` | Exact(1) | `bool` | `(x IS NOT NULL AND x != '')` | `(x IS NOT NULL AND x != '')` | `(x IS NOT NULL AND x != '')` |
+| `isempty` | Exact(1) | `bool` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` |
+| `isnotempty` | Exact(1) | `bool` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` |
 | `strlen` | Exact(1) | `int` | `LENGTH(s)` | `LENGTH(s)` | `LENGTH(s)` |
 | `tolower` | Exact(1) | `string` | `LOWER(s)` | `LOWER(s)` | `LOWER(s)` |
 | `toupper` | Exact(1) | `string` | `UPPER(s)` | `UPPER(s)` | `UPPER(s)` |

@@ -1,9 +1,18 @@
 use crate::ast::*;
 use crate::compiler::Target;
-use crate::error::{Diagnostic, DiagnosticBundle, Span};
+use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
 use crate::schema::{field_paths_overlap, FieldType, Schema};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+/// Internal defensive ceiling on pipeline stages analyzed even when
+/// `QueryPolicy::max_complexity` is `None` (e.g. programmatic ASTs).
+const MAX_ANALYSIS_STAGES: usize = 256;
+
+/// Internal defensive ceiling on expression nesting depth during semantic
+/// analysis, leaving headroom above [`crate::parser::DEFAULT_MAX_DEPTH`] for
+/// outer unary/comparison/alias wrappers while keeping 2 MiB stacks safe.
+const MAX_ANALYSIS_DEPTH: usize = crate::parser::DEFAULT_MAX_DEPTH + 32;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -173,19 +182,78 @@ impl RelationNode {
         }
     }
     pub(crate) fn preserves_wildcard_output(&self) -> bool {
-        match self {
-            Self::Project { expressions, .. } | Self::Distinct { expressions, .. } => expressions
-                .iter()
-                .any(|expression| expression.expr.is_wildcard()),
-            Self::Filter { input, .. }
-            | Self::Sort { input, .. }
-            | Self::Limit { input, .. }
-            | Self::Offset { input, .. } => input.preserves_wildcard_output(),
-            Self::Extend { input, name, .. } => {
-                !input.columns().iter().any(|column| column.name == *name)
-                    && input.preserves_wildcard_output()
+        let mut current = self;
+        loop {
+            match current {
+                Self::Project { expressions, .. } | Self::Distinct { expressions, .. } => {
+                    return expressions
+                        .iter()
+                        .any(|expression| expression.expr.is_wildcard());
+                }
+                Self::Filter { input, .. }
+                | Self::Sort { input, .. }
+                | Self::Limit { input, .. }
+                | Self::Offset { input, .. } => {
+                    current = input;
+                }
+                Self::Extend { input, name, .. } => {
+                    if input.columns().iter().any(|column| column.name == *name) {
+                        return false;
+                    }
+                    current = input;
+                }
+                _ => return false,
             }
-            _ => false,
+        }
+    }
+}
+
+impl Drop for RelationNode {
+    fn drop(&mut self) {
+        fn empty_scan() -> RelationNode {
+            RelationNode::Scan {
+                source: String::new(),
+                columns: Vec::new(),
+                physical_columns: Vec::new(),
+                filtered: false,
+            }
+        }
+
+        fn take_input(node: &mut RelationNode) -> Option<RelationNode> {
+            let input = match node {
+                RelationNode::Scan { .. } => return None,
+                RelationNode::Filter { input, .. }
+                | RelationNode::Extend { input, .. }
+                | RelationNode::Project { input, .. }
+                | RelationNode::Aggregate { input, .. }
+                | RelationNode::Distinct { input, .. }
+                | RelationNode::Sort { input, .. }
+                | RelationNode::Limit { input, .. }
+                | RelationNode::Offset { input, .. }
+                | RelationNode::TimeSeries { input, .. } => input,
+            };
+            if matches!(
+                input.as_ref(),
+                RelationNode::Scan {
+                    source,
+                    columns,
+                    physical_columns,
+                    ..
+                } if source.is_empty() && columns.is_empty() && physical_columns.is_empty()
+            ) {
+                return None;
+            }
+            Some(std::mem::replace(input.as_mut(), empty_scan()))
+        }
+
+        let Some(first) = take_input(self) else {
+            return;
+        };
+        let mut stack = vec![first];
+        while let Some(mut node) = stack.pop() {
+            if let Some(child) = take_input(&mut node) {
+                stack.push(child);
+            }
         }
     }
 }
@@ -277,6 +345,7 @@ pub struct AnalysisOptions {
     pub target: Target,
     pub policy: QueryPolicy,
     pub language_version: String,
+    pub offset: Option<usize>,
 }
 
 impl AnalysisOptions {
@@ -286,6 +355,7 @@ impl AnalysisOptions {
             target: Target::DuckDB,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
     pub fn clickhouse() -> Self {
@@ -294,6 +364,7 @@ impl AnalysisOptions {
             target: Target::ClickHouse,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
     pub fn postgres() -> Self {
@@ -302,6 +373,7 @@ impl AnalysisOptions {
             target: Target::PostgreSQL,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
 }
@@ -330,10 +402,13 @@ impl<'a> SourceSpanCursor<'a> {
         token_spans: &'a [Span],
         statements: &'a [StatementNodeSpans],
     ) -> Self {
-        fn flatten<'a>(node: &'a ExprNodeSpans, output: &mut Vec<&'a ExprNodeSpans>) {
-            output.push(node);
-            for child in &node.children {
-                flatten(child, output);
+        fn flatten<'a>(root: &'a ExprNodeSpans, output: &mut Vec<&'a ExprNodeSpans>) {
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                output.push(node);
+                for child in node.children.iter().rev() {
+                    stack.push(child);
+                }
             }
         }
 
@@ -456,6 +531,7 @@ struct AnalysisContext<'a> {
     target: Target,
     policy: &'a QueryPolicy,
     language_version: &'a str,
+    offset: Option<usize>,
 }
 
 impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
@@ -465,6 +541,7 @@ impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
             target: options.target,
             policy: &options.policy,
             language_version: options.language_version.as_str(),
+            offset: options.offset,
         }
     }
 }
@@ -512,6 +589,7 @@ pub(crate) fn analyze_with_node_spans_and_schema(
     target: Target,
     policy: &QueryPolicy,
     language_version: &str,
+    offset: Option<usize>,
     source: &str,
     token_spans: &[Span],
     node_spans: &NodeSpans,
@@ -524,6 +602,7 @@ pub(crate) fn analyze_with_node_spans_and_schema(
             target,
             policy,
             language_version,
+            offset,
         },
         source,
         token_spans,
@@ -582,6 +661,16 @@ fn analyze_internal(
                     .map_or_else(|| Span::empty(0), |statement| statement.span),
             ));
         }
+    }
+    if pipeline.statements.len() > MAX_ANALYSIS_STAGES {
+        let span = node_spans
+            .and_then(|nodes| nodes.statements.get(MAX_ANALYSIS_STAGES))
+            .map_or_else(|| Span::empty(0), |statement| statement.span);
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL004",
+            format!("pipeline stage count exceeds the maximum limit of {MAX_ANALYSIS_STAGES}"),
+            Some(span),
+        )));
     }
     let mut source_spans = node_spans.map_or_else(
         || SourceSpanCursor::new(source, token_spans),
@@ -974,6 +1063,15 @@ fn analyze_internal(
             Some(source_span),
         )));
     }
+    if let Some(offset) = options.offset {
+        if offset > 0 {
+            root = RelationNode::Offset {
+                input: Box::new(root),
+                count: offset,
+                columns: columns.clone(),
+            };
+        }
+    }
     if let Some(max_rows) = options.policy.max_result_rows {
         root = RelationNode::Limit {
             input: Box::new(root),
@@ -1095,7 +1193,7 @@ fn validate_policy_fields(
         | Statement::Timeseries { .. } => Vec::new(),
     };
     for expression in expressions {
-        validate_policy_expr(expression, policy, schema, derived_fields, spans)?;
+        validate_policy_expr(expression, policy, schema, derived_fields, spans, 0)?;
     }
     Ok(())
 }
@@ -1106,7 +1204,14 @@ fn validate_policy_expr(
     schema: &Schema,
     derived_fields: &HashSet<String>,
     spans: &mut SourceSpanCursor<'_>,
+    depth: usize,
 ) -> Result<(), DiagnosticBundle> {
+    if depth > MAX_ANALYSIS_DEPTH {
+        return Err(LqlError::RecursionLimitExceeded {
+            max_depth: MAX_ANALYSIS_DEPTH,
+        }
+        .bundle());
+    }
     let node = spans.expression();
     if let Expr::Column(name) = expression {
         let span = node.map_or_else(
@@ -1148,40 +1253,41 @@ fn validate_policy_expr(
         }
         return Ok(());
     }
+    let next_depth = depth + 1;
     match expression {
         Expr::Alias { name, expr } => {
             if node.is_none() {
                 let _ = spans.identifier(name);
             }
-            validate_policy_expr(expr, policy, schema, derived_fields, spans)?
+            validate_policy_expr(expr, policy, schema, derived_fields, spans, next_depth)?
         }
         Expr::UnaryOp { expr, .. } => {
-            validate_policy_expr(expr, policy, schema, derived_fields, spans)?
+            validate_policy_expr(expr, policy, schema, derived_fields, spans, next_depth)?
         }
         Expr::BinaryOp { left, right, .. } => {
-            validate_policy_expr(left, policy, schema, derived_fields, spans)?;
-            validate_policy_expr(right, policy, schema, derived_fields, spans)?;
+            validate_policy_expr(left, policy, schema, derived_fields, spans, next_depth)?;
+            validate_policy_expr(right, policy, schema, derived_fields, spans, next_depth)?;
         }
         Expr::Function { name, args } => {
             if node.is_none() {
                 let _ = spans.identifier(name);
             }
             for argument in args {
-                validate_policy_expr(argument, policy, schema, derived_fields, spans)?;
+                validate_policy_expr(argument, policy, schema, derived_fields, spans, next_depth)?;
             }
         }
         Expr::InList { expr, values, .. } => {
-            validate_policy_expr(expr, policy, schema, derived_fields, spans)?;
+            validate_policy_expr(expr, policy, schema, derived_fields, spans, next_depth)?;
             for value in values {
-                validate_policy_expr(value, policy, schema, derived_fields, spans)?;
+                validate_policy_expr(value, policy, schema, derived_fields, spans, next_depth)?;
             }
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_policy_expr(expr, policy, schema, derived_fields, spans)?;
-            validate_policy_expr(low, policy, schema, derived_fields, spans)?;
-            validate_policy_expr(high, policy, schema, derived_fields, spans)?;
+            validate_policy_expr(expr, policy, schema, derived_fields, spans, next_depth)?;
+            validate_policy_expr(low, policy, schema, derived_fields, spans, next_depth)?;
+            validate_policy_expr(high, policy, schema, derived_fields, spans, next_depth)?;
         }
         Expr::Wildcard => {
             if has_field_restriction(policy, schema) {
@@ -1338,6 +1444,23 @@ fn type_expr(
     target: Target,
     spans: &mut SourceSpanCursor<'_>,
 ) -> Result<TypedExpr, DiagnosticBundle> {
+    type_expr_with_depth(expr, columns, target, spans, 0)
+}
+
+fn type_expr_with_depth(
+    expr: &Expr,
+    columns: &[TypedColumn],
+    target: Target,
+    spans: &mut SourceSpanCursor<'_>,
+    depth: usize,
+) -> Result<TypedExpr, DiagnosticBundle> {
+    if depth > MAX_ANALYSIS_DEPTH {
+        return Err(LqlError::RecursionLimitExceeded {
+            max_depth: MAX_ANALYSIS_DEPTH,
+        }
+        .bundle());
+    }
+    let next_depth = depth + 1;
     let structural = spans.structural();
     let node = spans.expression();
     let mut span = if structural {
@@ -1361,7 +1484,7 @@ fn type_expr(
     };
     match expr {
         Expr::Alias { name, expr } => {
-            let mut typed = type_expr(expr, columns, target, spans)?;
+            let mut typed = type_expr_with_depth(expr, columns, target, spans, next_depth)?;
             typed.span = span;
             typed.symbol = Some(name.clone());
             Ok(typed)
@@ -1435,7 +1558,7 @@ fn type_expr(
             op,
             expr: inner_expr,
         } => {
-            let inner = type_expr(inner_expr, columns, target, spans)?;
+            let inner = type_expr_with_depth(inner_expr, columns, target, spans, next_depth)?;
             if !spans.structural() {
                 let operator = spans.preceding_operator(
                     inner.span.start,
@@ -1469,8 +1592,8 @@ fn type_expr(
             })
         }
         Expr::BinaryOp { left, op, right } => {
-            let l = type_expr(left, columns, target, spans)?;
-            let r = type_expr(right, columns, target, spans)?;
+            let l = type_expr_with_depth(left, columns, target, spans, next_depth)?;
+            let r = type_expr_with_depth(right, columns, target, spans, next_depth)?;
             if !spans.structural() {
                 span = Span::new(l.span.start, r.span.end);
             }
@@ -1575,12 +1698,12 @@ fn type_expr(
             values,
             ..
         } => {
-            let left = type_expr(value, columns, target, spans)?;
+            let left = type_expr_with_depth(value, columns, target, spans, next_depth)?;
             let mut end = left.span.end;
             let mut any_item_nullable = false;
             let mut typed_items = Vec::with_capacity(values.len());
             for item in values {
-                let typed_item = type_expr(item, columns, target, spans)?;
+                let typed_item = type_expr_with_depth(item, columns, target, spans, next_depth)?;
                 end = typed_item.span.end;
                 any_item_nullable |= typed_item.nullable;
                 typed_items.push(typed_item);
@@ -1614,9 +1737,9 @@ fn type_expr(
             high,
             ..
         } => {
-            let left = type_expr(value, columns, target, spans)?;
-            let low = type_expr(low, columns, target, spans)?;
-            let high = type_expr(high, columns, target, spans)?;
+            let left = type_expr_with_depth(value, columns, target, spans, next_depth)?;
+            let low = type_expr_with_depth(low, columns, target, spans, next_depth)?;
+            let high = type_expr_with_depth(high, columns, target, spans, next_depth)?;
             if !spans.structural() {
                 span = Span::new(left.span.start, high.span.end);
             }
@@ -1660,7 +1783,7 @@ fn type_expr(
             }
             let typed_args = args
                 .iter()
-                .map(|a| type_expr(a, columns, target, spans))
+                .map(|a| type_expr_with_depth(a, columns, target, spans, next_depth))
                 .collect::<Result<Vec<_>, _>>()?;
             if !spans.structural() {
                 if let Some(last_argument) = typed_args.last() {
@@ -2342,6 +2465,69 @@ mod policy_tests {
                 "{invalid} produced unexpected diagnostic: {err}"
             );
         }
+    }
+
+    #[test]
+    fn max_complexity_rejects_twenty_thousand_stage_pipeline_before_building_chain() {
+        let mut statements = Vec::with_capacity(20_001);
+        statements.push(Statement::From(Source::Events));
+        for _ in 0..20_000 {
+            statements.push(Statement::Limit(1));
+        }
+        let pipeline = Pipeline { statements };
+        let mut node_spans = NodeSpans {
+            statements: (0..20_001)
+                .map(|i| StatementNodeSpans {
+                    span: Span::new(i, i + 1),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let mut options = AnalysisOptions::duckdb();
+        options.policy.max_complexity = Some(10);
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let err = analyze_with_node_spans(&pipeline, &options, "", &[], &node_spans, None)
+                    .expect_err("20,000-stage pipeline must fail max_complexity");
+                assert_eq!(err.diagnostics[0].code, "LQL103");
+                assert!(err.diagnostics[0].message.contains("complexity"));
+                assert_eq!(err.diagnostics[0].primary_span, Some(Span::new(10, 11)));
+                // Also ensure node_spans drops cleanly on 2 MiB stack.
+                node_spans.statements.clear();
+            })
+            .expect("spawn 2 MiB worker thread");
+        handle.join().expect("2 MiB worker thread panicked");
+    }
+
+    #[test]
+    fn analyzer_enforces_defensive_stage_and_expr_depth_ceilings() {
+        let mut statements = Vec::with_capacity(501);
+        statements.push(Statement::From(Source::Events));
+        for _ in 0..500 {
+            statements.push(Statement::Limit(1));
+        }
+        let wide_pipeline = Pipeline { statements };
+        let options = AnalysisOptions::duckdb();
+        let stage_err = analyze(&wide_pipeline, &options)
+            .expect_err("programmatic 500-stage pipeline must hit defensive stage ceiling");
+        assert_eq!(stage_err.diagnostics[0].code, "LQL004");
+
+        let mut deep_expr = Expr::Literal(Literal::Bool(true));
+        for _ in 0..500 {
+            deep_expr = Expr::BinaryOp {
+                left: Box::new(deep_expr),
+                op: BinOp::Or,
+                right: Box::new(Expr::Literal(Literal::Bool(false))),
+            };
+        }
+        let deep_pipeline = Pipeline {
+            statements: vec![Statement::From(Source::Events), Statement::Where(deep_expr)],
+        };
+        let expr_err = analyze(&deep_pipeline, &options)
+            .expect_err("programmatic 500-deep Expr must hit defensive depth ceiling");
+        assert_eq!(expr_err.diagnostics[0].code, "LQL004");
     }
 
     #[test]

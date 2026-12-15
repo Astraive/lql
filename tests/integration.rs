@@ -2529,6 +2529,155 @@ fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_ta
 }
 
 #[test]
+fn iterative_drop_handles_twenty_thousand_deep_trees_on_two_mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // 1. Deep Expr (binary chain, 25,000 nodes)
+            let mut expr = lql::Expr::Literal(lql::ast::Literal::Integer(1));
+            for _ in 0..25_000 {
+                expr = lql::Expr::BinaryOp {
+                    left: Box::new(expr),
+                    op: lql::ast::BinOp::Add,
+                    right: Box::new(lql::Expr::Literal(lql::ast::Literal::Integer(1))),
+                };
+            }
+            drop(expr);
+
+            // 2. Deep Expr (InList chain, 25,000 nodes)
+            let mut in_expr = lql::Expr::Literal(lql::ast::Literal::Integer(1));
+            for _ in 0..25_000 {
+                in_expr = lql::Expr::InList {
+                    expr: Box::new(lql::Expr::Column("x".to_string())),
+                    values: vec![in_expr],
+                    negated: false,
+                };
+            }
+            drop(in_expr);
+
+            // 3. Deep ExprNodeSpans (25,000 nodes)
+            let mut span_tree = lql::ast::ExprNodeSpans::default();
+            for i in 0..25_000 {
+                span_tree = lql::ast::ExprNodeSpans {
+                    span: lql::Span::new(0, i),
+                    name: None,
+                    alias: None,
+                    children: vec![span_tree],
+                };
+            }
+            drop(span_tree);
+
+            // 4. Deep RelationNode (25,000 nodes)
+            let mut relation = lql::RelationNode::Scan {
+                source: "events".to_string(),
+                columns: Vec::new(),
+                physical_columns: Vec::new(),
+                filtered: false,
+            };
+            for _ in 0..25_000 {
+                relation = lql::RelationNode::Limit {
+                    input: Box::new(relation),
+                    count: 10,
+                    columns: Vec::new(),
+                };
+            }
+            drop(relation);
+        })
+        .expect("spawn 2 MiB thread");
+    handle
+        .join()
+        .expect("2 MiB thread should drop deep trees cleanly");
+}
+
+#[test]
+fn adversarial_queries_return_structured_diagnostics_on_two_mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let nested_in = format!(
+                "from events | where {}1{}",
+                "level in (".repeat(2_500),
+                ")".repeat(2_500)
+            );
+            assert!(nested_in.len() > 17_500);
+            let err = lql::render_query(&nested_in, Target::DuckDB).unwrap_err();
+            assert_eq!(err.diagnostics[0].code, "LQL004");
+
+            let or_chain = format!(
+                "from events | where {}",
+                (0..4_000)
+                    .map(|_| "level = \"error\"")
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            );
+            assert!(or_chain.len() > 32_000);
+            let err = lql::render_query(&or_chain, Target::DuckDB).unwrap_err();
+            assert_eq!(err.diagnostics[0].code, "LQL004");
+
+            let pipe_chain = format!("from events{}", " | limit 10".repeat(4_000));
+            assert!(pipe_chain.len() > 44_000);
+            let err = lql::render_query(&pipe_chain, Target::DuckDB).unwrap_err();
+            assert!(!err.diagnostics.is_empty());
+
+            // Verify stdio protocol server rejects all three and stays alive for valid queries.
+            let requests = [
+                serde_json::json!({
+                    "id": 1,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": nested_in, "target": "duckdb" }
+                }),
+                serde_json::json!({
+                    "id": 2,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": or_chain, "target": "duckdb" }
+                }),
+                serde_json::json!({
+                    "id": 3,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": pipe_chain, "target": "duckdb" }
+                }),
+                serde_json::json!({
+                    "id": 4,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": "from events | where service = \"checkout\" | limit 5", "target": "duckdb" }
+                }),
+            ];
+            let stdin_payload = requests
+                .iter()
+                .map(|r| serde_json::to_string(r).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            let mut stdout = Vec::new();
+            lql::protocol::serve_stdio(std::io::Cursor::new(stdin_payload), &mut stdout)
+                .expect("serve_stdio should complete cleanly");
+            let responses: Vec<serde_json::Value> = String::from_utf8(stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(responses.len(), 4);
+            assert!(responses[0]["error"].is_object());
+            assert_eq!(responses[0]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert!(responses[1]["error"].is_object());
+            assert_eq!(responses[1]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert!(responses[2]["error"].is_object());
+            assert!(responses[3]["result"]["plan"]["sql"].is_string());
+            assert!(responses[3]["error"].is_null());
+        })
+        .expect("spawn 2 MiB thread");
+    handle.join().expect("2 MiB thread should not overflow");
+}
+
+#[test]
 fn canonical_loza_v1_scan_and_extend_then_where_omit_synthetic_ts() {
     let queries = [
         "from events | limit 5",

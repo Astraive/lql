@@ -2,6 +2,8 @@
 //! adapters. Every case verifies identical compiled SQL plans, bind parameters,
 //! and structured `LQLxxxx` diagnostics with UTF-8 byte spans.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use lql::protocol::{serve_stdio, LANGUAGE_VERSION, PROTOCOL_VERSION};
 use lql::{
     analyze_source, check_with_options, compile_to_clickhouse, compile_to_duckdb,
@@ -57,6 +59,7 @@ impl<'a> ParityCase<'a> {
             parameters: self.parameters.clone(),
             scope: self.scope.clone(),
             language_version: LANGUAGE_VERSION.to_string(),
+            offset: None,
         }
     }
 

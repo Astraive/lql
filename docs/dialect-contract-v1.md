@@ -37,7 +37,7 @@ All non-null LQL literals and bound `$name` parameters are emitted as ordered bi
 
 ## 3. Intentional Cross-Engine Dialect Differences
 
-Every intentional difference below is declared in `conformance/v1/dialect-contract.json` under `dialect_differences` and automatically validated by `lql-diff-harness`.
+Every intentional difference below is declared in `conformance/v1/dialect-contract.json` under `dialect_differences` and automatically validated by `lql-diff-harness`. (Both `typeof(expr)` and `/` on integer operands are normalized across all three targets—returning canonical LQL type names and floating-point division results respectively—and are therefore validated for exact cross-engine parity.)
 
 ### 3.1 Numeric Result Types (`avg`, `sum`, `count`, `percentile`)
 

@@ -878,7 +878,7 @@
           {
             "name": "bucket",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -920,7 +920,7 @@
           {
             "name": "bucket",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -962,7 +962,7 @@
           {
             "name": "bucket",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -1646,7 +1646,7 @@
           {
             "name": "t_int",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -1672,7 +1672,7 @@
           {
             "name": "t_int",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -1698,7 +1698,7 @@
           {
             "name": "t_int",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -3742,13 +3742,13 @@
           {
             "name": "lvl",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           },
           {
             "name": "out",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -3786,13 +3786,13 @@
           {
             "name": "lvl",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           },
           {
             "name": "out",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -3830,13 +3830,13 @@
           {
             "name": "lvl",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           },
           {
             "name": "out",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -3863,7 +3863,7 @@
           },
           {
             "name": "msg",
-            "field_type": "unknown",
+            "field_type": "string",
             "nullable": true,
             "origin": "project"
           }
@@ -3889,7 +3889,7 @@
           },
           {
             "name": "msg",
-            "field_type": "unknown",
+            "field_type": "string",
             "nullable": true,
             "origin": "project"
           }
@@ -3915,7 +3915,7 @@
           },
           {
             "name": "msg",
-            "field_type": "unknown",
+            "field_type": "string",
             "nullable": true,
             "origin": "project"
           }
@@ -4366,8 +4366,8 @@
           },
           {
             "name": "fallback",
-            "field_type": "unknown",
-            "nullable": true,
+            "field_type": "dynamic",
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -4392,8 +4392,8 @@
           },
           {
             "name": "fallback",
-            "field_type": "unknown",
-            "nullable": true,
+            "field_type": "dynamic",
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -4418,8 +4418,8 @@
           },
           {
             "name": "fallback",
-            "field_type": "unknown",
-            "nullable": true,
+            "field_type": "dynamic",
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -4820,7 +4820,7 @@
           {
             "name": "t",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -4846,7 +4846,7 @@
           {
             "name": "t",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],
@@ -4872,7 +4872,7 @@
           {
             "name": "t",
             "field_type": "string",
-            "nullable": true,
+            "nullable": false,
             "origin": "project"
           }
         ],

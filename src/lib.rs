@@ -1013,6 +1013,9 @@ pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle
             diagnostic.primary_span = Some(Span::new(start, start + needle.len()));
         }
     }
+    if let Some(span) = diagnostic.primary_span {
+        diagnostic.primary_span = Some(span.clamp_to(input));
+    }
     DiagnosticBundle::one(diagnostic)
 }
 
@@ -1040,7 +1043,7 @@ pub fn wasm_check_value(
 
 // ── WASM bindings ──────────────────────────────────────────────────────────
 #[cfg(target_arch = "wasm32")]
-mod wasm {
+pub mod wasm {
     use serde::Serialize;
     use wasm_bindgen::prelude::*;
 

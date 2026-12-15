@@ -12,7 +12,16 @@ fn schema_without_region() -> Schema {
 
 #[test]
 fn every_catalog_builtin_renders_for_all_targets() {
-    use lql::functions::{Arity, FUNCTION_CATALOG};
+    use lql::functions::{Arity, ParamType, FUNCTION_CATALOG};
+
+    let sample_arg = |param: ParamType| match param {
+        ParamType::Any | ParamType::Int | ParamType::Numeric => "1",
+        ParamType::Bool => "true",
+        ParamType::String => "\"sample\"",
+        ParamType::Timestamp => "timestamp",
+        ParamType::Duration => "1h",
+        ParamType::Array => "split(\"a,b\", \",\")",
+    };
 
     for signature in FUNCTION_CATALOG {
         let count = match signature.arity {
@@ -20,15 +29,11 @@ fn every_catalog_builtin_renders_for_all_targets() {
             Arity::Range(min, _) => min,
             Arity::AtLeast(min) => min,
         };
-        let query = match signature.name {
-            "ago" => "from events | project ago(1h)".to_string(),
-            "bin" => "from events | project bin(timestamp, 1h)".to_string(),
-            _ => format!(
-                "from events | project {}({})",
-                signature.name,
-                vec!["1"; count].join(", ")
-            ),
-        };
+        let args = (0..count)
+            .map(|index| sample_arg(signature.params.expected_at(index)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!("from events | project {}({})", signature.name, args);
         for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
             let plan = render_query(&query, target)
                 .unwrap_or_else(|error| panic!("{} failed for {:?}: {}", query, target, error));
@@ -949,7 +954,7 @@ fn validate_rejects_invalid_function_arity() {
 #[test]
 fn string_and_array_builtins_compile_for_both_targets() {
     let duckdb = compile_to_duckdb(
-        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(attrs)"#,
+        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(split(service, "/"))"#,
     )
     .unwrap();
     assert!(duckdb.contains("REPLACE("));
@@ -957,7 +962,7 @@ fn string_and_array_builtins_compile_for_both_targets() {
     assert!(duckdb.contains("ARRAY_LENGTH("));
 
     let clickhouse = compile_to_clickhouse(
-        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(attrs)"#,
+        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(split(service, "/"))"#,
     )
     .unwrap();
     assert!(clickhouse.contains("replaceAll("));
@@ -991,13 +996,13 @@ fn strlen_returns_integer_and_supports_arithmetic_and_comparisons() {
 #[test]
 fn clickhouse_split_guards_nullable_inputs_and_preserves_parameter_bindings() {
     let ch_plan = render_query(
-        r#"from events | project split(error, "-")"#,
+        r#"from events | project split(message, "-")"#,
         Target::ClickHouse,
     )
     .unwrap();
     assert!(
         ch_plan.sql.contains(
-            "if(isNull(q.`error`) OR isNull({p0:String}), emptyArrayString(), splitByString(ifNull({p1:String}, ''), ifNull(q.`error`, '')))"
+            "if(isNull(q.`message`) OR isNull({p0:String}), emptyArrayString(), splitByString(ifNull({p1:String}, ''), ifNull(q.`message`, '')))"
         ),
         "unexpected ClickHouse split SQL: {}",
         ch_plan.sql
@@ -1008,20 +1013,20 @@ fn clickhouse_split_guards_nullable_inputs_and_preserves_parameter_bindings() {
     assert_eq!(ch_plan.parameters[0].logical_type, ValueType::String);
     assert_eq!(ch_plan.parameters[1].logical_type, ValueType::String);
 
-    let ch_inlined = compile_to_clickhouse(r#"from events | project split(error, "-")"#).unwrap();
+    let ch_inlined = compile_to_clickhouse(r#"from events | project split(message, "-")"#).unwrap();
     assert!(
         ch_inlined.contains(
-            "if(isNull(q.`error`) OR isNull('-'), emptyArrayString(), splitByString(ifNull('-', ''), ifNull(q.`error`, '')))"
+            "if(isNull(q.`message`) OR isNull('-'), emptyArrayString(), splitByString(ifNull('-', ''), ifNull(q.`message`, '')))"
         ),
         "unexpected inlined ClickHouse split SQL: {}",
         ch_inlined
     );
 
-    let duckdb = compile_to_duckdb(r#"from events | project split(error, "-")"#).unwrap();
-    assert!(duckdb.contains(r#"STRING_SPLIT(q."error", '-')"#));
+    let duckdb = compile_to_duckdb(r#"from events | project split(message, "-")"#).unwrap();
+    assert!(duckdb.contains(r#"STRING_SPLIT(q."message", '-')"#));
 
-    let postgres = compile_to_postgres(r#"from events | project split(error, "-")"#).unwrap();
-    assert!(postgres.contains(r#"string_to_array(q."error", '-')"#));
+    let postgres = compile_to_postgres(r#"from events | project split(message, "-")"#).unwrap();
+    assert!(postgres.contains(r#"string_to_array(q."message", '-')"#));
 }
 
 #[test]
@@ -1030,10 +1035,6 @@ fn split_array_length_log_and_sqrt_report_accurate_types_and_support_comparisons
         let split_plan =
             render_query(r#"from events | project split(service, "/")"#, target).unwrap();
         assert_eq!(split_plan.output_schema[0].field_type, ValueType::Array);
-
-        let arr_len_plan =
-            render_query("from events | project array_length(attrs)", target).unwrap();
-        assert_eq!(arr_len_plan.output_schema[0].field_type, ValueType::Int);
 
         let split_len_plan = render_query(
             r#"from events | project array_length(split(service, "/"))"#,
@@ -1049,7 +1050,7 @@ fn split_array_length_log_and_sqrt_report_accurate_types_and_support_comparisons
         .expect("array_length should be valid in numeric comparisons");
 
         let arr_len_arith = render_query(
-            "from events | extend parts = array_length(attrs) + 1 | project parts",
+            r#"from events | extend parts = array_length(split(service, "/")) + 1 | project parts"#,
             target,
         )
         .unwrap();

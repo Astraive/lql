@@ -378,8 +378,9 @@ pub fn compile_with_options(
     input: &str,
     options: &CompileOptions,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
-    compile_parsed_with_options(parsed, input, options)
+    let typed = check_with_options(input, options)?;
+    let optimized = optimize::optimize(&typed);
+    compiler::render(&optimized, options.target)
 }
 
 /// Parse and analyze source using structurally retained semantic spans.

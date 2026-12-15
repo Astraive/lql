@@ -786,10 +786,14 @@ mod tests {
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(response["error"]["code"], "compile_failed");
-        assert!(response["error"]["diagnostics"][0]["message"]
-            .as_str()
+        assert!(response["error"]["diagnostics"]
+            .as_array()
             .unwrap()
-            .contains("invalid raw_decrypt_function"));
+            .iter()
+            .any(|diag| diag["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid raw_decrypt_function")));
     }
 
     fn check_response(id: u32, target: &str) -> Value {

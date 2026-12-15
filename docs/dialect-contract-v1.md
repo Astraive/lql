@@ -54,21 +54,12 @@ Additional cross-engine guarantees:
 
 Every intentional difference below is declared in `conformance/v1/dialect-contract.json` under `dialect_differences` and automatically validated by `lql-diff-harness`.
 
-### 3.1 `clickhouse_json_extract_null_as_empty` — Missing or JSON `null` Raw Fields
-
-- **Rendering:**
-  - DuckDB: `json_extract_string("raw", '$.field')` -> returns SQL `NULL`
-  - PostgreSQL: `("raw"::jsonb ->> 'field')` -> returns SQL `NULL`
-  - ClickHouse: ``JSONExtractString(`raw`, 'field')`` -> returns empty string `''` (non-nullable `String`)
-- **Portable Guidance:** Use `isempty(field)` / `isnotempty(field)` for portable empty-or-null checks on raw JSON string fields.
-- **Harness Rule:** `per_engine_expected` — asserts `NULL` on DuckDB/PostgreSQL and `""` on ClickHouse for JSON `null` raw fields.
-
-### 3.2 Numeric Result Types (`avg`, `sum`, `count`, `percentile`)
+### 3.1 Numeric Result Types (`avg`, `sum`, `count`, `percentile`)
 
 - **Behavior:** PostgreSQL returns `NUMERIC` for `AVG(bigint)` and `SUM(bigint)`, whereas DuckDB and ClickHouse return `DOUBLE`/`Float64` or `Int64`/`UInt64`.
 - **Harness Normalization:** Numeric values are compared semantically within each case's declared `float_tolerance` (default `1e-6`), while compiled `CompiledQuery.output_schema` types are locked per target in `conformance/v1/golden_plans.json`.
 
-> **Note:** `typeof(expr)` (canonical LQL type labels), `/` on integer operands (floating-point division across DuckDB, ClickHouse, and PostgreSQL), and explicit `NULLS LAST` default ordering in `sort`/`top` are normalized at SQL lowering time and verified for cross-engine parity.
+> **Note:** `typeof(expr)` (canonical LQL type labels), `/` on integer operands (floating-point division across DuckDB, ClickHouse, and PostgreSQL), explicit `NULLS LAST` default ordering in `sort`/`top`, and typed `Nullable(...)` raw JSON extraction (preserving SQL `NULL` for missing or JSON `null` fields) are normalized at SQL lowering time and verified for cross-engine parity.
 
 ---
 

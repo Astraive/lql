@@ -10,34 +10,6 @@
     "numeric_bin": "FLOOR(x / size) * size (using floating-point division on PostgreSQL for negative-value parity)",
     "iso8601_coercion": "String literals compared against timestamp operands in binary comparisons, BETWEEN, and IN lists are validated at compile time and bound as UTC timestamps"
   },
-  "dialect_differences": [
-    {
-      "id": "clickhouse_json_extract_null_as_empty",
-      "summary": "ClickHouse JSONExtractString returns empty string '' rather than SQL NULL when a JSON property is missing or JSON null, whereas DuckDB json_extract_string and PostgreSQL jsonb ->> return SQL NULL.",
-      "validation_mode": "per_engine_expected",
-      "per_engine_expected": {
-        "duckdb": {
-          "columns": ["event_id", "message"],
-          "rows": [["evt-05", ""], ["evt-09", null]]
-        },
-        "clickhouse": {
-          "columns": ["event_id", "message"],
-          "rows": [["evt-05", ""], ["evt-09", ""]]
-        },
-        "postgresql": {
-          "columns": ["event_id", "message"],
-          "rows": [["evt-05", ""], ["evt-09", null]]
-        }
-      }
-    }
-  ],
-  "known_failures": [
-    {
-      "case_id": "loza_v1_nested_raw_json_fields",
-      "engines": ["clickhouse", "postgresql"],
-      "kind": "row_mismatch",
-      "reason": "Schema::column_expr emits single-key JSON extraction for dotted raw paths: ClickHouse JSONExtractString(raw, 'error.code') instead of variadic JSONExtractString(raw, 'error', 'code'), and PostgreSQL raw::jsonb ->> 'error.code' instead of raw::jsonb #>> '{error,code}'.",
-      "tracking_note": "Tracked separately from harness introduction; remove once Schema::column_expr splits dotted paths for ClickHouse and PostgreSQL."
-    }
-  ]
+  "dialect_differences": [],
+  "known_failures": []
 }

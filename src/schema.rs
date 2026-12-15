@@ -384,28 +384,7 @@ impl Schema {
     /// names are escaped with the shared dialect-aware helpers so that a
     /// client-supplied name can never break out of its SQL literal.
     pub fn column_expr(&self, field: &str, target: crate::compiler::Target) -> String {
-        use crate::compiler::Target;
-        let (column, storage) = self
-            .physical_columns
-            .get(field)
-            .map(|(column, storage)| (column.as_str(), storage.as_str()))
-            .unwrap_or((self.raw_column.as_str(), "raw"));
-        if storage == "projection" {
-            return quote_identifier(column, target);
-        }
-        let column = quote_identifier(column, target);
-        let field = escape_string_literal(field, target);
-        match target {
-            Target::DuckDB => {
-                let raw_expr = match self.raw_decrypt_function.as_deref() {
-                    Some(decrypt_fn) => format!("{decrypt_fn}({column})"),
-                    None => column,
-                };
-                format!("json_extract_string({raw_expr}, '$.{field}')")
-            }
-            Target::ClickHouse => format!("JSONExtractString({column}, '{field}')"),
-            Target::PostgreSQL => format!("({column}::jsonb ->> '{field}')"),
-        }
+        self.field_sql_expr(field, target, false)
     }
 
     /// Get the table-qualified SQL expression for a field. Qualifying the
@@ -413,28 +392,52 @@ impl Schema {
     /// an unqualified `raw` reference inside a SELECT list to a later `AS "raw"`
     /// alias.
     pub fn qualified_column_expr(&self, field: &str, target: crate::compiler::Target) -> String {
+        self.field_sql_expr(field, target, true)
+    }
+
+    fn field_sql_expr(
+        &self,
+        field: &str,
+        target: crate::compiler::Target,
+        qualify_table: bool,
+    ) -> String {
         use crate::compiler::Target;
-        let table = quote_identifier(&self.table, target);
         let (column, storage) = self
             .physical_columns
             .get(field)
             .map(|(column, storage)| (column.as_str(), storage.as_str()))
             .unwrap_or((self.raw_column.as_str(), "raw"));
-        let qualified = format!("{table}.{}", quote_identifier(column, target));
+        let column_sql = if qualify_table {
+            format!(
+                "{}.{}",
+                quote_identifier(&self.table, target),
+                quote_identifier(column, target)
+            )
+        } else {
+            quote_identifier(column, target)
+        };
         if storage == "projection" {
-            return qualified;
+            return column_sql;
         }
-        let field = escape_string_literal(field, target);
+        let field_type = self
+            .columns
+            .get(field)
+            .map(|info| &info.field_type)
+            .unwrap_or(&FieldType::String);
+        let segments: Vec<String> = field
+            .split('.')
+            .map(|segment| escape_string_literal(segment, target))
+            .collect();
         match target {
             Target::DuckDB => {
                 let raw_expr = match self.raw_decrypt_function.as_deref() {
-                    Some(decrypt_fn) => format!("{decrypt_fn}({qualified})"),
-                    None => qualified,
+                    Some(decrypt_fn) => format!("{decrypt_fn}({column_sql})"),
+                    None => column_sql,
                 };
-                format!("json_extract_string({raw_expr}, '$.{field}')")
+                duckdb_raw_expr(&raw_expr, &segments, field_type)
             }
-            Target::ClickHouse => format!("JSONExtractString({qualified}, '{field}')"),
-            Target::PostgreSQL => format!("({qualified}::jsonb ->> '{field}')"),
+            Target::ClickHouse => clickhouse_raw_expr(&column_sql, &segments, field_type),
+            Target::PostgreSQL => postgres_raw_expr(&column_sql, &segments, field_type),
         }
     }
 
@@ -444,12 +447,119 @@ impl Schema {
     }
 }
 
+fn duckdb_raw_expr(column: &str, segments: &[String], field_type: &FieldType) -> String {
+    let path = format!("$.{}", segments.join("."));
+    let text_expr = format!("json_extract_string({column}, '{path}')");
+    let json_expr = format!("json_extract({column}, '{path}')");
+    match field_type {
+        FieldType::String | FieldType::Any => text_expr,
+        FieldType::Integer => format!("TRY_CAST({text_expr} AS BIGINT)"),
+        FieldType::Float => format!("TRY_CAST({text_expr} AS DOUBLE)"),
+        FieldType::Decimal => format!("TRY_CAST({text_expr} AS DECIMAL(38, 9))"),
+        FieldType::Boolean => format!("TRY_CAST({text_expr} AS BOOLEAN)"),
+        FieldType::Timestamp => format!("TRY_CAST({text_expr} AS TIMESTAMPTZ)"),
+        FieldType::Duration => format!("TRY_CAST({text_expr} AS INTERVAL)"),
+        FieldType::Array => format!("TRY_CAST({json_expr} AS JSON[])"),
+        FieldType::Object => {
+            format!("CASE WHEN json_type({json_expr}) = 'OBJECT' THEN {json_expr} END")
+        }
+    }
+}
+
+fn clickhouse_raw_expr(column: &str, segments: &[String], field_type: &FieldType) -> String {
+    let args = segments
+        .iter()
+        .map(|segment| format!("'{segment}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match field_type {
+        FieldType::String => format!("JSONExtract({column}, {args}, 'Nullable(String)')"),
+        FieldType::Integer | FieldType::Duration => {
+            format!("JSONExtract({column}, {args}, 'Nullable(Int64)')")
+        }
+        FieldType::Float => format!("JSONExtract({column}, {args}, 'Nullable(Float64)')"),
+        FieldType::Decimal => {
+            format!("toDecimal128OrNull(JSONExtractRaw({column}, {args}), 9)")
+        }
+        FieldType::Boolean => format!("JSONExtract({column}, {args}, 'Nullable(Bool)')"),
+        FieldType::Timestamp => format!(
+            "parseDateTime64BestEffortOrNull(JSONExtract({column}, {args}, 'Nullable(String)'), 3)"
+        ),
+        FieldType::Array => {
+            format!("if(JSONType({column}, {args}) = 'Array', JSONExtractRaw({column}, {args}), NULL)")
+        }
+        FieldType::Object => {
+            format!("if(JSONType({column}, {args}) = 'Object', JSONExtractRaw({column}, {args}), NULL)")
+        }
+        FieldType::Any => format!(
+            "multiIf(NOT JSONHas({column}, {args}) OR JSONType({column}, {args}) = 'Null', NULL, JSONType({column}, {args}) = 'String', JSONExtractString({column}, {args}), JSONExtractRaw({column}, {args}))"
+        ),
+    }
+}
+
+fn postgres_raw_expr(column: &str, segments: &[String], field_type: &FieldType) -> String {
+    let jsonb_path = segments
+        .iter()
+        .fold(format!("{column}::jsonb"), |acc, segment| {
+            format!("{acc} -> '{segment}'")
+        });
+    let text_path = match segments.split_last() {
+        Some((last, init)) => {
+            let prefix = init
+                .iter()
+                .fold(format!("{column}::jsonb"), |acc, segment| {
+                    format!("{acc} -> '{segment}'")
+                });
+            format!("({prefix} ->> '{last}')")
+        }
+        None => format!("({column}::jsonb ->> '')"),
+    };
+    match field_type {
+        FieldType::String | FieldType::Any => text_path,
+        FieldType::Integer => format!(
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'number' AND {text_path} ~ '^-?[0-9]+$' THEN {text_path}::bigint END"
+        ),
+        FieldType::Float => format!(
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'number' THEN {text_path}::float8 END"
+        ),
+        FieldType::Decimal => format!(
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'number' THEN {text_path}::numeric END"
+        ),
+        FieldType::Boolean => format!(
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'boolean' THEN {text_path}::boolean END"
+        ),
+        FieldType::Timestamp => format!(
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'string' AND {text_path} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}([T ][0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}(\\.[0-9]+)?(Z|[+-][0-9]{{2}}:?[0-9]{{2}})?)?$' THEN {text_path}::timestamptz END"
+        ),
+        FieldType::Duration => format!(
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'string' AND {text_path} ~ '^[+-]?[0-9]+(\\.[0-9]+)? *(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hours?|d|days?|w|weeks?)$' THEN {text_path}::interval END"
+        ),
+        FieldType::Array => {
+            format!("CASE WHEN jsonb_typeof({jsonb_path}) = 'array' THEN ({jsonb_path}) END")
+        }
+        FieldType::Object => {
+            format!("CASE WHEN jsonb_typeof({jsonb_path}) = 'object' THEN ({jsonb_path}) END")
+        }
+    }
+}
+
 fn bundled_loza_v1_events() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         let document: Value = serde_json::from_str(include_str!("../schemas/loza-v1.json"))
             .expect("valid bundled LOZA schema");
-        Schema::from_document(&document, "events").expect("valid bundled LOZA events schema")
+        let mut schema =
+            Schema::from_document(&document, "events").expect("valid bundled LOZA events schema");
+        // Trusted scope filters (`apply_scope_filter`) compare `collector` against a
+        // string slug (e.g. `collector = 'col-a'`), even though the generated event
+        // schema models `collector` as an object. Treat it as `FieldType::String` in
+        // the bundled default schema so raw JSON extraction yields comparable text
+        // across DuckDB, ClickHouse, and PostgreSQL.
+        if let Some(col) = schema.columns.get_mut("collector") {
+            col.field_type = FieldType::String;
+            col.is_nested = false;
+        }
+        schema
     })
 }
 
@@ -531,7 +641,7 @@ mod tests {
     fn column_expr_clickhouse() {
         let schema = Schema::clickhouse_default();
         let expr = schema.column_expr("service", crate::compiler::Target::ClickHouse);
-        assert_eq!(expr, "JSONExtractString(`raw`, 'service')");
+        assert_eq!(expr, "JSONExtract(`raw`, 'service', 'Nullable(String)')");
     }
 
     #[test]
@@ -544,11 +654,183 @@ mod tests {
         );
         assert_eq!(
             schema.column_expr(payload, crate::compiler::Target::ClickHouse),
-            "JSONExtractString(`raw`, 'x\\' OR 1=1 --')"
+            "JSONExtract(`raw`, 'x\\' OR 1=1 --', 'Nullable(String)')"
         );
         assert_eq!(
             schema.column_expr(payload, crate::compiler::Target::PostgreSQL),
             "(\"raw\"::jsonb ->> 'x'' OR 1=1 --')"
+        );
+    }
+
+    #[test]
+    fn column_expr_splits_nested_paths_for_every_dialect() {
+        let schema = Schema::loza_v1(crate::compiler::Target::DuckDB);
+        assert_eq!(
+            schema.column_expr("deployment.environment", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"raw\", '$.deployment.environment')"
+        );
+        assert_eq!(
+            schema.column_expr(
+                "deployment.environment",
+                crate::compiler::Target::ClickHouse
+            ),
+            "JSONExtract(`raw`, 'deployment', 'environment', 'Nullable(String)')"
+        );
+        assert_eq!(
+            schema.column_expr(
+                "deployment.environment",
+                crate::compiler::Target::PostgreSQL
+            ),
+            "(\"raw\"::jsonb -> 'deployment' ->> 'environment')"
+        );
+    }
+
+    #[test]
+    fn column_expr_emits_typed_extraction_for_every_field_type() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        { "name": "f_str", "field_type": "string", "physical": { "column": "raw", "storage": "raw" } },
+                        { "name": "f_int", "field_type": "int", "physical": { "column": "raw", "storage": "raw" } },
+                        { "name": "f_float", "field_type": "float", "physical": { "column": "raw", "storage": "raw" } },
+                        { "name": "f_dec", "field_type": "decimal", "physical": { "column": "raw", "storage": "raw" } },
+                        { "name": "nested.f_bool", "field_type": "bool", "physical": { "column": "raw", "storage": "raw" } },
+                        { "name": "f_ts", "field_type": "timestamp", "physical": { "column": "raw", "storage": "raw" } },
+                        { "name": "f_dur", "field_type": "duration", "physical": { "column": "raw", "storage": "raw" } },
+                        { "name": "f_arr", "field_type": "array<dynamic>", "physical": { "column": "raw", "storage": "raw" } },
+                        { "name": "f_obj", "field_type": "object", "physical": { "column": "raw", "storage": "raw" } },
+                        { "name": "f_any", "field_type": "dynamic", "physical": { "column": "raw", "storage": "raw" } }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&document, "events").expect("valid schema");
+
+        // DuckDB
+        assert_eq!(
+            schema.column_expr("f_str", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"raw\", '$.f_str')"
+        );
+        assert_eq!(
+            schema.column_expr("f_int", crate::compiler::Target::DuckDB),
+            "TRY_CAST(json_extract_string(\"raw\", '$.f_int') AS BIGINT)"
+        );
+        assert_eq!(
+            schema.column_expr("f_float", crate::compiler::Target::DuckDB),
+            "TRY_CAST(json_extract_string(\"raw\", '$.f_float') AS DOUBLE)"
+        );
+        assert_eq!(
+            schema.column_expr("f_dec", crate::compiler::Target::DuckDB),
+            "TRY_CAST(json_extract_string(\"raw\", '$.f_dec') AS DECIMAL(38, 9))"
+        );
+        assert_eq!(
+            schema.column_expr("nested.f_bool", crate::compiler::Target::DuckDB),
+            "TRY_CAST(json_extract_string(\"raw\", '$.nested.f_bool') AS BOOLEAN)"
+        );
+        assert_eq!(
+            schema.column_expr("f_ts", crate::compiler::Target::DuckDB),
+            "TRY_CAST(json_extract_string(\"raw\", '$.f_ts') AS TIMESTAMPTZ)"
+        );
+        assert_eq!(
+            schema.column_expr("f_dur", crate::compiler::Target::DuckDB),
+            "TRY_CAST(json_extract_string(\"raw\", '$.f_dur') AS INTERVAL)"
+        );
+        assert_eq!(
+            schema.column_expr("f_arr", crate::compiler::Target::DuckDB),
+            "TRY_CAST(json_extract(\"raw\", '$.f_arr') AS JSON[])"
+        );
+        assert_eq!(
+            schema.column_expr("f_obj", crate::compiler::Target::DuckDB),
+            "CASE WHEN json_type(json_extract(\"raw\", '$.f_obj')) = 'OBJECT' THEN json_extract(\"raw\", '$.f_obj') END"
+        );
+        assert_eq!(
+            schema.column_expr("f_any", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"raw\", '$.f_any')"
+        );
+
+        // ClickHouse
+        assert_eq!(
+            schema.column_expr("f_str", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`raw`, 'f_str', 'Nullable(String)')"
+        );
+        assert_eq!(
+            schema.column_expr("f_int", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`raw`, 'f_int', 'Nullable(Int64)')"
+        );
+        assert_eq!(
+            schema.column_expr("f_float", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`raw`, 'f_float', 'Nullable(Float64)')"
+        );
+        assert_eq!(
+            schema.column_expr("f_dec", crate::compiler::Target::ClickHouse),
+            "toDecimal128OrNull(JSONExtractRaw(`raw`, 'f_dec'), 9)"
+        );
+        assert_eq!(
+            schema.column_expr("nested.f_bool", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`raw`, 'nested', 'f_bool', 'Nullable(Bool)')"
+        );
+        assert_eq!(
+            schema.column_expr("f_ts", crate::compiler::Target::ClickHouse),
+            "parseDateTime64BestEffortOrNull(JSONExtract(`raw`, 'f_ts', 'Nullable(String)'), 3)"
+        );
+        assert_eq!(
+            schema.column_expr("f_dur", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`raw`, 'f_dur', 'Nullable(Int64)')"
+        );
+        assert_eq!(
+            schema.column_expr("f_arr", crate::compiler::Target::ClickHouse),
+            "if(JSONType(`raw`, 'f_arr') = 'Array', JSONExtractRaw(`raw`, 'f_arr'), NULL)"
+        );
+        assert_eq!(
+            schema.column_expr("f_obj", crate::compiler::Target::ClickHouse),
+            "if(JSONType(`raw`, 'f_obj') = 'Object', JSONExtractRaw(`raw`, 'f_obj'), NULL)"
+        );
+        assert_eq!(
+            schema.column_expr("f_any", crate::compiler::Target::ClickHouse),
+            "multiIf(NOT JSONHas(`raw`, 'f_any') OR JSONType(`raw`, 'f_any') = 'Null', NULL, JSONType(`raw`, 'f_any') = 'String', JSONExtractString(`raw`, 'f_any'), JSONExtractRaw(`raw`, 'f_any'))"
+        );
+
+        // PostgreSQL
+        assert_eq!(
+            schema.column_expr("f_str", crate::compiler::Target::PostgreSQL),
+            "(\"raw\"::jsonb ->> 'f_str')"
+        );
+        assert_eq!(
+            schema.column_expr("f_int", crate::compiler::Target::PostgreSQL),
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_int') = 'number' AND (\"raw\"::jsonb ->> 'f_int') ~ '^-?[0-9]+$' THEN (\"raw\"::jsonb ->> 'f_int')::bigint END"
+        );
+        assert_eq!(
+            schema.column_expr("f_float", crate::compiler::Target::PostgreSQL),
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_float') = 'number' THEN (\"raw\"::jsonb ->> 'f_float')::float8 END"
+        );
+        assert_eq!(
+            schema.column_expr("f_dec", crate::compiler::Target::PostgreSQL),
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_dec') = 'number' THEN (\"raw\"::jsonb ->> 'f_dec')::numeric END"
+        );
+        assert_eq!(
+            schema.column_expr("nested.f_bool", crate::compiler::Target::PostgreSQL),
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'nested' -> 'f_bool') = 'boolean' THEN (\"raw\"::jsonb -> 'nested' ->> 'f_bool')::boolean END"
+        );
+        assert!(schema
+            .column_expr("f_ts", crate::compiler::Target::PostgreSQL)
+            .ends_with("THEN (\"raw\"::jsonb ->> 'f_ts')::timestamptz END"));
+        assert!(schema
+            .column_expr("f_dur", crate::compiler::Target::PostgreSQL)
+            .ends_with("THEN (\"raw\"::jsonb ->> 'f_dur')::interval END"));
+        assert_eq!(
+            schema.column_expr("f_arr", crate::compiler::Target::PostgreSQL),
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_arr') = 'array' THEN (\"raw\"::jsonb -> 'f_arr') END"
+        );
+        assert_eq!(
+            schema.column_expr("f_obj", crate::compiler::Target::PostgreSQL),
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_obj') = 'object' THEN (\"raw\"::jsonb -> 'f_obj') END"
+        );
+        assert_eq!(
+            schema.column_expr("f_any", crate::compiler::Target::PostgreSQL),
+            "(\"raw\"::jsonb ->> 'f_any')"
         );
     }
 
@@ -613,6 +895,10 @@ mod tests {
             .expect("valid bundled LOZA schema");
         for target in Target::ALL {
             let mut fresh = Schema::from_document(&document, "events").expect("fresh schema");
+            if let Some(col) = fresh.columns.get_mut("collector") {
+                col.field_type = FieldType::String;
+                col.is_nested = false;
+            }
             if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
                 fresh.table = "loza_events".to_string();
             }
@@ -1044,11 +1330,25 @@ mod sql_injection_regression_tests {
         );
         assert_eq!(
             schema.column_expr(field, crate::compiler::Target::ClickHouse),
-            r"JSONExtractString(`raw`, 'x\' OR \'1\'=\'1')"
+            r"JSONExtract(`raw`, 'x\' OR \'1\'=\'1', 'Nullable(String)')"
         );
         assert_eq!(
             schema.column_expr(field, crate::compiler::Target::PostgreSQL),
             r#"("raw"::jsonb ->> 'x'' OR ''1''=''1')"#
+        );
+
+        let multi_segment = r#"a'b.c' OR '1'='1"#;
+        assert_eq!(
+            schema.column_expr(multi_segment, crate::compiler::Target::DuckDB),
+            r#"json_extract_string("raw", '$.a''b.c'' OR ''1''=''1')"#
+        );
+        assert_eq!(
+            schema.column_expr(multi_segment, crate::compiler::Target::ClickHouse),
+            r"JSONExtract(`raw`, 'a\'b', 'c\' OR \'1\'=\'1', 'Nullable(String)')"
+        );
+        assert_eq!(
+            schema.column_expr(multi_segment, crate::compiler::Target::PostgreSQL),
+            r#"("raw"::jsonb -> 'a''b' ->> 'c'' OR ''1''=''1')"#
         );
     }
 
@@ -1057,7 +1357,11 @@ mod sql_injection_regression_tests {
         let schema = Schema::clickhouse_default();
         assert_eq!(
             schema.column_expr(r"a\b", crate::compiler::Target::ClickHouse),
-            r"JSONExtractString(`raw`, 'a\\b')"
+            r"JSONExtract(`raw`, 'a\\b', 'Nullable(String)')"
+        );
+        assert_eq!(
+            schema.column_expr(r"a\b.c\d", crate::compiler::Target::ClickHouse),
+            r"JSONExtract(`raw`, 'a\\b', 'c\\d', 'Nullable(String)')"
         );
     }
 
@@ -1111,11 +1415,36 @@ mod sql_injection_regression_tests {
         );
         assert_eq!(
             schema.qualified_column_expr("message", crate::compiler::Target::ClickHouse),
-            "JSONExtractString(`events`.`raw`, 'message')"
+            "JSONExtract(`events`.`raw`, 'message', 'Nullable(String)')"
         );
         assert_eq!(
             schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),
             "(\"events\".\"raw\"::jsonb ->> 'message')"
+        );
+    }
+
+    #[test]
+    fn loza_v1_extracts_collector_as_string_for_scope_filtering() {
+        let duckdb = Schema::loza_v1(crate::compiler::Target::DuckDB);
+        assert_eq!(
+            duckdb.columns.get("collector").map(|c| &c.field_type),
+            Some(&FieldType::String)
+        );
+        assert_eq!(
+            duckdb.qualified_column_expr("collector", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"events\".\"raw\", '$.collector')"
+        );
+
+        let clickhouse = Schema::loza_v1(crate::compiler::Target::ClickHouse);
+        assert_eq!(
+            clickhouse.qualified_column_expr("collector", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`loza_events`.`raw`, 'collector', 'Nullable(String)')"
+        );
+
+        let postgres = Schema::loza_v1(crate::compiler::Target::PostgreSQL);
+        assert_eq!(
+            postgres.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
+            "(\"loza_events\".\"raw\"::jsonb ->> 'collector')"
         );
     }
 
@@ -1168,7 +1497,7 @@ mod sql_injection_regression_tests {
         // Non-DuckDB targets remain unchanged.
         assert_eq!(
             schema.column_expr("message", crate::compiler::Target::ClickHouse),
-            "JSONExtractString(`raw`, 'message')"
+            "JSONExtract(`raw`, 'message', 'Nullable(String)')"
         );
         assert_eq!(
             schema.qualified_column_expr("message", crate::compiler::Target::PostgreSQL),

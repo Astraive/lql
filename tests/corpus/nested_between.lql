@@ -1,0 +1,1 @@
+from events | where (duration_ms between 1 and 100) and (duration_ms not between 10 and 20) and ((duration_ms between 1 and 50) between false and true)

@@ -84,7 +84,7 @@ impl Arity {
     }
 }
 
-/// Declarative argument type requirement for catalog validation.
+/// Declarative argument type requirement for aggregate catalog validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgType {
     /// Any value type is accepted.
@@ -155,15 +155,77 @@ impl ArgType {
     }
 }
 
-/// Nullability contract for a catalog entry.
+/// Expected type constraint for a scalar function parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamType {
+    /// Any value type.
+    Any,
+    /// Boolean value (`bool`).
+    Bool,
+    /// Integer value (`int`).
+    Int,
+    /// Any numeric value (`int`, `float`, `decimal`).
+    Numeric,
+    /// String value (`string`).
+    String,
+    /// Timestamp value (`timestamp`).
+    Timestamp,
+    /// Duration value (`duration`).
+    Duration,
+    /// Array value (`array`).
+    Array,
+    /// Object, JSON, or dynamic container (`object`, `dynamic`, or `json`).
+    ObjectOrDynamic,
+    /// Approved `date_part` unit string literal (e.g. `"hour"`, `"day"`).
+    DatePartLiteral,
+}
+
+impl ParamType {
+    /// Human-readable label used in type diagnostics.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Bool => "bool",
+            Self::Int => "int",
+            Self::Numeric => "numeric",
+            Self::String => "string",
+            Self::Timestamp => "timestamp",
+            Self::Duration => "duration",
+            Self::Array => "array",
+            Self::ObjectOrDynamic => "an object or dynamic argument",
+            Self::DatePartLiteral => "an approved date_part string literal",
+        }
+    }
+}
+
+/// Nullability contract for an aggregate catalog entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nullability {
-    /// Result is never null (e.g. `count`, `countif`, `dcount`, `is_null`, `is_not_null`).
+    /// Result is never null (e.g. `count`, `countif`, `dcount`).
     Never,
-    /// Result is always nullable (e.g. `sum`, `avg`, `get`).
+    /// Result is always nullable (e.g. `sum`, `avg`).
     Always,
     /// Result is nullable if any argument is nullable.
     IfAnyArgNullable,
+}
+
+/// Parameter type specification for a shared LQL scalar function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamRule {
+    /// Positional parameter types (for `Exact` or `Range` arity).
+    Positional(&'static [ParamType]),
+    /// Every argument must satisfy the same parameter type (for `AtLeast` arity).
+    Variadic(ParamType),
+}
+
+impl ParamRule {
+    /// Return the expected parameter type at zero-based argument position `index`.
+    pub fn expected_at(self, index: usize) -> ParamType {
+        match self {
+            Self::Positional(params) => params.get(index).copied().unwrap_or(ParamType::Any),
+            Self::Variadic(param) => param,
+        }
+    }
 }
 
 /// How the result type of a shared LQL scalar function is resolved.
@@ -173,6 +235,23 @@ pub enum ReturnType {
     Fixed(ValueType),
     /// The type of argument `index` (zero based).
     Arg(usize),
+    /// The common compatible type across all arguments starting at `index`.
+    CommonFrom(usize),
+}
+
+/// How the nullability of a shared LQL scalar function result is resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullabilityRule {
+    /// Never produces `null` regardless of argument nullability.
+    NonNull,
+    /// Always nullable regardless of argument nullability (e.g., `get`).
+    Always,
+    /// Nullable when any argument is nullable.
+    AnyArg,
+    /// Nullable only when all arguments are nullable (e.g., `coalesce`).
+    AllArgs,
+    /// Nullable when any argument from `index` onward is nullable (e.g., `if`).
+    AnyArgFrom(usize),
 }
 
 /// One entry in the shared LQL scalar function catalog.
@@ -180,9 +259,9 @@ pub enum ReturnType {
 pub struct FunctionSignature {
     pub name: &'static str,
     pub arity: Arity,
-    pub args: &'static [ArgType],
+    pub params: ParamRule,
     pub returns: ReturnType,
-    pub nullability: Nullability,
+    pub nullability: NullabilityRule,
     pub targets: TargetSupport,
 }
 
@@ -198,239 +277,239 @@ pub fn is_valid_date_part(part: &str) -> bool {
 }
 
 /// The single source of truth for LQL scalar functions. All built-in checks,
-/// arity validation, argument type checks, nullability, target capabilities,
+/// arity validation, parameter checks, nullability, target capabilities,
 /// and result-type inference derive from this catalog.
 pub static FUNCTION_CATALOG: &[FunctionSignature] = &[
     FunctionSignature {
         name: "ago",
         arity: Arity::Exact(1),
-        args: &[ArgType::Duration],
+        params: ParamRule::Positional(&[ParamType::Duration]),
         returns: ReturnType::Fixed(ValueType::Timestamp),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "bin",
         arity: Arity::Exact(2),
-        args: &[ArgType::Timestamp, ArgType::Duration],
+        params: ParamRule::Positional(&[ParamType::Timestamp, ParamType::Duration]),
         returns: ReturnType::Fixed(ValueType::Timestamp),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "now",
         arity: Arity::Exact(0),
-        args: &[],
+        params: ParamRule::Positional(&[]),
         returns: ReturnType::Fixed(ValueType::Timestamp),
-        nullability: Nullability::Never,
+        nullability: NullabilityRule::NonNull,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "date_part",
         arity: Arity::Exact(2),
-        args: &[ArgType::DatePartLiteral, ArgType::Timestamp],
+        params: ParamRule::Positional(&[ParamType::DatePartLiteral, ParamType::Timestamp]),
         returns: ReturnType::Fixed(ValueType::Int),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "is_null",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::Bool),
-        nullability: Nullability::Never,
+        nullability: NullabilityRule::NonNull,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "is_not_null",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::Bool),
-        nullability: Nullability::Never,
+        nullability: NullabilityRule::NonNull,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "get",
         arity: Arity::Exact(2),
-        args: &[ArgType::ObjectOrDynamic, ArgType::String],
+        params: ParamRule::Positional(&[ParamType::ObjectOrDynamic, ParamType::String]),
         returns: ReturnType::Fixed(ValueType::Dynamic),
-        nullability: Nullability::Always,
+        nullability: NullabilityRule::Always,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "coalesce",
         arity: Arity::AtLeast(1),
-        args: &[ArgType::Any],
-        returns: ReturnType::Arg(0),
-        nullability: Nullability::IfAnyArgNullable,
+        params: ParamRule::Variadic(ParamType::Any),
+        returns: ReturnType::CommonFrom(0),
+        nullability: NullabilityRule::AllArgs,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "if",
         arity: Arity::Exact(3),
-        args: &[ArgType::Any, ArgType::Any, ArgType::Any],
-        returns: ReturnType::Arg(1),
-        nullability: Nullability::IfAnyArgNullable,
+        params: ParamRule::Positional(&[ParamType::Bool, ParamType::Any, ParamType::Any]),
+        returns: ReturnType::CommonFrom(1),
+        nullability: NullabilityRule::AnyArgFrom(1),
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "isempty",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::Bool),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::NonNull,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "isnotempty",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::Bool),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::NonNull,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "strlen",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::Int),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "tolower",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::String),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "toupper",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::String),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "trim",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::String),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "substring",
         arity: Arity::Exact(3),
-        args: &[ArgType::Any, ArgType::Any, ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::String, ParamType::Int, ParamType::Int]),
         returns: ReturnType::Fixed(ValueType::String),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "replace",
         arity: Arity::Exact(3),
-        args: &[ArgType::Any, ArgType::Any, ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::String, ParamType::String, ParamType::String]),
         returns: ReturnType::Fixed(ValueType::String),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "split",
         arity: Arity::Exact(2),
-        args: &[ArgType::Any, ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::String, ParamType::String]),
         returns: ReturnType::Fixed(ValueType::Array),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "array_length",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Array]),
         returns: ReturnType::Fixed(ValueType::Int),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "typeof",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::String),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::NonNull,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "to_string",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::String),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "to_int",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::Int),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "to_float",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::Float),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "abs",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Arg(0),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "round",
         arity: Arity::Range(1, 2),
-        args: &[ArgType::Any, ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Numeric, ParamType::Int]),
         returns: ReturnType::Arg(0),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "floor",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Arg(0),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "ceil",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Arg(0),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "log",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Fixed(ValueType::Float),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
     FunctionSignature {
         name: "sqrt",
         arity: Arity::Exact(1),
-        args: &[ArgType::Any],
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Fixed(ValueType::Float),
-        nullability: Nullability::IfAnyArgNullable,
+        nullability: NullabilityRule::AnyArg,
         targets: TargetSupport::ALL,
     },
 ];
@@ -681,6 +760,7 @@ pub fn signature_metadata(signature: &FunctionSignature) -> FunctionMetadata {
     let return_type = match &signature.returns {
         ReturnType::Fixed(vt) => format!("{vt:?}").to_ascii_lowercase(),
         ReturnType::Arg(idx) => format!("arg({idx})"),
+        ReturnType::CommonFrom(idx) => format!("common({idx}..)"),
     };
     FunctionMetadata {
         name: signature.name.to_string(),
@@ -926,5 +1006,88 @@ mod tests {
         }
         assert!(!is_valid_date_part("century"));
         assert!(!is_valid_date_part(""));
+    }
+
+    #[test]
+    fn catalog_signatures_declare_expected_return_types_params_and_nullability() {
+        for signature in FUNCTION_CATALOG {
+            match (signature.arity, signature.params) {
+                (Arity::Exact(n), ParamRule::Positional(params)) => {
+                    assert_eq!(
+                        params.len(),
+                        n,
+                        "positional params length must match exact arity for {}",
+                        signature.name
+                    );
+                }
+                (Arity::Range(_, max), ParamRule::Positional(params)) => {
+                    assert_eq!(
+                        params.len(),
+                        max,
+                        "positional params length must match max arity for {}",
+                        signature.name
+                    );
+                }
+                (Arity::AtLeast(_), ParamRule::Variadic(_)) => {}
+                other => panic!(
+                    "unexpected arity/param rule combination for {}: {:?}",
+                    signature.name, other
+                ),
+            }
+        }
+
+        assert_eq!(
+            function_signature("split").unwrap().returns,
+            ReturnType::Fixed(ValueType::Array)
+        );
+        assert_eq!(
+            function_signature("array_length").unwrap().returns,
+            ReturnType::Fixed(ValueType::Int)
+        );
+        assert_eq!(
+            function_signature("log").unwrap().returns,
+            ReturnType::Fixed(ValueType::Float)
+        );
+        assert_eq!(
+            function_signature("sqrt").unwrap().returns,
+            ReturnType::Fixed(ValueType::Float)
+        );
+        assert_eq!(
+            function_signature("coalesce").unwrap().returns,
+            ReturnType::CommonFrom(0)
+        );
+        assert_eq!(
+            function_signature("if").unwrap().returns,
+            ReturnType::CommonFrom(1)
+        );
+
+        assert_eq!(
+            function_signature("isempty").unwrap().params,
+            ParamRule::Positional(&[ParamType::String])
+        );
+        assert_eq!(
+            function_signature("isnotempty").unwrap().params,
+            ParamRule::Positional(&[ParamType::String])
+        );
+        assert_eq!(
+            function_signature("array_length").unwrap().params,
+            ParamRule::Positional(&[ParamType::Array])
+        );
+
+        for name in ["now", "isempty", "isnotempty", "typeof"] {
+            assert_eq!(
+                function_signature(name).unwrap().nullability,
+                NullabilityRule::NonNull,
+                "{name} must be non-nullable"
+            );
+        }
+        assert_eq!(
+            function_signature("coalesce").unwrap().nullability,
+            NullabilityRule::AllArgs
+        );
+        assert_eq!(
+            function_signature("if").unwrap().nullability,
+            NullabilityRule::AnyArgFrom(1)
+        );
     }
 }

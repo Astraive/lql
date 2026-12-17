@@ -74,6 +74,18 @@ impl Default for ExprNodeSpans {
     }
 }
 
+impl Drop for ExprNodeSpans {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregateNodeSpans {
     pub span: crate::error::Span,
@@ -195,6 +207,78 @@ pub enum Expr {
 impl Expr {
     pub(crate) fn is_wildcard(&self) -> bool {
         matches!(self, Expr::Wildcard) || matches!(self, Expr::Column(name) if name == "*")
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        fn push_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
+            match expr {
+                Expr::BinaryOp { left, right, .. } => {
+                    let l = std::mem::replace(left.as_mut(), Expr::Wildcard);
+                    let r = std::mem::replace(right.as_mut(), Expr::Wildcard);
+                    if !matches!(l, Expr::Wildcard) {
+                        stack.push(l);
+                    }
+                    if !matches!(r, Expr::Wildcard) {
+                        stack.push(r);
+                    }
+                }
+                Expr::UnaryOp { expr: inner, .. } | Expr::Alias { expr: inner, .. } => {
+                    let child = std::mem::replace(inner.as_mut(), Expr::Wildcard);
+                    if !matches!(child, Expr::Wildcard) {
+                        stack.push(child);
+                    }
+                }
+                Expr::Function { args, .. } => {
+                    stack.append(args);
+                }
+                Expr::InList {
+                    expr: inner,
+                    values,
+                    ..
+                } => {
+                    let child = std::mem::replace(inner.as_mut(), Expr::Wildcard);
+                    if !matches!(child, Expr::Wildcard) {
+                        stack.push(child);
+                    }
+                    stack.append(values);
+                }
+                Expr::Between {
+                    expr: inner,
+                    low,
+                    high,
+                    ..
+                } => {
+                    let child = std::mem::replace(inner.as_mut(), Expr::Wildcard);
+                    let lo = std::mem::replace(low.as_mut(), Expr::Wildcard);
+                    let hi = std::mem::replace(high.as_mut(), Expr::Wildcard);
+                    if !matches!(child, Expr::Wildcard) {
+                        stack.push(child);
+                    }
+                    if !matches!(lo, Expr::Wildcard) {
+                        stack.push(lo);
+                    }
+                    if !matches!(hi, Expr::Wildcard) {
+                        stack.push(hi);
+                    }
+                }
+                Expr::Column(_) | Expr::Parameter(_) | Expr::Literal(_) | Expr::Wildcard => {}
+            }
+        }
+
+        if matches!(
+            self,
+            Expr::Column(_) | Expr::Parameter(_) | Expr::Literal(_) | Expr::Wildcard
+        ) {
+            return;
+        }
+
+        let mut stack = Vec::new();
+        push_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            push_children(&mut node, &mut stack);
+        }
     }
 }
 

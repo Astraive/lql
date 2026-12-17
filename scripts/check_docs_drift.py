@@ -48,13 +48,13 @@ PROTOCOL_VERSION_RE = re.compile(
 LANGUAGE_VERSION_RE = re.compile(
     r'pub\s+const\s+LANGUAGE_VERSION:\s*&str\s*=\s*"(?P<version>[^"]+)"\s*;'
 )
-FUNCTION_SIG_RE = re.compile(
-    r'FunctionSignature\s*\{[^}]*?'
-    r'name:\s*"(?P<name>[^"]+)"\s*,[^}]*?'
-    r'arity:\s*Arity::(?P<arity>[A-Za-z]+\([^)]*\))\s*,[^}]*?'
-    r'returns:\s*ReturnType::(?P<returns>[A-Za-z]+\([^)]*\))\s*,[^}]*?\}',
+FUNCTION_SIG_BLOCK_RE = re.compile(
+    r"FunctionSignature\s*\{(?P<body>[^}]*)\}",
     re.MULTILINE | re.DOTALL,
 )
+FUNCTION_NAME_RE = re.compile(r'name:\s*"(?P<name>[^"]+)"')
+FUNCTION_ARITY_RE = re.compile(r"arity:\s*Arity::(?P<arity>[A-Za-z]+\([^)]*\))")
+FUNCTION_RETURNS_RE = re.compile(r"returns:\s*ReturnType::(?P<returns>[A-Za-z]+\([^)]*\))")
 WASM_EXPORT_RE = re.compile(
     r"#\[wasm_bindgen\]\s*pub\s+fn\s+(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)\s*\(",
     re.MULTILINE,
@@ -99,12 +99,18 @@ def extract_function_catalog(root: Path) -> list[tuple[str, str, str]]:
         raise ValueError("unterminated FUNCTION_CATALOG in src/functions.rs")
     block = text[start:end]
     entries: list[tuple[str, str, str]] = []
-    for match in FUNCTION_SIG_RE.finditer(block):
+    for match in FUNCTION_SIG_BLOCK_RE.finditer(block):
+        body = match.group("body")
+        name_m = FUNCTION_NAME_RE.search(body)
+        arity_m = FUNCTION_ARITY_RE.search(body)
+        returns_m = FUNCTION_RETURNS_RE.search(body)
+        if name_m is None or arity_m is None or returns_m is None:
+            raise ValueError(f"incomplete FunctionSignature in FUNCTION_CATALOG: {body!r}")
         entries.append(
             (
-                match.group("name"),
-                match.group("arity"),
-                normalize_return_type(match.group("returns")),
+                name_m.group("name"),
+                arity_m.group("arity"),
+                normalize_return_type(returns_m.group("returns")),
             )
         )
     if not entries:

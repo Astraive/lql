@@ -334,6 +334,7 @@ fn resolve_visible_columns(
             target,
             policy: crate::QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         };
         if let Ok(typed) = crate::analyze_source(&prefix_query, &options) {
             return typed

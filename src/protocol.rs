@@ -54,6 +54,8 @@ pub struct CompileParams {
     pub policy: Value,
     #[serde(default)]
     pub scope: Value,
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,6 +141,7 @@ fn parse_compile_request(
             parameters: params.parameters,
             scope: params.scope,
             language_version: LANGUAGE_VERSION.to_string(),
+            offset: params.offset,
         },
     ))
 }
@@ -297,19 +300,7 @@ fn compile(id: Value, params: Value) -> RpcResponse {
     };
     match crate::compile_with_options(&query, &options) {
         Ok(plan) => success(id, json!({ "plan": plan })),
-        Err(bundle) => {
-            if matches!(&options.schema, SchemaSource::Document(doc) if !doc.is_null()) {
-                if let [diag] = bundle.diagnostics.as_slice() {
-                    if diag.code == "LQL110"
-                        && !diag.message.contains("is not allowed by query policy")
-                    {
-                        let message = diag.message.clone();
-                        return failure(id, "invalid_schema", &message, Some(bundle));
-                    }
-                }
-            }
-            failure(id, "compile_failed", "LQL compilation failed", Some(bundle))
-        }
+        Err(bundle) => failure(id, "compile_failed", "LQL compilation failed", Some(bundle)),
     }
 }
 
@@ -452,6 +443,7 @@ fn explain_rpc(id: Value, params: Value) -> RpcResponse {
         target,
         policy,
         language_version: LANGUAGE_VERSION.to_string(),
+        offset: None,
     };
     match crate::explain_with_parameters(&params.query, &options, &params.parameters) {
         Ok(plan) => success(id, json!({ "plan": plan })),
@@ -801,8 +793,9 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(input), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["error"]["code"], "invalid_schema");
-        assert!(response["error"]["message"]
+        assert_eq!(response["error"]["code"], "compile_failed");
+        assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL110");
+        assert!(response["error"]["diagnostics"][0]["message"]
             .as_str()
             .unwrap()
             .contains("invalid raw_decrypt_function"));
@@ -1091,5 +1084,55 @@ mod tests {
         assert_eq!(diag["primary_span"]["start"], expected_start);
         assert_eq!(diag["primary_span"]["end"], expected_end);
         assert!(diag["labels"].is_array());
+    }
+
+    #[test]
+    fn stdio_compile_applies_offset_before_max_result_rows_limit() {
+        for target in ["duckdb", "postgres", "clickhouse"] {
+            let res = rpc_call(
+                40,
+                "compile",
+                json!({
+                    "query": "from events",
+                    "target": target,
+                    "policy": {"max_result_rows": 21},
+                    "offset": 40
+                }),
+            );
+            assert!(res["error"].is_null(), "target {target}: {res}");
+            let sql = res["result"]["plan"]["sql"].as_str().unwrap();
+            let offset_pos = sql
+                .find("OFFSET ")
+                .unwrap_or_else(|| panic!("target {target}: missing OFFSET in {sql}"));
+            let limit_pos = sql
+                .find("LIMIT ")
+                .unwrap_or_else(|| panic!("target {target}: missing LIMIT in {sql}"));
+            assert!(
+                offset_pos < limit_pos,
+                "target {target}: expected OFFSET before LIMIT in {sql}"
+            );
+            let params = res["result"]["plan"]["parameters"].as_array().unwrap();
+            assert_eq!(params.len(), 2, "target {target}: {params:?}");
+            assert_eq!(params[0]["value"], 40);
+            assert_eq!(params[1]["value"], 21);
+        }
+
+        let zero_offset = rpc_call(
+            41,
+            "compile",
+            json!({
+                "query": "from events",
+                "target": "duckdb",
+                "policy": {"max_result_rows": 11},
+                "offset": 0
+            }),
+        );
+        assert!(zero_offset["error"].is_null());
+        let sql = zero_offset["result"]["plan"]["sql"].as_str().unwrap();
+        assert!(
+            !sql.contains("OFFSET "),
+            "zero offset should not emit OFFSET: {sql}"
+        );
+        assert!(sql.contains("LIMIT "));
     }
 }

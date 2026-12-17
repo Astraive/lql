@@ -15,10 +15,10 @@ All scalar function names are matched case-insensitively during validation and S
 | `bin` | Exact(2) | `timestamp` | `time_bucket(<interval>, <ts>)` | `toStartOfInterval(<ts>, <interval>)` | `date_bin(<interval>, <ts>, TIMESTAMP 'epoch')` |
 | `now` | Exact(0) | `timestamp` | `NOW()` | `NOW()` | `NOW()` |
 | `date_part` | Exact(2) | `int` | `CAST(DATE_PART(part, ts) AS BIGINT)` | `toYear/toMonth/...(ts)` | `CAST(EXTRACT(part FROM ts) AS BIGINT)` |
-| `coalesce` | AtLeast(1) | `Arg(0)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` |
-| `if` | Exact(3) | `Arg(1)` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` |
 | `is_null` | Exact(1) | `bool` | `(x IS NULL)` | `(x IS NULL)` | `(x IS NULL)` |
 | `is_not_null` | Exact(1) | `bool` | `(x IS NOT NULL)` | `(x IS NOT NULL)` | `(x IS NOT NULL)` |
+| `coalesce` | AtLeast(1) | `CommonFrom(0)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` |
+| `if` | Exact(3) | `CommonFrom(1)` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` |
 | `isempty` | Exact(1) | `bool` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` |
 | `isnotempty` | Exact(1) | `bool` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` |
 | `get` | Exact(2) | `dynamic` | `json_extract(obj, path)` | `JSONExtractRaw(obj, key)` | `(obj -> key)` |
@@ -48,6 +48,7 @@ All scalar function names are matched case-insensitively during validation and S
 - `Range(min, max)`: Accepts between `min` and `max` arguments inclusive.
 - `AtLeast(n)`: Requires at least `n` arguments.
 - `Arg(i)`: Result type is inferred from the 0-based argument at index `i`.
+- `CommonFrom(i)`: Result type is the common compatible type across all arguments starting at 0-based index `i`.
 - Calling an unlisted function produces diagnostic `LQL101`; passing an invalid argument count produces `LQL104`.
 
 ## 2. Aggregate Functions (`summarize`)
@@ -64,10 +65,10 @@ Aggregate functions are defined in `AGGREGATE_CATALOG` (`src/functions.rs`) and 
 | `avg` | `average` | 1 (numeric) | `avg` | `float` (`decimal` on PG for `int`/`decimal`) | `AVG(x)` | `AVG(x)` | `AVG(x)` |
 | `min` | — | 1 (orderable) | `min` | `<arg type>` (nullable) | `MIN(x)` | `MIN(x)` | `MIN(x)` |
 | `max` | — | 1 (orderable) | `max` | `<arg type>` (nullable) | `MAX(x)` | `MAX(x)` | `MAX(x)` |
-| `p50` | `median` | 1 | `p50_<arg>` | `float` (nullable) | `quantile_cont(x, 0.5)` | `quantile(0.5)(x)` | `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)` |
-| `p95` | — | 1 | `p95_<arg>` | `float` (nullable) | `quantile_cont(x, 0.95)` | `quantile(0.95)(x)` | `percentile_cont(0.95) WITHIN GROUP (ORDER BY x)` |
-| `p99` | — | 1 | `p99_<arg>` | `float` (nullable) | `quantile_cont(x, 0.99)` | `quantile(0.99)(x)` | `percentile_cont(0.99) WITHIN GROUP (ORDER BY x)` |
-| `percentile` | `quantile` | 2 (`expr, 0..=100`) | `percentile_<p>_<arg>` | `float` (nullable) | `quantile_cont(x, p/100)` | `quantile(p/100)(x)` | `percentile_cont(p/100) WITHIN GROUP (ORDER BY x)` |
+| `p50` | `median` | 1 (numeric) | `p50_<arg>` | `float` (nullable) | `quantile_cont(x, 0.5)` | `quantile(0.5)(x)` | `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)` |
+| `p95` | — | 1 (numeric) | `p95_<arg>` | `float` (nullable) | `quantile_cont(x, 0.95)` | `quantile(0.95)(x)` | `percentile_cont(0.95) WITHIN GROUP (ORDER BY x)` |
+| `p99` | — | 1 (numeric) | `p99_<arg>` | `float` (nullable) | `quantile_cont(x, 0.99)` | `quantile(0.99)(x)` | `percentile_cont(0.99) WITHIN GROUP (ORDER BY x)` |
+| `percentile` | `quantile` | 2 (numeric `expr, 0..=100`) | `percentile_<p>_<arg>` | `float` (nullable) | `quantile_cont(x, p/100)` | `quantile(p/100)(x)` | `percentile_cont(p/100) WITHIN GROUP (ORDER BY x)` |
 | `arg_min` | — | 2 (`order_expr, value_expr`) | `arg_min` | `<arg 1 type>` (nullable) | `arg_min(val, ord)` | `argMin(val, ord)` | `(array_agg(val ORDER BY ord ASC))[1]` |
 | `arg_max` | — | 2 (`order_expr, value_expr`) | `arg_max` | `<arg 1 type>` (nullable) | `arg_max(val, ord)` | `argMax(val, ord)` | `(array_agg(val ORDER BY ord DESC))[1]` |
 | `first` | — | 1 | `first_<arg>` | `<arg type>` (nullable) | `FIRST(x)` | `any_respect_nulls(x)` | `(array_agg(x))[1]` |

@@ -332,7 +332,17 @@ mod tests {
         assert_eq!(error_type.field_type, "string");
         assert!(error_type.nullable);
         assert!(!error_type.structured);
-        assert_eq!(error_type.physical.storage, "raw");
+        assert_eq!(error_type.physical.storage, "projection");
+
+        let error_message = manifest
+            .canonical_fields
+            .iter()
+            .find(|f| f.name == "error.message")
+            .expect("error.message field");
+        assert_eq!(error_message.field_type, "string");
+        assert!(error_message.nullable);
+        assert!(!error_message.structured);
+        assert_eq!(error_message.physical.storage, "raw");
 
         let http_status = manifest
             .canonical_fields

@@ -111,6 +111,46 @@ class LogicalTypeTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "first_service.*second_service.*service"):
                 generate_loza_schema.generate(root, defaults)
+
+    def test_collector_internal_user_id_projection_is_ignored(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            schema_dir = root / "schemas" / "json"
+            schema_dir.mkdir(parents=True)
+            (schema_dir / "event.schema.json").write_text(
+                json.dumps({"properties": {"service": {"type": "string"}}}),
+                encoding="utf-8",
+            )
+            defaults = root / "defaults.yaml"
+            defaults.write_text(
+                "duckdb:\n  schema:\n    service: service\n    user_id: user_id\n",
+                encoding="utf-8",
+            )
+            generated = generate_loza_schema.generate(root, defaults)
+            fields = {f["name"]: f for f in generated["sources"]["events"]["fields"]}
+            self.assertEqual(set(fields.keys()), {"service"})
+            self.assertEqual(fields["service"]["physical"]["storage"], "projection")
+
+    def test_unknown_non_canonical_projection_is_rejected(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            schema_dir = root / "schemas" / "json"
+            schema_dir.mkdir(parents=True)
+            (schema_dir / "event.schema.json").write_text(
+                json.dumps({"properties": {"service": {"type": "string"}}}),
+                encoding="utf-8",
+            )
+            defaults = root / "defaults.yaml"
+            defaults.write_text(
+                "duckdb:\n  schema:\n    bogus_col: bogus_field\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "does not map to a canonical event field"):
+                generate_loza_schema.generate(root, defaults)
     def test_duckdb_must_be_a_mapping(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "defaults.yaml"

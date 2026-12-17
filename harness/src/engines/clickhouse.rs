@@ -241,6 +241,8 @@ impl Engine for ClickHouseEngine {
                 trace_id Nullable(String),
                 span_id Nullable(String),
                 incident_id Nullable(String),
+                error_type Nullable(String),
+                error_stack Nullable(String),
                 raw String
             ) ENGINE = MergeTree()
             ORDER BY (timestamp, event_id)",
@@ -275,6 +277,8 @@ impl Engine for ClickHouseEngine {
                     "trace_id": ev.trace_id,
                     "span_id": ev.span_id,
                     "incident_id": ev.incident_id,
+                    "error_type": ev.error_type,
+                    "error_stack": ev.error_stack,
                     "raw": ev.raw_json,
                 });
                 body.push_str(&row.to_string());

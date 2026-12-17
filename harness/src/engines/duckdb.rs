@@ -182,6 +182,8 @@ impl Engine for DuckDbEngine {
                      trace_id VARCHAR,
                      span_id VARCHAR,
                      incident_id VARCHAR,
+                     error_type VARCHAR,
+                     error_stack VARCHAR,
                      raw VARCHAR NOT NULL
                  );",
             )
@@ -215,6 +217,8 @@ impl Engine for DuckDbEngine {
                     &ev.trace_id,
                     &ev.span_id,
                     &ev.incident_id,
+                    &ev.error_type,
+                    &ev.error_stack,
                     &ev.raw_json,
                 ])
                 .map_err(|e| format!("duckdb append row: {e}"))?;

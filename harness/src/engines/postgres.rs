@@ -379,6 +379,8 @@ impl Engine for PostgresEngine {
                      trace_id TEXT,
                      span_id TEXT,
                      incident_id TEXT,
+                     error_type TEXT,
+                     error_stack TEXT,
                      raw TEXT NOT NULL
                  );",
             )
@@ -390,7 +392,8 @@ impl Engine for PostgresEngine {
                 "COPY loza_events (
                     event_id, timestamp, ts, service, event_name, level, outcome,
                     duration_ms, status_code, http_status, http_method, http_path,
-                    host, region, request_id, trace_id, span_id, incident_id, raw
+                    host, region, request_id, trace_id, span_id, incident_id,
+                    error_type, error_stack, raw
                  ) FROM STDIN WITH (FORMAT csv, NULL '\\N')",
             )
             .map_err(|e| format!("postgres copy_in start: {e}"))?;
@@ -433,6 +436,10 @@ impl Engine for PostgresEngine {
             push_opt_str(&ev.span_id, &mut line);
             line.push(',');
             push_opt_str(&ev.incident_id, &mut line);
+            line.push(',');
+            push_opt_str(&ev.error_type, &mut line);
+            line.push(',');
+            push_opt_str(&ev.error_stack, &mut line);
             line.push(',');
             csv_escape(&ev.raw_json, &mut line);
             line.push('\n');

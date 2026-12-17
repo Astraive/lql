@@ -103,13 +103,12 @@ impl Parser {
         self.aggregate_spans.clear();
         let mut statements = Vec::new();
 
+        // First statement must be 'from'
         if self.max_stages == 0 {
             return Err(LqlError::RecursionLimitExceeded {
                 max_depth: self.max_stages,
             });
         }
-
-        // First statement must be 'from'
         let start = self.pos;
         let expr_start = self.expression_spans.len();
         let agg_start = self.aggregate_spans.len();
@@ -157,7 +156,8 @@ impl Parser {
         self.expression_spans.push(ExprNodeSpans {
             span,
             name,
-            ..Default::default()
+            alias: None,
+            children: Vec::new(),
         });
     }
 
@@ -605,6 +605,22 @@ impl Parser {
         Ok(exprs)
     }
 
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, LqlError>,
+    ) -> Result<T, LqlError> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            self.depth -= 1;
+            return Err(LqlError::RecursionLimitExceeded {
+                max_depth: self.max_depth,
+            });
+        }
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+
     // Expression parsing with precedence climbing
     fn parse_expr(&mut self) -> Result<Expr, LqlError> {
         self.parse_or_expr()
@@ -743,27 +759,31 @@ impl Parser {
     }
 
     fn parse_in_list(&mut self, left: Expr, negated: bool) -> Result<Expr, LqlError> {
-        self.expect_token(&Token::LParen)?;
-        let values = self.parse_expr_list()?;
-        self.expect_token(&Token::RParen)?;
-        self.compose_children(None, values.len() + 1);
-        Ok(Expr::InList {
-            expr: Box::new(left),
-            values,
-            negated,
+        self.with_depth(|parser| {
+            parser.expect_token(&Token::LParen)?;
+            let values = parser.parse_expr_list()?;
+            parser.expect_token(&Token::RParen)?;
+            parser.compose_children(None, values.len() + 1);
+            Ok(Expr::InList {
+                expr: Box::new(left),
+                values,
+                negated,
+            })
         })
     }
 
     fn parse_between(&mut self, left: Expr, negated: bool) -> Result<Expr, LqlError> {
-        let low = self.parse_additive()?;
-        self.expect_token(&Token::And)?;
-        let high = self.parse_additive()?;
-        self.compose_children(None, 3);
-        Ok(Expr::Between {
-            expr: Box::new(left),
-            low: Box::new(low),
-            high: Box::new(high),
-            negated,
+        self.with_depth(|parser| {
+            let low = parser.parse_additive()?;
+            parser.expect_token(&Token::And)?;
+            let high = parser.parse_additive()?;
+            parser.compose_children(None, 3);
+            Ok(Expr::Between {
+                expr: Box::new(left),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated,
+            })
         })
     }
 
@@ -836,6 +856,13 @@ impl Parser {
                 let start = self.pos;
                 self.advance();
                 let expr = self.parse_primary()?;
+                if matches!(expr, Expr::Literal(Literal::Integer(i64::MIN))) {
+                    return Err(LqlError::Compile {
+                        message: "integer literal negation overflows 64-bit signed integer"
+                            .to_string(),
+                        span: Some(self.range_span(start, self.pos)),
+                    });
+                }
                 self.compose_expr(self.range_span(start, self.pos), None, 1);
                 Ok(Expr::UnaryOp {
                     op: UnaryOp::Neg,
@@ -846,22 +873,12 @@ impl Parser {
         }
     }
 
-    /// Every expression ultimately funnels through `parse_primary`, so this is
-    /// the single choke point where nesting is counted. Each parenthesized
-    /// expression or function call adds one level before descending back into
-    /// `parse_expr`; exceeding the budget returns a diagnostic instead of
-    /// recursing until the stack is exhausted.
+    /// Every primary expression funnels through `parse_primary`, where nesting
+    /// is budgeted alongside `parse_in_list`, `parse_between`, and chained
+    /// binary operator loops. Exceeding the budget returns a diagnostic instead
+    /// of recursing or building unbounded `Box<Expr>` spines.
     fn parse_primary(&mut self) -> Result<Expr, LqlError> {
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            self.depth -= 1;
-            return Err(LqlError::RecursionLimitExceeded {
-                max_depth: self.max_depth,
-            });
-        }
-        let result = self.parse_primary_inner();
-        self.depth -= 1;
-        result
+        self.with_depth(Self::parse_primary_inner)
     }
 
     fn parse_primary_inner(&mut self) -> Result<Expr, LqlError> {
@@ -1461,7 +1478,7 @@ mod tests {
         assert_eq!(project_parser.depth, 0);
 
         let in_input = format!("from events | where x in ({project_items})");
-        let mut in_parser = Parser::with_max_depth(Lexer::new(&in_input).tokenize().unwrap(), 2);
+        let mut in_parser = Parser::with_max_depth(Lexer::new(&in_input).tokenize().unwrap(), 3);
         assert!(in_parser.parse().is_ok());
         assert_eq!(in_parser.depth, 0);
     }
@@ -1608,6 +1625,97 @@ mod tests {
             "rendered: {rendered}"
         );
         assert!(rendered.contains("\"bad_keyword\""), "rendered: {rendered}");
+    }
+
+    #[test]
+    fn nested_in_lists_beyond_max_depth_return_recursion_limit() {
+        let depth = 3_000;
+        let input = format!(
+            "from events | where {}1{}",
+            "x in (".repeat(depth),
+            ")".repeat(depth)
+        );
+        let tokens = Lexer::new(&input).tokenize().unwrap();
+        match Parser::new(tokens).parse() {
+            Err(LqlError::RecursionLimitExceeded { max_depth }) => {
+                assert_eq!(max_depth, DEFAULT_MAX_DEPTH);
+            }
+            Ok(_) => panic!("deeply nested IN list unexpectedly parsed"),
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+
+        let shallow = "from events | where a in (b in (c in (1)))";
+        let tokens = || Lexer::new(shallow).tokenize().unwrap();
+        assert!(matches!(
+            Parser::with_max_depth(tokens(), 3).parse(),
+            Err(LqlError::RecursionLimitExceeded { max_depth: 3 })
+        ));
+        assert!(Parser::with_max_depth(tokens(), 4).parse().is_ok());
+    }
+
+    #[test]
+    fn binary_chains_beyond_max_depth_return_recursion_limit() {
+        for op in ["or", "and", "+", "-", "*", "/", "%"] {
+            let chain = (0..500)
+                .map(|_| "1")
+                .collect::<Vec<_>>()
+                .join(&format!(" {op} "));
+            let input = format!("from events | where {chain}");
+            let tokens = Lexer::new(&input).tokenize().unwrap();
+            match Parser::new(tokens).parse() {
+                Err(LqlError::RecursionLimitExceeded { max_depth }) => {
+                    assert_eq!(max_depth, DEFAULT_MAX_DEPTH, "operator '{op}'");
+                }
+                Ok(_) => panic!("long '{op}' chain unexpectedly parsed"),
+                Err(other) => panic!("unexpected error for '{op}': {other}"),
+            }
+
+            let small_chain = (0..5)
+                .map(|_| "1")
+                .collect::<Vec<_>>()
+                .join(&format!(" {op} "));
+            let small_input = format!("from events | where {small_chain}");
+            let small_tokens = || Lexer::new(&small_input).tokenize().unwrap();
+            assert!(matches!(
+                Parser::with_max_depth(small_tokens(), 4).parse(),
+                Err(LqlError::RecursionLimitExceeded { max_depth: 4 })
+            ));
+            assert!(Parser::with_max_depth(small_tokens(), 5).parse().is_ok());
+        }
+    }
+
+    #[test]
+    fn pipeline_stage_limit_rejects_excess_stages() {
+        let mut input = String::from("from events");
+        for _ in 0..DEFAULT_MAX_STAGES {
+            input.push_str(" | limit 1");
+        }
+        let tokens = Lexer::new(&input).tokenize().unwrap();
+        let err = Parser::new(tokens).parse().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LqlError::RecursionLimitExceeded {
+                    max_depth: DEFAULT_MAX_STAGES
+                }
+            ),
+            "unexpected error: {err}"
+        );
+
+        let exact_input = format!("from events{}", " | limit 1".repeat(DEFAULT_MAX_STAGES - 1));
+        let exact_tokens = Lexer::new(&exact_input).tokenize().unwrap();
+        assert_eq!(
+            Parser::new(exact_tokens).parse().unwrap().statements.len(),
+            DEFAULT_MAX_STAGES
+        );
+
+        let custom_tokens = Lexer::new("from events | limit 1 | limit 1")
+            .tokenize()
+            .unwrap();
+        assert!(Parser::new(custom_tokens)
+            .with_max_stages(2)
+            .parse()
+            .is_err());
     }
 
     #[test]

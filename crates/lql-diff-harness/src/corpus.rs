@@ -46,7 +46,31 @@ pub struct LozaEventRow {
     pub request_id: Option<String>,
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
+    #[serde(default)]
+    pub error_type: Option<String>,
+    #[serde(default)]
+    pub error_stack: Option<String>,
     pub raw: Value,
+}
+
+impl LozaEventRow {
+    pub fn effective_error_type(&self) -> Option<&str> {
+        self.error_type.as_deref().or_else(|| {
+            self.raw
+                .get("error")
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str)
+        })
+    }
+
+    pub fn effective_error_stack(&self) -> Option<&str> {
+        self.error_stack.as_deref().or_else(|| {
+            self.raw
+                .get("error")
+                .and_then(|e| e.get("stack"))
+                .and_then(Value::as_str)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

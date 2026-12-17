@@ -2,12 +2,18 @@ pub mod clickhouse;
 pub mod duckdb;
 
 use crate::ast::{AggFunction, BinOp, Expr, Literal, UnaryOp};
-use crate::error::{Diagnostic, DiagnosticBundle, Span};
+use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
 use crate::escape::{quote_identifier, quote_string_literal};
 use crate::functions::{is_builtin_function, validate_function_arity};
 use crate::ir::{RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline, ValueType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+/// Defensive ceiling on the length of a `RelationNode` chain rendered to SQL.
+const MAX_RENDER_RELATION_DEPTH: usize = 512;
+
+/// Defensive ceiling on expression nesting depth during SQL rendering.
+const MAX_RENDER_EXPR_DEPTH: usize = crate::parser::DEFAULT_MAX_DEPTH + 32;
 
 /// Target database dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,244 +163,284 @@ impl SqlFragment {
 }
 
 fn render_relation(
-    node: &RelationNode,
+    root: &RelationNode,
     ctx: &mut RenderContext,
 ) -> Result<SqlFragment, DiagnosticBundle> {
-    match node {
-        RelationNode::Scan {
-            source,
-            columns,
-            physical_columns,
-            filtered: _,
-        } => {
-            let table = quote_identifier(source, ctx.target);
-            if columns.is_empty() {
-                return Ok(SqlFragment::literal(format!("SELECT 1 FROM {}", table)));
+    let mut chain = Vec::new();
+    let mut current = root;
+    loop {
+        if chain.len() >= MAX_RENDER_RELATION_DEPTH {
+            return Err(LqlError::RecursionLimitExceeded {
+                max_depth: MAX_RENDER_RELATION_DEPTH,
             }
-            let values = columns
-                .iter()
-                .map(|column| {
-                    let mapping = physical_columns
-                        .iter()
-                        .find(|mapping| mapping.logical == column.name);
-                    let mut item = match mapping {
-                        Some(mapping) if mapping.storage == "raw" => {
-                            let expression = mapping.expression.as_deref().ok_or_else(|| {
-                                DiagnosticBundle::one(Diagnostic::error(
-                                    "LQL202",
-                                    format!(
-                                        "raw mapping for column '{}' is missing a schema expression",
-                                        column.name
-                                    ),
-                                    Some(Span::empty(0)),
-                                ))
-                            })?;
-                            if ctx.target == Target::DuckDB {
-                                let raw_col = quote_identifier(&mapping.physical, ctx.target);
-                                SqlFragment::literal(format!(
-                                    "CASE WHEN json_valid({table}.{raw_col}) THEN {expression} END"
-                                ))
-                            } else {
-                                SqlFragment::literal(expression)
-                            }
-                        }
-                        Some(mapping) => SqlFragment::literal(format!(
-                            "{}.{}",
-                            table,
-                            quote_identifier(&mapping.physical, ctx.target)
-                        )),
-                        None => SqlFragment::literal(format!(
-                            "{}.{}",
-                            table,
-                            quote_identifier(&column.name, ctx.target)
-                        )),
-                    };
-                    item.push_str(" AS ");
-                    item.push_str(&quote_identifier(&column.name, ctx.target));
-                    Ok(item)
-                })
-                .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
-            let mut sql = SqlFragment::literal("SELECT ");
-            sql.push_joined(&values, ", ");
-            sql.push_str(" FROM ");
-            sql.push_str(&table);
-            Ok(sql)
+            .bundle());
         }
-        RelationNode::Filter {
-            input, predicate, ..
-        } => {
-            let inner = render_relation(input, ctx)?;
-            let predicate_sql = render_expr(predicate, ctx, "q", input.columns())?;
-            let mut sql = SqlFragment::literal("SELECT * FROM (");
-            sql.push_fragment(inner);
-            sql.push_str(") AS q WHERE ");
-            sql.push_fragment(predicate_sql);
-            Ok(sql)
-        }
-        RelationNode::Extend {
-            input,
-            name,
-            expr,
-            columns,
-        } => {
-            let inner = render_relation(input, ctx)?;
-            let input_columns = input.columns();
-            let is_wildcard_projection = input.preserves_wildcard_output();
-            if is_wildcard_projection && !input_columns.iter().any(|column| column.name == *name) {
-                let expr_sql = render_expr(expr, ctx, "q", input_columns)?;
-                let mut sql = SqlFragment::literal("SELECT q.*, ");
-                sql.push_fragment(expr_sql);
-                sql.push_str(" AS ");
-                sql.push_str(&quote_identifier(name, ctx.target));
-                sql.push_str(" FROM (");
-                sql.push_fragment(inner);
-                sql.push_str(") AS q");
-                return Ok(sql);
-            }
-            let values = columns
-                .iter()
-                .map(|column| {
-                    let mut item = if column.name == *name {
-                        render_expr(expr, ctx, "q", input_columns)?
-                    } else {
-                        SqlFragment::literal(format!(
-                            "q.{}",
-                            quote_identifier(&column.name, ctx.target)
-                        ))
-                    };
-                    item.push_str(" AS ");
-                    item.push_str(&quote_identifier(&column.name, ctx.target));
-                    Ok(item)
-                })
-                .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
-            let mut sql = SqlFragment::literal("SELECT ");
-            sql.push_joined(&values, ", ");
-            sql.push_str(" FROM (");
-            sql.push_fragment(inner);
-            sql.push_str(") AS q");
-            Ok(sql)
-        }
-        RelationNode::Project {
-            input,
-            expressions,
-            columns,
-        } => {
-            let input_columns = input.columns();
-            let inner = render_relation(input, ctx)?;
-            let values = render_projection_values(expressions, input_columns, columns, ctx)?;
-            let mut sql = SqlFragment::literal("SELECT ");
-            sql.push_joined(&values, ", ");
-            sql.push_str(" FROM (");
-            sql.push_fragment(inner);
-            sql.push_str(") AS q");
-            Ok(sql)
-        }
-        RelationNode::Distinct {
-            input,
-            expressions,
-            columns,
-        } => {
-            let input_columns = input.columns();
-            let inner = render_relation(input, ctx)?;
-            let values = render_projection_values(expressions, input_columns, columns, ctx)?;
-            let mut sql = SqlFragment::literal("SELECT DISTINCT ");
-            sql.push_joined(&values, ", ");
-            sql.push_str(" FROM (");
-            sql.push_fragment(inner);
-            sql.push_str(") AS q");
-            Ok(sql)
-        }
-        RelationNode::Aggregate {
-            input,
-            aggregations,
-            groups,
-            columns,
-        } => render_aggregate_relation(input, aggregations, groups, columns, ctx),
-        RelationNode::Sort { input, keys, .. } => {
-            let inner = render_relation(input, ctx)?;
-            let input_columns = input.columns();
-            let values = keys
-                .iter()
-                .map(|(expr, order, nulls)| {
-                    let mut item = render_expr(expr, ctx, "q", input_columns)?;
-                    item.push_str(&format!(" {} {}", order, nulls));
-                    Ok(item)
-                })
-                .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
-            let mut sql = SqlFragment::literal("SELECT * FROM (");
-            sql.push_fragment(inner);
-            sql.push_str(") AS q ORDER BY ");
-            sql.push_joined(&values, ", ");
-            Ok(sql)
-        }
-        RelationNode::Limit { input, count, .. } => {
-            let inner = render_relation(input, ctx)?;
-            let placeholder = bind(ctx, ValueType::Int, json!(*count));
-            let mut sql = SqlFragment::literal("SELECT * FROM (");
-            sql.push_fragment(inner);
-            sql.push_str(") AS q LIMIT ");
-            sql.push_fragment(placeholder);
-            Ok(sql)
-        }
-        RelationNode::Offset { input, count, .. } => {
-            let inner = render_relation(input, ctx)?;
-            let placeholder = bind(ctx, ValueType::Int, json!(*count));
-            let mut sql = SqlFragment::literal("SELECT * FROM (");
-            sql.push_fragment(inner);
-            sql.push_str(") AS q OFFSET ");
-            sql.push_fragment(placeholder);
-            Ok(sql)
-        }
-        RelationNode::TimeSeries {
-            input, interval, ..
-        } => {
-            let inner = render_relation(input, ctx)?;
-            let duration = render_duration(interval, ctx);
-            let ts_col = quote_identifier("timestamp", ctx.target);
-            let count_col = quote_identifier("count", ctx.target);
-            match ctx.target {
-                Target::DuckDB => {
-                    let mut sql = SqlFragment::literal("SELECT time_bucket(");
-                    sql.push_fragment(duration);
-                    sql.push_str(&format!(
-                        ", q.{ts_col}) AS {ts_col}, COUNT(*) AS {count_col} FROM ("
-                    ));
-                    sql.push_fragment(inner);
-                    sql.push_str(") AS q GROUP BY 1");
-                    Ok(sql)
-                }
-                Target::ClickHouse => {
-                    let mut sql = SqlFragment::literal(format!(
-                        "SELECT b.{ts_col} AS {ts_col}, COUNT(*) AS {count_col} FROM (SELECT toStartOfInterval(q.{ts_col}, "
-                    ));
-                    sql.push_fragment(duration);
-                    sql.push_str(&format!(") AS {ts_col} FROM ("));
-                    sql.push_fragment(inner);
-                    sql.push_str(&format!(") AS q) AS b GROUP BY b.{ts_col}"));
-                    Ok(sql)
-                }
-                Target::PostgreSQL => {
-                    let mut sql = SqlFragment::literal("SELECT date_bin(");
-                    sql.push_fragment(duration);
-                    sql.push_str(&format!(
-                        ", q.{ts_col}, TIMESTAMP 'epoch') AS {ts_col}, COUNT(*) AS {count_col} FROM ("
-                    ));
-                    sql.push_fragment(inner);
-                    sql.push_str(") AS q GROUP BY 1");
-                    Ok(sql)
-                }
+        chain.push(current);
+        match current {
+            RelationNode::Scan { .. } => break,
+            RelationNode::Filter { input, .. }
+            | RelationNode::Extend { input, .. }
+            | RelationNode::Project { input, .. }
+            | RelationNode::Aggregate { input, .. }
+            | RelationNode::Distinct { input, .. }
+            | RelationNode::Sort { input, .. }
+            | RelationNode::Limit { input, .. }
+            | RelationNode::Offset { input, .. }
+            | RelationNode::TimeSeries { input, .. } => {
+                current = input;
             }
         }
     }
+
+    let mut inner = SqlFragment::new();
+    for node in chain.into_iter().rev() {
+        inner = match node {
+            RelationNode::Scan {
+                source,
+                columns,
+                physical_columns,
+                filtered: _,
+            } => {
+                let table = quote_identifier(source, ctx.target);
+                if columns.is_empty() {
+                    SqlFragment::literal(format!("SELECT 1 FROM {}", table))
+                } else {
+                    let values = columns
+                        .iter()
+                        .map(|column| {
+                            let mapping = physical_columns
+                                .iter()
+                                .find(|mapping| mapping.logical == column.name);
+                            let mut item = match mapping {
+                                Some(mapping) if mapping.storage == "raw" => {
+                                    let expression =
+                                        mapping.expression.as_deref().ok_or_else(|| {
+                                            DiagnosticBundle::one(Diagnostic::error(
+                                                "LQL202",
+                                                format!(
+                                                    "raw mapping for column '{}' is missing a schema expression",
+                                                    column.name
+                                                ),
+                                                Some(Span::empty(0)),
+                                            ))
+                                        })?;
+                                    if ctx.target == Target::DuckDB {
+                                        let raw_col =
+                                            quote_identifier(&mapping.physical, ctx.target);
+                                        SqlFragment::literal(format!(
+                                            "CASE WHEN json_valid({table}.{raw_col}) THEN {expression} END"
+                                        ))
+                                    } else {
+                                        SqlFragment::literal(expression)
+                                    }
+                                }
+                                Some(mapping) => SqlFragment::literal(format!(
+                                    "{}.{}",
+                                    table,
+                                    quote_identifier(&mapping.physical, ctx.target)
+                                )),
+                                None => SqlFragment::literal(format!(
+                                    "{}.{}",
+                                    table,
+                                    quote_identifier(&column.name, ctx.target)
+                                )),
+                            };
+                            item.push_str(" AS ");
+                            item.push_str(&quote_identifier(&column.name, ctx.target));
+                            Ok(item)
+                        })
+                        .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
+                    let mut sql = SqlFragment::literal("SELECT ");
+                    sql.push_joined(&values, ", ");
+                    sql.push_str(" FROM ");
+                    sql.push_str(&table);
+                    sql
+                }
+            }
+            RelationNode::Filter {
+                input, predicate, ..
+            } => {
+                let predicate_sql = render_expr(predicate, ctx, "q", input.columns())?;
+                let mut sql = SqlFragment::literal("SELECT * FROM (");
+                sql.push_fragment(inner);
+                sql.push_str(") AS q WHERE ");
+                sql.push_fragment(predicate_sql);
+                sql
+            }
+            RelationNode::Extend {
+                input,
+                name,
+                expr,
+                columns,
+            } => {
+                let input_columns = input.columns();
+                let is_wildcard_projection = input.preserves_wildcard_output();
+                if is_wildcard_projection
+                    && !input_columns.iter().any(|column| column.name == *name)
+                {
+                    let expr_sql = render_expr(expr, ctx, "q", input_columns)?;
+                    let mut sql = SqlFragment::literal("SELECT q.*, ");
+                    sql.push_fragment(expr_sql);
+                    sql.push_str(" AS ");
+                    sql.push_str(&quote_identifier(name, ctx.target));
+                    sql.push_str(" FROM (");
+                    sql.push_fragment(inner);
+                    sql.push_str(") AS q");
+                    sql
+                } else {
+                    let values = columns
+                        .iter()
+                        .map(|column| {
+                            let mut item = if column.name == *name {
+                                render_expr(expr, ctx, "q", input_columns)?
+                            } else {
+                                SqlFragment::literal(format!(
+                                    "q.{}",
+                                    quote_identifier(&column.name, ctx.target)
+                                ))
+                            };
+                            item.push_str(" AS ");
+                            item.push_str(&quote_identifier(&column.name, ctx.target));
+                            Ok(item)
+                        })
+                        .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
+                    let mut sql = SqlFragment::literal("SELECT ");
+                    sql.push_joined(&values, ", ");
+                    sql.push_str(" FROM (");
+                    sql.push_fragment(inner);
+                    sql.push_str(") AS q");
+                    sql
+                }
+            }
+            RelationNode::Project {
+                input,
+                expressions,
+                columns,
+            } => {
+                let values = render_projection_values(expressions, input.columns(), columns, ctx)?;
+                let mut sql = SqlFragment::literal("SELECT ");
+                sql.push_joined(&values, ", ");
+                sql.push_str(" FROM (");
+                sql.push_fragment(inner);
+                sql.push_str(") AS q");
+                sql
+            }
+            RelationNode::Distinct {
+                input,
+                expressions,
+                columns,
+            } => {
+                let values = render_projection_values(expressions, input.columns(), columns, ctx)?;
+                let mut sql = SqlFragment::literal("SELECT DISTINCT ");
+                sql.push_joined(&values, ", ");
+                sql.push_str(" FROM (");
+                sql.push_fragment(inner);
+                sql.push_str(") AS q");
+                sql
+            }
+            RelationNode::Aggregate {
+                input,
+                aggregations,
+                groups,
+                columns,
+            } => render_aggregate_relation(
+                inner,
+                input.columns(),
+                aggregations,
+                groups,
+                columns,
+                ctx,
+            )?,
+            RelationNode::Sort { input, keys, .. } => {
+                let input_columns = input.columns();
+                let values = keys
+                    .iter()
+                    .map(|(expr, order, nulls)| {
+                        let mut item = render_expr(expr, ctx, "q", input_columns)?;
+                        item.push_str(&format!(" {} {}", order, nulls));
+                        Ok(item)
+                    })
+                    .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
+                let mut sql = SqlFragment::literal("SELECT * FROM (");
+                sql.push_fragment(inner);
+                sql.push_str(") AS q ORDER BY ");
+                sql.push_joined(&values, ", ");
+                sql
+            }
+            RelationNode::Limit { count, .. } => {
+                let placeholder = bind(ctx, ValueType::Int, json!(*count));
+                let mut sql = SqlFragment::literal("SELECT * FROM (");
+                sql.push_fragment(inner);
+                sql.push_str(") AS q LIMIT ");
+                sql.push_fragment(placeholder);
+                sql
+            }
+            RelationNode::Offset { count, .. } => {
+                let placeholder = bind(ctx, ValueType::Int, json!(*count));
+                let mut sql = SqlFragment::literal("SELECT * FROM (");
+                sql.push_fragment(inner);
+                sql.push_str(") AS q OFFSET ");
+                sql.push_fragment(placeholder);
+                sql
+            }
+            RelationNode::TimeSeries { interval, .. } => {
+                let duration = render_duration(interval, ctx)?;
+                let ts_col = quote_identifier("timestamp", ctx.target);
+                let count_col = quote_identifier("count", ctx.target);
+                match ctx.target {
+                    Target::DuckDB => {
+                        let mut sql = SqlFragment::literal("SELECT time_bucket(");
+                        sql.push_fragment(duration);
+                        sql.push_str(&format!(
+                            ", q.{ts_col}) AS {ts_col}, COUNT(*) AS {count_col} FROM ("
+                        ));
+                        sql.push_fragment(inner);
+                        sql.push_str(") AS q GROUP BY 1");
+                        sql
+                    }
+                    Target::ClickHouse => {
+                        let mut sql = SqlFragment::literal(format!(
+                            "SELECT b.{ts_col} AS {ts_col}, COUNT(*) AS {count_col} FROM (SELECT toStartOfInterval(q.{ts_col}, "
+                        ));
+                        sql.push_fragment(duration);
+                        sql.push_str(&format!(") AS {ts_col} FROM ("));
+                        sql.push_fragment(inner);
+                        sql.push_str(&format!(") AS q) AS b GROUP BY b.{ts_col}"));
+                        sql
+                    }
+                    Target::PostgreSQL => {
+                        let mut sql = SqlFragment::literal("SELECT date_bin(");
+                        sql.push_fragment(duration);
+                        sql.push_str(&format!(
+                            ", q.{ts_col}, TIMESTAMP 'epoch') AS {ts_col}, COUNT(*) AS {count_col} FROM ("
+                        ));
+                        sql.push_fragment(inner);
+                        sql.push_str(") AS q GROUP BY 1");
+                        sql
+                    }
+                }
+            }
+        };
+    }
+    Ok(inner)
 }
 
-fn percentile_fraction(func: &AggFunction) -> Option<f64> {
+fn percentile_fraction(func: &AggFunction) -> Result<Option<f64>, DiagnosticBundle> {
     match func {
-        AggFunction::P50 => Some(0.5),
-        AggFunction::P95 => Some(0.95),
-        AggFunction::P99 => Some(0.99),
-        AggFunction::Percentile(p) => Some(*p / 100.0),
-        _ => None,
+        AggFunction::P50 => Ok(Some(0.5)),
+        AggFunction::P95 => Ok(Some(0.95)),
+        AggFunction::P99 => Ok(Some(0.99)),
+        AggFunction::Percentile(p) => {
+            if !p.is_finite() || !(0.0..=100.0).contains(p) {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL201",
+                    "percentile() must be a finite number between 0 and 100",
+                    Some(Span::empty(0)),
+                )));
+            }
+            Ok(Some(*p / 100.0))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -410,7 +456,8 @@ enum AggPlan {
 }
 
 fn render_aggregate_relation(
-    input: &RelationNode,
+    inner: SqlFragment,
+    input_columns: &[TypedColumn],
     aggregations: &[TypedAggregation],
     groups: &[TypedExpr],
     columns: &[TypedColumn],
@@ -421,7 +468,7 @@ fn render_aggregate_relation(
     let mut plans = Vec::with_capacity(aggregations.len());
 
     for (idx, agg) in aggregations.iter().enumerate() {
-        if let Some(pct) = percentile_fraction(&agg.function) {
+        if let Some(pct) = percentile_fraction(&agg.function)? {
             if let Some(arg) = &agg.arg {
                 if let Some((batch_index, batch)) = percentile_batches
                     .iter_mut()
@@ -480,8 +527,6 @@ fn render_aggregate_relation(
     let has_pg_last = !pg_last_args.is_empty();
     let needs_outer = has_batched_percentiles || has_pg_last;
 
-    let inner = render_relation(input, ctx)?;
-    let input_columns = input.columns();
     let group_exprs = groups
         .iter()
         .map(|expr| render_expr(expr, ctx, "q", input_columns))
@@ -707,7 +752,7 @@ fn render_aggregate_expr(
             }
         },
         (func, Some(value)) => {
-            let pct = percentile_fraction(func).unwrap_or(0.5);
+            let pct = percentile_fraction(func)?.unwrap_or(0.5);
             let placeholder = bind(ctx, ValueType::Float, json!(pct));
             match ctx.target {
                 Target::DuckDB => {
@@ -824,15 +869,52 @@ fn render_expr(
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<SqlFragment, DiagnosticBundle> {
-    match &expr.expr {
-        Expr::Alias { expr, .. } => render_expr(&typed_child(expr), ctx, alias, input_columns),
+    render_expr_with_depth(
+        &expr.expr,
+        &expr.field_type,
+        expr.span,
+        ctx,
+        alias,
+        input_columns,
+        0,
+    )
+}
+
+fn render_expr_with_depth(
+    expr: &Expr,
+    field_type: &ValueType,
+    span: Span,
+    ctx: &mut RenderContext,
+    alias: &str,
+    input_columns: &[TypedColumn],
+    depth: usize,
+) -> Result<SqlFragment, DiagnosticBundle> {
+    if depth > MAX_RENDER_EXPR_DEPTH {
+        return Err(LqlError::RecursionLimitExceeded {
+            max_depth: MAX_RENDER_EXPR_DEPTH,
+        }
+        .bundle());
+    }
+    let next_depth = depth + 1;
+    let unknown = ValueType::Unknown;
+    let empty_span = Span::empty(0);
+    match expr {
+        Expr::Alias { expr, .. } => render_expr_with_depth(
+            expr,
+            &unknown,
+            empty_span,
+            ctx,
+            alias,
+            input_columns,
+            next_depth,
+        ),
         Expr::Column(name) => {
             if name == "*" {
                 Ok(SqlFragment::literal("*"))
             } else if name.starts_with("attrs.")
                 && !input_columns.iter().any(|column| column.name == *name)
             {
-                render_attrs_column(name, alias, ctx.target, expr.span).map(SqlFragment::literal)
+                render_attrs_column(name, alias, ctx.target, span).map(SqlFragment::literal)
             } else {
                 Ok(SqlFragment::literal(format!(
                     "{}.{}",
@@ -844,12 +926,20 @@ fn render_expr(
         Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
             "LQL103",
             format!("missing parameter '${name}'"),
-            Some(expr.span),
+            Some(span),
         ))),
-        Expr::Literal(lit) => Ok(render_literal(lit, &expr.field_type, ctx)),
+        Expr::Literal(lit) => render_literal(lit, field_type, ctx),
         Expr::Wildcard => Ok(SqlFragment::literal("*")),
         Expr::UnaryOp { op, expr: inner } => {
-            let value = render_expr(&typed_child(inner), ctx, alias, input_columns)?;
+            let value = render_expr_with_depth(
+                inner,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             Ok(match op {
                 UnaryOp::Not => SqlFragment::wrap("NOT (", value, ")"),
                 UnaryOp::Neg => SqlFragment::wrap("-(", value, ")"),
@@ -858,7 +948,15 @@ fn render_expr(
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
                 let value = if is_null_expr(left) { right } else { left };
-                let rendered = render_expr(&typed_child(value), ctx, alias, input_columns)?;
+                let rendered = render_expr_with_depth(
+                    value,
+                    &unknown,
+                    empty_span,
+                    ctx,
+                    alias,
+                    input_columns,
+                    next_depth,
+                )?;
                 let suffix = if matches!(op, BinOp::Neq) {
                     " IS NOT NULL)"
                 } else {
@@ -866,8 +964,24 @@ fn render_expr(
                 };
                 return Ok(SqlFragment::wrap("(", rendered, suffix));
             }
-            let left_value = render_expr(&typed_child(left), ctx, alias, input_columns)?;
-            let right_value = render_expr(&typed_child(right), ctx, alias, input_columns)?;
+            let left_value = render_expr_with_depth(
+                left,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
+            let right_value = render_expr_with_depth(
+                right,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             let rendered = match op {
                 BinOp::Contains | BinOp::Has => match ctx.target {
                     Target::DuckDB => {
@@ -997,10 +1111,28 @@ fn render_expr(
             negated,
         } => {
             let has_null_literal = values.iter().any(is_null_expr);
-            let mut out = render_expr(&typed_child(value), ctx, alias, input_columns)?;
+            let mut out = render_expr_with_depth(
+                value,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             let rendered_values = values
                 .iter()
-                .map(|v| render_expr(&typed_child(v), ctx, alias, input_columns))
+                .map(|v| {
+                    render_expr_with_depth(
+                        v,
+                        &unknown,
+                        empty_span,
+                        ctx,
+                        alias,
+                        input_columns,
+                        next_depth,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             out.push_str(if *negated { " NOT IN (" } else { " IN (" });
             out.push_joined(&rendered_values, ", ");
@@ -1019,9 +1151,33 @@ fn render_expr(
             high,
             negated,
         } => {
-            let value = render_expr(&typed_child(value), ctx, alias, input_columns)?;
-            let low = render_expr(&typed_child(low), ctx, alias, input_columns)?;
-            let high = render_expr(&typed_child(high), ctx, alias, input_columns)?;
+            let value = render_expr_with_depth(
+                value,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
+            let low = render_expr_with_depth(
+                low,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
+            let high = render_expr_with_depth(
+                high,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             let mut out = SqlFragment::literal("(");
             out.push_fragment(value);
             out.push_str(if *negated {
@@ -1041,19 +1197,29 @@ fn render_expr(
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL101",
                     format!("unknown function '{}'", name),
-                    Some(expr.span),
+                    Some(span),
                 )));
             }
             if let Err(error) = validate_function_arity(&lower, args) {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL104",
                     error.to_string(),
-                    Some(expr.span),
+                    Some(span),
                 )));
             }
             let values = args
                 .iter()
-                .map(|a| render_expr(&typed_child(a), ctx, alias, input_columns))
+                .map(|a| {
+                    render_expr_with_depth(
+                        a,
+                        &unknown,
+                        empty_span,
+                        ctx,
+                        alias,
+                        input_columns,
+                        next_depth,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut vals = values.into_iter();
             let mut next_arg = || vals.next().unwrap_or_default();
@@ -1241,7 +1407,7 @@ fn render_expr(
                     return Err(DiagnosticBundle::one(Diagnostic::error(
                         "LQL101",
                         format!("function '{}' cannot be rendered for this target", name),
-                        Some(expr.span),
+                        Some(span),
                     )));
                 }
             })
@@ -1353,42 +1519,36 @@ fn render_projection_values(
     Ok(values)
 }
 
-fn typed_child(expr: &Expr) -> TypedExpr {
-    TypedExpr {
-        expr: expr.clone(),
-        field_type: match expr {
-            Expr::Literal(Literal::String(_)) => ValueType::String,
-            Expr::Literal(Literal::Timestamp(_)) => ValueType::Timestamp,
-            Expr::Literal(Literal::Dynamic(_)) => ValueType::Dynamic,
-            Expr::Literal(Literal::Integer(_)) => ValueType::Int,
-            Expr::Literal(Literal::Float(_)) => ValueType::Float,
-            Expr::Literal(Literal::Bool(_)) => ValueType::Bool,
-            Expr::Literal(Literal::Duration(_)) => ValueType::Duration,
-            Expr::Literal(Literal::Null) => ValueType::Unknown,
-            _ => ValueType::Unknown,
-        },
-        nullable: true,
-        symbol: None,
-        span: Span::empty(0),
-    }
-}
-fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> SqlFragment {
+fn render_literal(
+    lit: &Literal,
+    ty: &ValueType,
+    ctx: &mut RenderContext,
+) -> Result<SqlFragment, DiagnosticBundle> {
     if let Literal::Duration(duration) = lit {
         return render_duration(duration, ctx);
     }
     if matches!(lit, Literal::Null) {
-        return SqlFragment::literal("NULL");
+        return Ok(SqlFragment::literal("NULL"));
     }
     let (value, inferred) = match lit {
         Literal::String(s) => (json!(s), ValueType::String),
         Literal::Timestamp(s) => (json!(s), ValueType::Timestamp),
         Literal::Dynamic(value) => (value.clone(), ValueType::Dynamic),
         Literal::Integer(n) => (json!(n), ValueType::Int),
-        Literal::Float(n) => (json!(n), ValueType::Float),
+        Literal::Float(n) => {
+            if !n.is_finite() {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL200",
+                    format!("float literal '{n}' must be finite"),
+                    Some(Span::empty(0)),
+                )));
+            }
+            (json!(n), ValueType::Float)
+        }
         Literal::Bool(b) => (json!(b), ValueType::Bool),
         Literal::Null | Literal::Duration(_) => unreachable!("null and duration handled above"),
     };
-    bind(
+    Ok(bind(
         ctx,
         if *ty == ValueType::Unknown {
             inferred
@@ -1396,12 +1556,25 @@ fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> Sql
             ty.clone()
         },
         value,
-    )
+    ))
 }
 
-fn render_duration(duration: &crate::ast::Duration, ctx: &mut RenderContext) -> SqlFragment {
+fn render_duration(
+    duration: &crate::ast::Duration,
+    ctx: &mut RenderContext,
+) -> Result<SqlFragment, DiagnosticBundle> {
+    if duration.value > i64::MAX as u64 {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL104",
+            format!(
+                "duration value {} exceeds maximum supported 64-bit signed integer",
+                duration.value
+            ),
+            Some(Span::empty(0)),
+        )));
+    }
     let placeholder = bind(ctx, ValueType::Duration, json!(duration.value));
-    match ctx.target {
+    Ok(match ctx.target {
         Target::DuckDB | Target::PostgreSQL => {
             let unit = match duration.unit {
                 crate::ast::DurationUnit::Milliseconds => "millisecond",
@@ -1424,7 +1597,7 @@ fn render_duration(duration: &crate::ast::Duration, ctx: &mut RenderContext) -> 
             };
             SqlFragment::wrap(&format!("{function}("), placeholder, ")")
         }
-    }
+    })
 }
 
 fn bind(ctx: &mut RenderContext, ty: ValueType, value: Value) -> SqlFragment {
@@ -1505,6 +1678,7 @@ pub fn compile_with_policy(
         target,
         policy,
         language_version: "0.1".to_string(),
+        offset: None,
     };
     let typed =
         crate::ir::analyze(pipeline, &options).map_err(|d| crate::error::LqlError::Compile {
@@ -1517,6 +1691,73 @@ pub fn compile_with_policy(
         span: d.diagnostics.first().and_then(|d| d.primary_span),
     })?;
     Ok(inline_parameters(&plan))
+}
+
+/// Locate the first occurrence of `marker` outside single-quoted, double-quoted,
+/// and backtick-quoted SQL regions. Doubled quotes (`''`, `""`, `` `` ``) are
+/// respected in all dialects, and backslash escapes (`\'`, `\\`, etc.) are
+/// respected inside single-quoted literals for ClickHouse.
+fn find_unquoted_marker(sql: &str, marker: &str, target: Target) -> Option<usize> {
+    if marker.is_empty() {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if target == Target::ClickHouse && bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                            i += ch_len;
+                        }
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                if sql[i..].starts_with(marker) {
+                    let boundary_ok = target != Target::PostgreSQL
+                        || bytes
+                            .get(i + marker.len())
+                            .is_none_or(|b| !b.is_ascii_digit());
+                    if boundary_ok {
+                        return Some(i);
+                    }
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+    }
+    None
 }
 
 /// Substitute bind placeholders with their inlined, dialect-escaped values in
@@ -1532,6 +1773,10 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
                 // renderer's own string-literal rules.
                 quote_string_literal(s, target)
             }
+            Value::Object(_) | Value::Array(_) => {
+                let serialized = parameter.value.to_string();
+                quote_string_literal(&serialized, target)
+            }
             Value::Null => "NULL".to_string(),
             other => other.to_string(),
         }
@@ -1541,9 +1786,10 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
     let mut rest = plan.sql.as_str();
 
     for (index, parameter) in plan.parameters.iter().enumerate() {
-        // Each marker is located exactly once, in the original SQL. The inlined
-        // value is appended to `sql` and never becomes search input again, so a
-        // value containing a later marker token cannot consume that binding.
+        // Each marker is located exactly once, outside quoted SQL regions, in
+        // the original SQL. The inlined value is appended to `sql` and never
+        // becomes search input again, so a value containing a later marker
+        // token cannot consume that binding.
         let marker = match plan.target {
             Target::DuckDB => "?".to_string(),
             Target::ClickHouse => format!(
@@ -1553,7 +1799,7 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
             ),
             Target::PostgreSQL => format!("${}", index + 1),
         };
-        let Some(start) = rest.find(&marker) else {
+        let Some(start) = find_unquoted_marker(rest, &marker, plan.target) else {
             // No matching placeholder remains; keep the rest of the SQL verbatim.
             break;
         };
@@ -1800,6 +2046,231 @@ mod tests {
                 .unwrap();
         let err = crate::ir::analyze(&after_project, &options).unwrap_err();
         assert_eq!(err.diagnostics[0].code, "LQL102");
+    }
+
+    #[test]
+    fn inline_parameters_skips_quoted_identifiers_and_literals() {
+        // DuckDB: double-quoted `?` identifier and single-quoted `'?'` literal.
+        let duckdb_plan = CompiledQuery {
+            target: Target::DuckDB,
+            sql: r#"SELECT q."?", 'it''s ?', q."a""?""b" FROM events WHERE q."?" = ?"#.to_string(),
+            parameters: vec![BoundValue {
+                logical_type: ValueType::String,
+                value: json!("value"),
+            }],
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+        };
+        assert_eq!(
+            inline_parameters(&duckdb_plan),
+            r#"SELECT q."?", 'it''s ?', q."a""?""b" FROM events WHERE q."?" = 'value'"#
+        );
+
+        // PostgreSQL: double-quoted `$1` identifier and `$10` boundary check.
+        let pg_plan = CompiledQuery {
+            target: Target::PostgreSQL,
+            sql: r#"SELECT q."$1", 'literal $1', $10 FROM events WHERE q."$1" = $1"#.to_string(),
+            parameters: vec![BoundValue {
+                logical_type: ValueType::String,
+                value: json!("val1"),
+            }],
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+        };
+        assert_eq!(
+            inline_parameters(&pg_plan),
+            r#"SELECT q."$1", 'literal $1', $10 FROM events WHERE q."$1" = 'val1'"#
+        );
+
+        // ClickHouse: backtick-quoted `{p0:String}`, doubled backticks, and
+        // backslash-escaped single quotes / trailing escaped backslashes.
+        let ch_plan = CompiledQuery {
+            target: Target::ClickHouse,
+            sql: concat!(
+                "SELECT q.`{p0:String}`, q.`a``{p0:String}``b`, ",
+                r"'it\'s {p0:String}', 'ends with \\', {p0:String}"
+            )
+            .to_string(),
+            parameters: vec![BoundValue {
+                logical_type: ValueType::String,
+                value: json!("resolved"),
+            }],
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+        };
+        assert_eq!(
+            inline_parameters(&ch_plan),
+            concat!(
+                "SELECT q.`{p0:String}`, q.`a``{p0:String}``b`, ",
+                r"'it\'s {p0:String}', 'ends with \\', 'resolved'"
+            )
+        );
+    }
+
+    #[test]
+    fn inline_parameters_quotes_dynamic_json_objects_and_arrays() {
+        for (target, placeholder, expected_obj, expected_arr) in [
+            (
+                Target::DuckDB,
+                "?, ?",
+                r#"'{"k":"it''s"}'"#,
+                r#"'[1,"a\\b"]'"#,
+            ),
+            (
+                Target::PostgreSQL,
+                "$1, $2",
+                r#"'{"k":"it''s"}'"#,
+                r#"'[1,"a\\b"]'"#,
+            ),
+            (
+                Target::ClickHouse,
+                "{p0:String}, {p1:String}",
+                r#"'{"k":"it\'s"}'"#,
+                r#"'[1,"a\\\\b"]'"#,
+            ),
+        ] {
+            let plan = CompiledQuery {
+                target,
+                sql: format!("SELECT {placeholder}"),
+                parameters: vec![
+                    BoundValue {
+                        logical_type: ValueType::Dynamic,
+                        value: json!({"k": "it's"}),
+                    },
+                    BoundValue {
+                        logical_type: ValueType::Dynamic,
+                        value: json!([1, "a\\b"]),
+                    },
+                ],
+                output_schema: Vec::new(),
+                language_version: "0.1".to_string(),
+            };
+            assert_eq!(
+                inline_parameters(&plan),
+                format!("SELECT {expected_obj}, {expected_arr}")
+            );
+        }
+    }
+
+    #[test]
+    fn render_rejects_programmatic_non_finite_float_and_overlong_duration() {
+        let base_scan = crate::ir::RelationNode::Scan {
+            source: "events".to_string(),
+            columns: vec![crate::ir::TypedColumn {
+                name: "duration_ms".to_string(),
+                field_type: ValueType::Float,
+                nullable: false,
+                origin: "events".to_string(),
+            }],
+            physical_columns: Vec::new(),
+            filtered: false,
+        };
+
+        for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+                let typed = crate::ir::TypedPipeline {
+                    root: crate::ir::RelationNode::Filter {
+                        input: Box::new(base_scan.clone()),
+                        predicate: crate::ir::TypedExpr {
+                            expr: Expr::BinaryOp {
+                                left: Box::new(Expr::Column("duration_ms".to_string())),
+                                op: BinOp::Gt,
+                                right: Box::new(Expr::Literal(Literal::Float(bad_float))),
+                            },
+                            field_type: ValueType::Bool,
+                            nullable: true,
+                            symbol: None,
+                            span: Span::empty(0),
+                        },
+                        columns: base_scan.columns().to_vec(),
+                    },
+                    output_schema: base_scan.columns().to_vec(),
+                    target,
+                    language_version: "0.1".to_string(),
+                };
+                let err =
+                    render(&typed, target).expect_err("non-finite float must fail during render");
+                assert!(err.to_string().contains("finite"), "{target:?}: {err}");
+            }
+        }
+
+        for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+            let typed_ts = crate::ir::TypedPipeline {
+                root: crate::ir::RelationNode::TimeSeries {
+                    input: Box::new(base_scan.clone()),
+                    interval: crate::ast::Duration {
+                        value: (i64::MAX as u64) + 1,
+                        unit: crate::ast::DurationUnit::Seconds,
+                    },
+                    columns: Vec::new(),
+                },
+                output_schema: Vec::new(),
+                target,
+                language_version: "0.1".to_string(),
+            };
+            let err =
+                render(&typed_ts, target).expect_err("duration > i64::MAX must fail during render");
+            assert_eq!(err.diagnostics[0].code, "LQL104");
+        }
+    }
+
+    #[test]
+    fn renderer_enforces_defensive_relation_and_expr_depth_ceilings() {
+        let mut root = RelationNode::Scan {
+            source: "events".to_string(),
+            columns: Vec::new(),
+            physical_columns: Vec::new(),
+            filtered: false,
+        };
+        for _ in 0..600 {
+            root = RelationNode::Limit {
+                input: Box::new(root),
+                count: 1,
+                columns: Vec::new(),
+            };
+        }
+        let deep_rel_pipeline = TypedPipeline {
+            root,
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+            target: Target::DuckDB,
+        };
+        let err = render(&deep_rel_pipeline, Target::DuckDB)
+            .expect_err("600-stage programmatic RelationNode must hit defensive ceiling");
+        assert_eq!(err.diagnostics[0].code, "LQL004");
+
+        let mut deep_expr = Expr::Literal(Literal::Bool(true));
+        for _ in 0..500 {
+            deep_expr = Expr::BinaryOp {
+                left: Box::new(deep_expr),
+                op: BinOp::Or,
+                right: Box::new(Expr::Literal(Literal::Bool(false))),
+            };
+        }
+        let deep_expr_pipeline = TypedPipeline {
+            root: RelationNode::Filter {
+                input: Box::new(RelationNode::Scan {
+                    source: "events".to_string(),
+                    columns: Vec::new(),
+                    physical_columns: Vec::new(),
+                    filtered: false,
+                }),
+                predicate: TypedExpr {
+                    expr: deep_expr,
+                    field_type: ValueType::Bool,
+                    nullable: false,
+                    symbol: None,
+                    span: Span::empty(0),
+                },
+                columns: Vec::new(),
+            },
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+            target: Target::DuckDB,
+        };
+        let err = render(&deep_expr_pipeline, Target::DuckDB)
+            .expect_err("500-deep programmatic Expr must hit renderer defensive ceiling");
+        assert_eq!(err.diagnostics[0].code, "LQL004");
     }
 
     #[test]

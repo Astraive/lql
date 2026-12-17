@@ -1,15 +1,24 @@
 # LOZA Query Language (LQL)
 
-LQL is a small, typed-by-validation, Kusto-inspired query language that compiles to DuckDB, ClickHouse, and PostgreSQL SQL. It is designed for LOZA wide-event data and can run as a Rust library, a native CLI, or a WASM module.
+LQL is a small, typed-by-validation, Kusto-inspired query language that compiles to DuckDB, ClickHouse, and PostgreSQL SQL in the Rust library and Collector-managed connections. It is designed for LOZA wide-event data and can run as a Rust library, a native CLI, or a WASM module.
 
 ## Current release
 
 - Crate: `lql`
 - Version: `0.5.1`
-- Targets: DuckDB, ClickHouse, and PostgreSQL
+- Library and Collector targets: DuckDB, ClickHouse, and PostgreSQL
+- Offline `lql` CLI targets: DuckDB (`compile`, default), ClickHouse (`compile-ch` or `compile --target clickhouse`), and PostgreSQL (`compile --target postgres`)
 - Inputs: pipeline queries beginning with `from`
 
 ## Quick start
+
+Example LQL query:
+
+```lql
+from events | where level = "error" | summarize count() by service | sort count desc | limit 10
+```
+
+Offline CLI commands (`compile` defaulting to DuckDB with optional `--target <duckdb|clickhouse|postgres>`, `compile-ch` for ClickHouse, `check` for validation):
 
 ```bash
 cargo run --bin lql -- compile 'from events | where level = "error" | summarize count() by service | sort count desc | limit 10'
@@ -28,20 +37,22 @@ let plan = render_query(query, Target::DuckDB)?;
 // Pass both to your driver so values are bound, never string-interpolated.
 ```
 
-The `compile_to_*` wrappers and `compile` use the permissive
-`QueryPolicy::default()` and are intended for trusted input. For untrusted
-queries, use `compile_with_policy` (or `render_query_with_options`) with an
-explicit `QueryPolicy` and scope so that source/field allowlists, sensitive
-fields, row/parameter limits, and scope filters are enforced before SQL is
-produced.
+For untrusted queries, always use `render_query_with_options` (with an explicit
+`QueryPolicy` and trusted `scope`) or `render_query` /
+`render_query_with_parameters`, and bind the returned `plan.parameters` through
+your database driver. This enforces source/field allowlists, sensitive fields,
+row/parameter limits, and scope filters while keeping all values parameterized.
+
 > [!WARNING]
-> The legacy `compile_to_duckdb`, `compile_to_clickhouse`, and `compile_to_postgres`
-> wrappers inline filter/literal values directly into the SQL string. They now
-> escape string literals per dialect (including ClickHouse backslash escaping)
-> and perform placeholder substitution in a single pass, but they remain
-> **trusted-tooling-only** helpers best suited to static queries. When any part
-> of a query comes from an untrusted source, use `render_query` /
-> `render_query_with_parameters` and bind the returned parameters through your
+> The legacy `compile_with_policy`, `compile_to_duckdb`, `compile_to_clickhouse`,
+> `compile_to_postgres`, and `compile` helpers inline filter/literal values
+> directly into the SQL string. While `compile_with_policy` enforces an explicit
+> `QueryPolicy` and scope (whereas `compile_to_*` and `compile` use the
+> permissive `QueryPolicy::default()`), all of these string-returning helpers
+> inline values and remain **trusted-tooling-only** helpers best suited to
+> static queries. When any part of a query comes from an untrusted source, use
+> `render_query_with_options` (or `render_query` /
+> `render_query_with_parameters`) and bind the returned parameters through your
 > database driver instead.
 
 ## Specifications
@@ -153,4 +164,4 @@ cargo test --all-features
 cargo run --bin lql -- --help
 ```
 
-The enhancement roadmap and acceptance criteria are in [`PLAN.md`](PLAN.md).
+The archived 0.1 design plan is preserved for historical context in [`PLAN.md`](PLAN.md).

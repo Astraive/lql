@@ -79,6 +79,7 @@ pub enum ArityManifest {
 pub enum ReturnTypeManifest {
     Fixed { value_type: String },
     Arg { index: usize },
+    CommonFrom { start_index: usize },
 }
 
 /// Canonical event field metadata derived from `schemas/loza-v1.json`.
@@ -228,6 +229,9 @@ pub fn language_manifest() -> LanguageManifest {
                     value_type: value_type_name(vt).to_string(),
                 },
                 ReturnType::Arg(index) => ReturnTypeManifest::Arg { index: *index },
+                ReturnType::CommonFrom(start_index) => ReturnTypeManifest::CommonFrom {
+                    start_index: *start_index,
+                },
             },
         })
         .collect();

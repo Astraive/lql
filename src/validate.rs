@@ -36,6 +36,7 @@ pub fn validate_for_target(
             target,
             policy,
             language_version: "0.1".to_string(),
+            offset: None,
         },
     )
 }
@@ -59,6 +60,7 @@ pub fn validate(pipeline: &Pipeline, schema: &Schema) -> Result<(), LqlError> {
         target: crate::compiler::Target::DuckDB,
         policy,
         language_version: "0.1".to_string(),
+        offset: None,
     };
     analyze(pipeline, &options)
         .map(|_| ())

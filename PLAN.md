@@ -5,6 +5,9 @@
 - **Protocol version:** `1` (`src/protocol.rs`)
 - **Shipped targets:** DuckDB, ClickHouse, and PostgreSQL
 
+> [!WARNING]
+> **Status: HISTORICAL — archived 0.1 design plan.** This document is preserved for design history only and does not reflect the current release (`0.5.1`), CLI commands, or supported grammar. See [`README.md`](README.md) for current usage, supported targets, and security guidance.
+
 ## Product decision
 
 LQL becomes LOZA's only public query language for event, trace, and incident
@@ -125,6 +128,9 @@ SQL three-valued logic is exposed deliberately: `is_null`, `is_not_null`, and
 
 The 0.1 core supports the existing source-compatible syntax plus the following
 complete forms:
+
+> [!NOTE]
+> The `countif` snippet below and unimplemented CLI commands referenced in this document are historical 0.1 design sketches and may not be accepted by the current LQL parser or CLI.
 
 ```lql
 from events

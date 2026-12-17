@@ -2801,6 +2801,93 @@ fn custom_schema_with_declared_ts_compiles_cleanly() {
 }
 
 #[test]
+fn huge_float_literal_returns_diagnostic_across_all_dialects() {
+    let query = format!("from events | where duration_ms > {}.0", "9".repeat(400));
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let err = render_query(&query, target)
+            .expect_err("non-finite overflowing float literal must be rejected");
+        assert!(err.has_errors());
+        assert!(err.to_string().contains("non-finite"), "{target:?}: {err}");
+    }
+}
+
+#[test]
+fn i64_min_compiles_cleanly_and_out_of_range_integers_fail() {
+    let query = "from events | where duration_ms = -9223372036854775808";
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let plan = render_query(query, target)
+            .unwrap_or_else(|e| panic!("i64::MIN should compile for {target:?}: {e}"));
+        assert_eq!(plan.parameters.len(), 1);
+        assert_eq!(plan.parameters[0].value, serde_json::json!(i64::MIN));
+        let inlined = lql::compiler::inline_parameters(&plan);
+        assert!(inlined.contains("-9223372036854775808"), "{inlined}");
+    }
+
+    for invalid in [
+        "from events | where duration_ms = 9223372036854775808",
+        "from events | where duration_ms = -9223372036854775809",
+        "from events | where duration_ms = --9223372036854775808",
+    ] {
+        for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+            assert!(
+                render_query(invalid, target).is_err(),
+                "{invalid} must fail for {target:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overflowing_durations_and_invalid_percentiles_are_rejected() {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        // u64 overflow in lexer
+        let err = render_query("from events | timeseries 999999999999999999999999s", target)
+            .expect_err("u64 overflowing duration must fail");
+        assert_eq!(err.diagnostics[0].code, "LQL1004");
+
+        // > i64::MAX in IR/compiler
+        let err = render_query("from events | timeseries 9223372036854775808s", target)
+            .expect_err("duration > i64::MAX must fail");
+        assert_eq!(err.diagnostics[0].code, "LQL1004");
+
+        // Non-numeric percentile argument
+        let err = render_query("from events | summarize p95(service)", target)
+            .expect_err("non-numeric p95 argument must fail");
+        assert!(err.has_errors());
+    }
+}
+
+#[test]
+fn dynamic_json_parameters_inline_as_quoted_strings() {
+    let query = "from events | where attrs.payload = $payload";
+    let params = serde_json::json!({
+        "payload": {
+            "type": "dynamic",
+            "value": {"user": "o'hare", "tags": ["a", "b"]}
+        }
+    });
+    for (target, expected_snippet) in [
+        (Target::DuckDB, r#"'{"tags":["a","b"],"user":"o''hare"}'"#),
+        (
+            Target::PostgreSQL,
+            r#"'{"tags":["a","b"],"user":"o''hare"}'"#,
+        ),
+        (
+            Target::ClickHouse,
+            r#"'{"tags":["a","b"],"user":"o\'hare"}'"#,
+        ),
+    ] {
+        let plan = render_query_with_parameters(query, target, &params)
+            .unwrap_or_else(|e| panic!("dynamic param should render for {target:?}: {e}"));
+        let inlined = lql::compiler::inline_parameters(&plan);
+        assert!(
+            inlined.contains(expected_snippet),
+            "{target:?}: expected {expected_snippet} in {inlined}"
+        );
+    }
+}
+
+#[test]
 fn multi_percentile_aggregations_batch_per_target_expression_across_dialects() {
     let query = "from events | summarize med = p50(duration_ms), cnt = count(), high = p95(duration_ms), tail = p99(duration_ms) by service";
 

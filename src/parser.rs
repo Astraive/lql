@@ -1055,6 +1055,13 @@ impl Parser {
                 let start = self.pos;
                 self.advance();
                 let expr = self.parse_primary()?;
+                if matches!(expr, Expr::Literal(Literal::Integer(i64::MIN))) {
+                    return Err(LqlError::Compile {
+                        message: "integer literal negation overflows 64-bit signed integer"
+                            .to_string(),
+                        span: Some(self.range_span(start, self.pos)),
+                    });
+                }
                 self.compose_expr(self.range_span(start, self.pos), None, 1);
                 Ok(Expr::UnaryOp {
                     op: UnaryOp::Neg,

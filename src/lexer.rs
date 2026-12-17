@@ -298,11 +298,37 @@ impl Lexer {
                     });
                 }
                 '-' => {
-                    self.pos += 1;
-                    tokens.push(SpannedToken {
-                        token: Token::Minus,
-                        span: Span::new(token_start, self.byte_pos()),
-                    });
+                    if Self::can_start_unary_minus(tokens.last().map(|t| &t.token)) {
+                        match self.try_read_unary_min_or_overflow(token_start) {
+                            Ok(Some(neg_int)) => {
+                                tokens.push(SpannedToken {
+                                    token: neg_int,
+                                    span: Span::new(token_start, self.byte_pos()),
+                                });
+                            }
+                            Ok(None) => {
+                                self.pos += 1;
+                                tokens.push(SpannedToken {
+                                    token: Token::Minus,
+                                    span: Span::new(token_start, self.byte_pos()),
+                                });
+                            }
+                            Err(err) => {
+                                diagnostics.push(Diagnostic::error(
+                                    err.code(),
+                                    err.to_string(),
+                                    err.span()
+                                        .or_else(|| Some(Span::new(token_start, self.byte_pos()))),
+                                ));
+                            }
+                        }
+                    } else {
+                        self.pos += 1;
+                        tokens.push(SpannedToken {
+                            token: Token::Minus,
+                            span: Span::new(token_start, self.byte_pos()),
+                        });
+                    }
                 }
                 '*' => {
                     self.pos += 1;
@@ -422,9 +448,10 @@ impl Lexer {
                     }),
                     Err(err) => {
                         diagnostics.push(Diagnostic::error(
-                            DiagnosticCode::InvalidNumber,
+                            err.code(),
                             err.to_string(),
-                            Some(Span::new(token_start, self.byte_pos())),
+                            err.span()
+                                .or_else(|| Some(Span::new(token_start, self.byte_pos()))),
                         ));
                     }
                 },
@@ -530,9 +557,17 @@ impl Lexer {
                     self.pos += 1;
                 }
                 '-' => {
-                    // Could be minus or start of negative number
-                    tokens.push(Token::Minus);
-                    self.pos += 1;
+                    if Self::can_start_unary_minus(tokens.last()) {
+                        if let Some(neg_int) = self.try_read_unary_min_or_overflow(token_start)? {
+                            tokens.push(neg_int);
+                        } else {
+                            tokens.push(Token::Minus);
+                            self.pos += 1;
+                        }
+                    } else {
+                        tokens.push(Token::Minus);
+                        self.pos += 1;
+                    }
                 }
                 '*' => {
                     tokens.push(Token::Star);
@@ -666,6 +701,87 @@ impl Lexer {
         })
     }
 
+    fn can_start_unary_minus(prev: Option<&Token>) -> bool {
+        !matches!(
+            prev,
+            Some(
+                Token::Ident(_)
+                    | Token::IntegerLit(_)
+                    | Token::FloatLit(_)
+                    | Token::StringLit(_)
+                    | Token::BoolLit(_)
+                    | Token::NullLit
+                    | Token::DurationLit(_)
+                    | Token::Parameter(_)
+                    | Token::RParen
+            )
+        )
+    }
+
+    fn parse_duration_unit(unit: &str) -> Option<DurationUnit> {
+        match unit.to_lowercase().as_str() {
+            "ms" => Some(DurationUnit::Milliseconds),
+            "s" | "sec" | "secs" | "second" | "seconds" => Some(DurationUnit::Seconds),
+            "m" | "min" | "mins" | "minute" | "minutes" => Some(DurationUnit::Minutes),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(DurationUnit::Hours),
+            "d" | "day" | "days" => Some(DurationUnit::Days),
+            "w" | "week" | "weeks" => Some(DurationUnit::Weeks),
+            _ => None,
+        }
+    }
+
+    /// When `-` is in unary position and followed by an integer literal, fold
+    /// `-9223372036854775808` (`i64::MIN`) directly into `Token::IntegerLit(i64::MIN)`
+    /// and reject literals below `i64::MIN`. Smaller negative integers, floats,
+    /// and durations leave `-` as `Token::Minus` to preserve existing tokenization.
+    fn try_read_unary_min_or_overflow(
+        &mut self,
+        minus_start_byte: usize,
+    ) -> Result<Option<Token>, LqlError> {
+        let mut peek = self.pos + 1;
+        while peek < self.input.len() && self.input[peek].is_ascii_whitespace() {
+            peek += 1;
+        }
+        if peek >= self.input.len() || !self.input[peek].is_ascii_digit() {
+            return Ok(None);
+        }
+        let digits_start = peek;
+        while peek < self.input.len() && self.input[peek].is_ascii_digit() {
+            peek += 1;
+        }
+        let digits_end = peek;
+        // Let float literals and valid duration literals tokenize normally.
+        if digits_end < self.input.len() && self.input[digits_end] == '.' {
+            return Ok(None);
+        }
+        if digits_end < self.input.len() && self.input[digits_end].is_ascii_alphabetic() {
+            let mut unit_end = digits_end;
+            while unit_end < self.input.len() && self.input[unit_end].is_ascii_alphabetic() {
+                unit_end += 1;
+            }
+            let unit: String = self.input[digits_end..unit_end].iter().collect();
+            if Self::parse_duration_unit(&unit).is_some() {
+                return Ok(None);
+            }
+        }
+        let digits: String = self.input[digits_start..digits_end].iter().collect();
+        let neg_text = format!("-{digits}");
+        match neg_text.parse::<i64>() {
+            Ok(i64::MIN) => {
+                self.pos = digits_end;
+                Ok(Some(Token::IntegerLit(i64::MIN)))
+            }
+            Ok(_) => Ok(None),
+            Err(_) => {
+                self.pos = digits_end;
+                Err(LqlError::InvalidNumber {
+                    literal: neg_text,
+                    span: Span::new(minus_start_byte, self.byte_pos()),
+                })
+            }
+        }
+    }
+
     fn read_number(&mut self) -> Result<Token, LqlError> {
         let start = self.pos;
         let start_byte = self.byte_pos();
@@ -680,31 +796,21 @@ impl Lexer {
             }
             let num_text: String = self.input[start..unit_start].iter().collect();
             let unit: String = self.input[unit_start..self.pos].iter().collect();
-            let duration_unit = match unit.to_lowercase().as_str() {
-                "ms" => Some(DurationUnit::Milliseconds),
-                "s" | "sec" | "secs" | "second" | "seconds" => Some(DurationUnit::Seconds),
-                "m" | "min" | "mins" | "minute" | "minutes" => Some(DurationUnit::Minutes),
-                "h" | "hr" | "hrs" | "hour" | "hours" => Some(DurationUnit::Hours),
-                "d" | "day" | "days" => Some(DurationUnit::Days),
-                "w" | "week" | "weeks" => Some(DurationUnit::Weeks),
-                _ => None,
-            };
-            if let Some(duration_unit) = duration_unit {
+            if let Some(duration_unit) = Self::parse_duration_unit(&unit) {
                 let end_byte = self.byte_pos();
-                return num_text
+                let value = num_text
                     .parse::<u64>()
-                    .map(|value| {
-                        Token::DurationLit(Duration {
-                            value,
-                            unit: duration_unit,
-                        })
-                    })
-                    .map_err(|_| LqlError::InvalidNumber {
-                        literal: self.input[start..self.pos].iter().collect(),
+                    .map_err(|_| LqlError::InvalidDuration {
+                        input: format!("{num_text}{unit}"),
                         span: Span::new(start_byte, end_byte),
-                    });
+                    })?;
+                return Ok(Token::DurationLit(Duration {
+                    value,
+                    unit: duration_unit,
+                }));
             }
-            // Not a valid duration — treat as number + identifier
+            // Not a valid duration — rewind before the suffix so float parsing
+            // never consumes trailing letters, and treat as number + identifier.
             self.pos = unit_start;
             let end_byte = self.byte_pos();
             let text: String = self.input[start..self.pos].iter().collect();
@@ -723,13 +829,17 @@ impl Lexer {
             }
             let end_byte = self.byte_pos();
             let text: String = self.input[start..self.pos].iter().collect();
-            return text
-                .parse::<f64>()
-                .map(Token::FloatLit)
-                .map_err(|_| LqlError::InvalidNumber {
-                    literal: text,
-                    span: Span::new(start_byte, end_byte),
+            let value = text.parse::<f64>().map_err(|_| LqlError::InvalidNumber {
+                literal: text.clone(),
+                span: Span::new(start_byte, end_byte),
+            })?;
+            if !value.is_finite() {
+                return Err(LqlError::Compile {
+                    message: format!("float literal '{text}' is out of range (non-finite)"),
+                    span: Some(Span::new(start_byte, end_byte)),
                 });
+            }
+            return Ok(Token::FloatLit(value));
         }
         let end_byte = self.byte_pos();
         let text: String = self.input[start..self.pos].iter().collect();
@@ -990,6 +1100,97 @@ mod tests {
         // Valid tokens between and after errors are still produced.
         assert!(lexed.tokens.iter().any(|t| t.token == Token::Limit));
         assert!(lexed.tokens.iter().any(|t| t.token == Token::IntegerLit(5)));
+    }
+
+    #[test]
+    fn rejects_non_finite_float_literals() {
+        let huge_float = format!("{}.0", "9".repeat(400));
+        let err = Lexer::new(&huge_float)
+            .tokenize()
+            .expect_err("overflowing float must be rejected");
+        assert!(matches!(err, LqlError::Compile { .. }), "{err:?}");
+        assert!(err.to_string().contains("non-finite"), "{err}");
+    }
+
+    #[test]
+    fn handles_i64_min_and_rejects_integer_overflow() {
+        assert_eq!(
+            tokenize("-9223372036854775808"),
+            vec![Token::IntegerLit(i64::MIN)]
+        );
+        assert_eq!(
+            tokenize("where duration_ms = -9223372036854775808"),
+            vec![
+                Token::Where,
+                Token::Ident("duration_ms".into()),
+                Token::Eq,
+                Token::IntegerLit(i64::MIN),
+            ]
+        );
+        assert_eq!(
+            tokenize("where duration_ms = - 9223372036854775808"),
+            vec![
+                Token::Where,
+                Token::Ident("duration_ms".into()),
+                Token::Eq,
+                Token::IntegerLit(i64::MIN),
+            ]
+        );
+        assert_eq!(
+            tokenize("a - -9223372036854775808"),
+            vec![
+                Token::Ident("a".into()),
+                Token::Minus,
+                Token::IntegerLit(i64::MIN),
+            ]
+        );
+        // Binary subtraction must remain intact.
+        assert_eq!(
+            tokenize("a - 1"),
+            vec![Token::Ident("a".into()), Token::Minus, Token::IntegerLit(1)]
+        );
+        assert_eq!(
+            tokenize("a-1"),
+            vec![Token::Ident("a".into()), Token::Minus, Token::IntegerLit(1)]
+        );
+        assert_eq!(
+            tokenize("1-1"),
+            vec![Token::IntegerLit(1), Token::Minus, Token::IntegerLit(1)]
+        );
+        // i64::MAX succeeds; i64::MAX + 1 and i64::MIN - 1 fail cleanly.
+        assert_eq!(
+            tokenize("9223372036854775807"),
+            vec![Token::IntegerLit(i64::MAX)]
+        );
+        assert!(matches!(
+            Lexer::new("9223372036854775808").tokenize(),
+            Err(LqlError::InvalidNumber { .. })
+        ));
+        assert!(matches!(
+            Lexer::new("-9223372036854775809").tokenize(),
+            Err(LqlError::InvalidNumber { .. })
+        ));
+        // Binary subtraction followed by i64::MAX + 1 must fail.
+        assert!(matches!(
+            Lexer::new("0 - 9223372036854775808").tokenize(),
+            Err(LqlError::InvalidNumber { .. })
+        ));
+    }
+
+    #[test]
+    fn duration_overflow_returns_invalid_duration_and_non_duration_suffix_rewinds() {
+        let err = Lexer::new("999999999999999999999999h")
+            .tokenize()
+            .expect_err("u64 duration overflow must return InvalidDuration");
+        assert!(matches!(err, LqlError::InvalidDuration { .. }), "{err:?}");
+
+        // Overflowing integer followed by non-duration letters and a dot must
+        // rewind before the letters instead of letting float parsing consume them.
+        let err = Lexer::new("999999999999999999999999foo.5")
+            .tokenize()
+            .expect_err("overflowing integer with non-duration suffix must fail");
+        assert!(matches!(err, LqlError::InvalidNumber { .. }), "{err:?}");
+        assert!(err.to_string().contains("invalid numeric literal"), "{err}");
     }
 
     #[test]

@@ -377,7 +377,7 @@ fn render_relation(
                 sql
             }
             RelationNode::TimeSeries { interval, .. } => {
-                let duration = render_duration(interval, ctx);
+                let duration = render_duration(interval, ctx)?;
                 let ts_col = quote_identifier("timestamp", ctx.target);
                 let count_col = quote_identifier("count", ctx.target);
                 match ctx.target {
@@ -418,13 +418,22 @@ fn render_relation(
     Ok(inner)
 }
 
-fn percentile_fraction(func: &AggFunction) -> Option<f64> {
+fn percentile_fraction(func: &AggFunction) -> Result<Option<f64>, DiagnosticBundle> {
     match func {
-        AggFunction::P50 => Some(0.5),
-        AggFunction::P95 => Some(0.95),
-        AggFunction::P99 => Some(0.99),
-        AggFunction::Percentile(p) => Some(*p / 100.0),
-        _ => None,
+        AggFunction::P50 => Ok(Some(0.5)),
+        AggFunction::P95 => Ok(Some(0.95)),
+        AggFunction::P99 => Ok(Some(0.99)),
+        AggFunction::Percentile(p) => {
+            if !p.is_finite() || !(0.0..=100.0).contains(p) {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    DiagnosticCode::CompileError,
+                    "percentile() must be a finite number between 0 and 100",
+                    Some(Span::empty(0)),
+                )));
+            }
+            Ok(Some(*p / 100.0))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -451,7 +460,7 @@ fn render_aggregate_relation(
     let mut plans = Vec::with_capacity(aggregations.len());
 
     for (idx, agg) in aggregations.iter().enumerate() {
-        if let Some(pct) = percentile_fraction(&agg.function) {
+        if let Some(pct) = percentile_fraction(&agg.function)? {
             if let Some(arg) = &agg.arg {
                 if let Some((batch_index, batch)) = percentile_batches
                     .iter_mut()
@@ -733,7 +742,7 @@ fn render_aggregate_expr(
             }
         },
         (func, Some(value)) => {
-            let pct = percentile_fraction(func).unwrap_or(0.5);
+            let pct = percentile_fraction(func)?.unwrap_or(0.5);
             let placeholder = bind(ctx, ValueType::Float, json!(pct));
             match ctx.target {
                 Target::DuckDB => {
@@ -823,7 +832,7 @@ fn render_expr_with_depth(
             format!("missing parameter '${name}'"),
             Some(span),
         ))),
-        Expr::Literal(lit) => Ok(render_literal(lit, field_type, ctx)),
+        Expr::Literal(lit) => render_literal(lit, field_type, ctx),
         Expr::Wildcard => Ok(SqlFragment::literal("*")),
         Expr::UnaryOp { op, expr: inner } => {
             let value =
@@ -1335,23 +1344,36 @@ fn render_projection_values(
     Ok(values)
 }
 
-fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> SqlFragment {
+fn render_literal(
+    lit: &Literal,
+    ty: &ValueType,
+    ctx: &mut RenderContext,
+) -> Result<SqlFragment, DiagnosticBundle> {
     if let Literal::Duration(duration) = lit {
         return render_duration(duration, ctx);
     }
     if matches!(lit, Literal::Null) {
-        return SqlFragment::literal("NULL");
+        return Ok(SqlFragment::literal("NULL"));
     }
     let (value, inferred) = match lit {
         Literal::String(s) => (json!(s), ValueType::String),
         Literal::Timestamp(s) => (json!(s), ValueType::Timestamp),
         Literal::Dynamic(value) => (value.clone(), ValueType::Dynamic),
         Literal::Integer(n) => (json!(n), ValueType::Int),
-        Literal::Float(n) => (json!(n), ValueType::Float),
+        Literal::Float(n) => {
+            if !n.is_finite() {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    DiagnosticCode::CompileError,
+                    format!("float literal '{n}' must be finite"),
+                    Some(Span::empty(0)),
+                )));
+            }
+            (json!(n), ValueType::Float)
+        }
         Literal::Bool(b) => (json!(b), ValueType::Bool),
         Literal::Null | Literal::Duration(_) => unreachable!("null and duration handled above"),
     };
-    bind(
+    Ok(bind(
         ctx,
         if *ty == ValueType::Unknown {
             inferred
@@ -1359,12 +1381,25 @@ fn render_literal(lit: &Literal, ty: &ValueType, ctx: &mut RenderContext) -> Sql
             ty.clone()
         },
         value,
-    )
+    ))
 }
 
-fn render_duration(duration: &crate::ast::Duration, ctx: &mut RenderContext) -> SqlFragment {
+fn render_duration(
+    duration: &crate::ast::Duration,
+    ctx: &mut RenderContext,
+) -> Result<SqlFragment, DiagnosticBundle> {
+    if duration.value > i64::MAX as u64 {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            DiagnosticCode::InvalidDuration,
+            format!(
+                "duration value {} exceeds maximum supported 64-bit signed integer",
+                duration.value
+            ),
+            Some(Span::empty(0)),
+        )));
+    }
     let placeholder = bind(ctx, ValueType::Duration, json!(duration.value));
-    match ctx.target {
+    Ok(match ctx.target {
         Target::DuckDB | Target::PostgreSQL => {
             let unit = match duration.unit {
                 crate::ast::DurationUnit::Milliseconds => "millisecond",
@@ -1387,7 +1422,7 @@ fn render_duration(duration: &crate::ast::Duration, ctx: &mut RenderContext) -> 
             };
             SqlFragment::wrap(&format!("{function}("), placeholder, ")")
         }
-    }
+    })
 }
 
 fn bind(ctx: &mut RenderContext, ty: ValueType, value: Value) -> SqlFragment {
@@ -1483,6 +1518,73 @@ pub fn compile_with_policy(
     Ok(inline_parameters(&plan))
 }
 
+/// Locate the first occurrence of `marker` outside single-quoted, double-quoted,
+/// and backtick-quoted SQL regions. Doubled quotes (`''`, `""`, `` `` ``) are
+/// respected in all dialects, and backslash escapes (`\'`, `\\`, etc.) are
+/// respected inside single-quoted literals for ClickHouse.
+fn find_unquoted_marker(sql: &str, marker: &str, target: Target) -> Option<usize> {
+    if marker.is_empty() {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if target == Target::ClickHouse && bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                            i += ch_len;
+                        }
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                if sql[i..].starts_with(marker) {
+                    let boundary_ok = target != Target::PostgreSQL
+                        || bytes
+                            .get(i + marker.len())
+                            .is_none_or(|b| !b.is_ascii_digit());
+                    if boundary_ok {
+                        return Some(i);
+                    }
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+    }
+    None
+}
+
 /// Substitute bind placeholders with their inlined, dialect-escaped values in
 /// a single left-to-right pass. Values are appended to a fresh buffer and are
 /// therefore never re-scanned, so an inlined value that itself contains a
@@ -1496,6 +1598,10 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
                 // renderer's own string-literal rules.
                 quote_string_literal(s, target)
             }
+            Value::Object(_) | Value::Array(_) => {
+                let serialized = parameter.value.to_string();
+                quote_string_literal(&serialized, target)
+            }
             Value::Null => "NULL".to_string(),
             other => other.to_string(),
         }
@@ -1505,9 +1611,10 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
     let mut rest = plan.sql.as_str();
 
     for (index, parameter) in plan.parameters.iter().enumerate() {
-        // Each marker is located exactly once, in the original SQL. The inlined
-        // value is appended to `sql` and never becomes search input again, so a
-        // value containing a later marker token cannot consume that binding.
+        // Each marker is located exactly once, outside quoted SQL regions, in
+        // the original SQL. The inlined value is appended to `sql` and never
+        // becomes search input again, so a value containing a later marker
+        // token cannot consume that binding.
         let marker = match plan.target {
             Target::DuckDB => "?".to_string(),
             Target::ClickHouse => format!(
@@ -1517,7 +1624,7 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
             ),
             Target::PostgreSQL => format!("${}", index + 1),
         };
-        let Some(start) = rest.find(&marker) else {
+        let Some(start) = find_unquoted_marker(rest, &marker, plan.target) else {
             // No matching placeholder remains; keep the rest of the SQL verbatim.
             break;
         };
@@ -1675,6 +1782,172 @@ mod tests {
         assert!(!plan.sql.contains("\"events\".\"ts\""));
         assert!(!plan.sql.contains("json_extract_string"));
         assert!(!plan.sql.contains("event_name"));
+    }
+
+    #[test]
+    fn inline_parameters_skips_quoted_identifiers_and_literals() {
+        // DuckDB: double-quoted `?` identifier and single-quoted `'?'` literal.
+        let duckdb_plan = CompiledQuery {
+            target: Target::DuckDB,
+            sql: r#"SELECT q."?", 'it''s ?', q."a""?""b" FROM events WHERE q."?" = ?"#.to_string(),
+            parameters: vec![BoundValue {
+                logical_type: ValueType::String,
+                value: json!("value"),
+            }],
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+        };
+        assert_eq!(
+            inline_parameters(&duckdb_plan),
+            r#"SELECT q."?", 'it''s ?', q."a""?""b" FROM events WHERE q."?" = 'value'"#
+        );
+
+        // PostgreSQL: double-quoted `$1` identifier and `$10` boundary check.
+        let pg_plan = CompiledQuery {
+            target: Target::PostgreSQL,
+            sql: r#"SELECT q."$1", 'literal $1', $10 FROM events WHERE q."$1" = $1"#.to_string(),
+            parameters: vec![BoundValue {
+                logical_type: ValueType::String,
+                value: json!("val1"),
+            }],
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+        };
+        assert_eq!(
+            inline_parameters(&pg_plan),
+            r#"SELECT q."$1", 'literal $1', $10 FROM events WHERE q."$1" = 'val1'"#
+        );
+
+        // ClickHouse: backtick-quoted `{p0:String}`, doubled backticks, and
+        // backslash-escaped single quotes / trailing escaped backslashes.
+        let ch_plan = CompiledQuery {
+            target: Target::ClickHouse,
+            sql: concat!(
+                "SELECT q.`{p0:String}`, q.`a``{p0:String}``b`, ",
+                r"'it\'s {p0:String}', 'ends with \\', {p0:String}"
+            )
+            .to_string(),
+            parameters: vec![BoundValue {
+                logical_type: ValueType::String,
+                value: json!("resolved"),
+            }],
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+        };
+        assert_eq!(
+            inline_parameters(&ch_plan),
+            concat!(
+                "SELECT q.`{p0:String}`, q.`a``{p0:String}``b`, ",
+                r"'it\'s {p0:String}', 'ends with \\', 'resolved'"
+            )
+        );
+    }
+
+    #[test]
+    fn inline_parameters_quotes_dynamic_json_objects_and_arrays() {
+        for (target, placeholder, expected_obj, expected_arr) in [
+            (
+                Target::DuckDB,
+                "?, ?",
+                r#"'{"k":"it''s"}'"#,
+                r#"'[1,"a\\b"]'"#,
+            ),
+            (
+                Target::PostgreSQL,
+                "$1, $2",
+                r#"'{"k":"it''s"}'"#,
+                r#"'[1,"a\\b"]'"#,
+            ),
+            (
+                Target::ClickHouse,
+                "{p0:String}, {p1:String}",
+                r#"'{"k":"it\'s"}'"#,
+                r#"'[1,"a\\\\b"]'"#,
+            ),
+        ] {
+            let plan = CompiledQuery {
+                target,
+                sql: format!("SELECT {placeholder}"),
+                parameters: vec![
+                    BoundValue {
+                        logical_type: ValueType::Dynamic,
+                        value: json!({"k": "it's"}),
+                    },
+                    BoundValue {
+                        logical_type: ValueType::Dynamic,
+                        value: json!([1, "a\\b"]),
+                    },
+                ],
+                output_schema: Vec::new(),
+                language_version: "0.1".to_string(),
+            };
+            assert_eq!(
+                inline_parameters(&plan),
+                format!("SELECT {expected_obj}, {expected_arr}")
+            );
+        }
+    }
+
+    #[test]
+    fn render_rejects_programmatic_non_finite_float_and_overlong_duration() {
+        let base_scan = crate::ir::RelationNode::Scan {
+            source: "events".to_string(),
+            columns: vec![crate::ir::TypedColumn {
+                name: "duration_ms".to_string(),
+                field_type: ValueType::Float,
+                nullable: false,
+                origin: "events".to_string(),
+            }],
+            physical_columns: Vec::new(),
+            filtered: false,
+        };
+
+        for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+                let typed = crate::ir::TypedPipeline {
+                    root: crate::ir::RelationNode::Filter {
+                        input: Box::new(base_scan.clone()),
+                        predicate: crate::ir::TypedExpr {
+                            expr: Expr::BinaryOp {
+                                left: Box::new(Expr::Column("duration_ms".to_string())),
+                                op: BinOp::Gt,
+                                right: Box::new(Expr::Literal(Literal::Float(bad_float))),
+                            },
+                            field_type: ValueType::Bool,
+                            nullable: true,
+                            symbol: None,
+                            span: Span::empty(0),
+                        },
+                        columns: base_scan.columns().to_vec(),
+                    },
+                    output_schema: base_scan.columns().to_vec(),
+                    target,
+                    language_version: "0.1".to_string(),
+                };
+                let err =
+                    render(&typed, target).expect_err("non-finite float must fail during render");
+                assert!(err.to_string().contains("finite"), "{target:?}: {err}");
+            }
+        }
+
+        for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+            let typed_ts = crate::ir::TypedPipeline {
+                root: crate::ir::RelationNode::TimeSeries {
+                    input: Box::new(base_scan.clone()),
+                    interval: crate::ast::Duration {
+                        value: (i64::MAX as u64) + 1,
+                        unit: crate::ast::DurationUnit::Seconds,
+                    },
+                    columns: Vec::new(),
+                },
+                output_schema: Vec::new(),
+                target,
+                language_version: "0.1".to_string(),
+            };
+            let err =
+                render(&typed_ts, target).expect_err("duration > i64::MAX must fail during render");
+            assert_eq!(err.diagnostics[0].code, DiagnosticCode::InvalidDuration);
+        }
     }
 
     #[test]

@@ -46,7 +46,7 @@ pub use schema::Schema;
 
 /// Default maximum expression nesting depth (see [`parser::DEFAULT_MAX_DEPTH`]).
 pub use parser::DEFAULT_MAX_DEPTH;
-/// Default maximum number of pipeline stages (see [`parser::DEFAULT_MAX_STAGES`]).
+/// Default maximum pipeline stage count (see [`parser::DEFAULT_MAX_STAGES`]).
 pub use parser::DEFAULT_MAX_STAGES;
 
 /// Parse LQL input into an AST pipeline using the default expression nesting
@@ -169,6 +169,7 @@ pub struct CompileOptions {
     pub parameters: serde_json::Value,
     pub scope: serde_json::Value,
     pub language_version: String,
+    pub offset: Option<usize>,
 }
 
 impl Default for CompileOptions {
@@ -186,6 +187,7 @@ impl CompileOptions {
             parameters: serde_json::Value::Null,
             scope: serde_json::Value::Null,
             language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
         }
     }
 
@@ -221,6 +223,8 @@ impl CompileOptions {
             scope: serde_json::Value,
             #[serde(default)]
             language_version: Option<String>,
+            #[serde(default)]
+            offset: Option<usize>,
         }
         let raw: RawCompileOptions = serde_json::from_value(value.clone()).map_err(|error| {
             DiagnosticBundle::one(Diagnostic::error(
@@ -252,6 +256,7 @@ impl CompileOptions {
             parameters: raw.parameters,
             scope: raw.scope,
             language_version,
+            offset: raw.offset,
         })
     }
 }
@@ -359,6 +364,7 @@ pub(crate) fn check_parsed_with_options(
         options.target,
         &options.policy,
         &options.language_version,
+        options.offset,
         input,
         &parsed.token_spans,
         &node_spans,
@@ -391,6 +397,7 @@ pub fn analyze_source(
             parameters: serde_json::Value::Null,
             scope: serde_json::Value::Null,
             language_version: options.language_version.clone(),
+            offset: options.offset,
         },
     )
 }
@@ -424,6 +431,7 @@ pub fn render_query_with_context(
             parameters: parameters.clone(),
             scope: scope.clone(),
             language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
         },
     )
 }
@@ -456,6 +464,7 @@ pub fn check_query_with_options(
             parameters: parameters.clone(),
             scope: scope.clone(),
             language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
         },
     )
 }
@@ -479,6 +488,29 @@ pub fn render_query_with_options(
     )
 }
 
+pub fn render_query_with_offset(
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+    offset: Option<usize>,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    compile_with_options(
+        input,
+        &CompileOptions {
+            target,
+            schema: SchemaSource::from(schema),
+            policy,
+            parameters: parameters.clone(),
+            scope: scope.clone(),
+            language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset,
+        },
+    )
+}
+
 /// Parse, bind parameters, apply trusted scope, analyze, optionally optimize,
 /// and render a parameterized query plan.
 pub fn render_query_with_compile_options(
@@ -499,6 +531,7 @@ pub fn render_query_with_compile_options(
             parameters: parameters.clone(),
             scope: scope.clone(),
             language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
         },
     )?;
     match optimization {
@@ -722,88 +755,96 @@ fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String
     }
 }
 
-fn collect_expr_parameters(expr: &Expr, used: &mut HashSet<String>) {
-    match expr {
-        Expr::Alias { expr, .. } => collect_expr_parameters(expr, used),
-        Expr::Parameter(name) => {
-            used.insert(name.clone());
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            collect_expr_parameters(left, used);
-            collect_expr_parameters(right, used);
-        }
-        Expr::UnaryOp { expr, .. } => collect_expr_parameters(expr, used),
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_expr_parameters(arg, used);
+fn collect_expr_parameters(root: &Expr, used: &mut HashSet<String>) {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => {
+                stack.push(expr);
             }
-        }
-        Expr::InList { expr, values, .. } => {
-            collect_expr_parameters(expr, used);
-            for value in values {
-                collect_expr_parameters(value, used);
+            Expr::Parameter(name) => {
+                used.insert(name.clone());
             }
+            Expr::BinaryOp { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            Expr::Function { args, .. } => {
+                for arg in args.iter().rev() {
+                    stack.push(arg);
+                }
+            }
+            Expr::InList { expr, values, .. } => {
+                for value in values.iter().rev() {
+                    stack.push(value);
+                }
+                stack.push(expr);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(high);
+                stack.push(low);
+                stack.push(expr);
+            }
+            Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
         }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_parameters(expr, used);
-            collect_expr_parameters(low, used);
-            collect_expr_parameters(high, used);
-        }
-        Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
     }
 }
 
 fn bind_expr(
-    expr: &mut Expr,
+    root: &mut Expr,
     parameters: &serde_json::Value,
     spans: &mut ParameterSpanCursor<'_>,
 ) -> Result<(), DiagnosticBundle> {
-    match expr {
-        Expr::Alias { expr, .. } => bind_expr(expr, parameters, spans)?,
-        Expr::Parameter(name) => {
-            let span = spans.next_parameter(name);
-            let Some(value) = parameters.get(name.as_str()) else {
-                return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL103",
-                    format!("missing parameter '${name}'"),
-                    Some(span),
-                )));
-            };
-            *expr = parameter_literal(name, value, span)?;
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            bind_expr(left, parameters, spans)?;
-            bind_expr(right, parameters, spans)?;
-        }
-        Expr::UnaryOp { expr, .. } => bind_expr(expr, parameters, spans)?,
-        Expr::Function { args, .. } => {
-            for arg in args {
-                bind_expr(arg, parameters, spans)?;
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => {
+                stack.push(expr.as_mut());
             }
-        }
-        Expr::InList {
-            expr: value,
-            values,
-            ..
-        } => {
-            bind_expr(value, parameters, spans)?;
-            for arg in values {
-                bind_expr(arg, parameters, spans)?;
+            Expr::Parameter(name) => {
+                let span = spans.next_parameter(name);
+                let Some(value) = parameters.get(name.as_str()) else {
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL103",
+                        format!("missing parameter '${name}'"),
+                        Some(span),
+                    )));
+                };
+                *expr = parameter_literal(name, value, span)?;
             }
+            Expr::BinaryOp { left, right, .. } => {
+                stack.push(right.as_mut());
+                stack.push(left.as_mut());
+            }
+            Expr::Function { args, .. } => {
+                for arg in args.iter_mut().rev() {
+                    stack.push(arg);
+                }
+            }
+            Expr::InList {
+                expr: value,
+                values,
+                ..
+            } => {
+                for arg in values.iter_mut().rev() {
+                    stack.push(arg);
+                }
+                stack.push(value.as_mut());
+            }
+            Expr::Between {
+                expr: value,
+                low,
+                high,
+                ..
+            } => {
+                stack.push(high.as_mut());
+                stack.push(low.as_mut());
+                stack.push(value.as_mut());
+            }
+            Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
         }
-        Expr::Between {
-            expr: value,
-            low,
-            high,
-            ..
-        } => {
-            bind_expr(value, parameters, spans)?;
-            bind_expr(low, parameters, spans)?;
-            bind_expr(high, parameters, spans)?;
-        }
-        Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
     }
     Ok(())
 }
@@ -853,14 +894,20 @@ fn bundle_to_lql_error(bundle: DiagnosticBundle) -> LqlError {
     }
 }
 
-/// Compile with an explicit policy, scope and parameters.
+/// Compile with an explicit policy, scope and parameters, then inline bind
+/// values into a SQL string.
 ///
 /// This is the policy-aware counterpart of the compatibility `compile_to_*`
 /// wrappers. It shares the full [`compile_with_options`] pipeline
-/// (parameter binding, scope filtering, and policy-aware analysis) and returns
-/// a SQL string with bind values inlined. Use this for untrusted input:
-/// `allowed_sources`, `allowed_fields`, `sensitive_fields`, `max_result_rows`,
-/// `max_parameters` and the supplied scope are all enforced before rendering.
+/// (parameter binding, scope filtering, and policy-aware analysis) before
+/// inlining parameter values into the returned SQL text.
+///
+/// # Security
+/// Because this helper inlines values directly into the SQL string, it is
+/// intended for **trusted tooling and static queries only**. For untrusted
+/// input, use [`compile_with_options`] or [`render_query_with_options`] with
+/// an explicit [`QueryPolicy`] and scope, and pass the returned bind
+/// parameters to your database driver instead of inlining them.
 pub fn compile_with_policy(
     input: &str,
     target: Target,
@@ -884,48 +931,45 @@ fn compile_compat(input: &str, target: Target) -> Result<String, LqlError> {
     Ok(compiler::inline_parameters(&plan))
 }
 
-/// Compile a query using the compatibility SQL-only wrapper.
+/// Compile a query using the legacy compatibility SQL-only wrapper for DuckDB.
 ///
-/// Uses [`QueryPolicy::default()`], which is permissive. For untrusted input,
-/// use [`compile_with_policy`] with an explicit policy and scope.
-/// Compile a query using the legacy compatibility SQL-only wrapper.
+/// Uses [`QueryPolicy::default()`], which is permissive.
 ///
 /// # Security
 /// This wrapper inlines values directly into the SQL string. It escapes string
 /// literals for the target dialect, but it is intended for **trusted tooling
-/// and static queries only**. For untrusted input, use [`render_query`] (or
+/// and static queries only**. For untrusted input, use
+/// [`render_query_with_options`] (or [`render_query`] /
 /// [`render_query_with_parameters`]) and pass the returned bind parameters to
 /// your driver instead of inlining them.
 pub fn compile_to_duckdb(input: &str) -> Result<String, LqlError> {
     compile_compat(input, Target::DuckDB)
 }
 
-/// Compile a query using the compatibility SQL-only wrapper.
+/// Compile a query using the legacy compatibility SQL-only wrapper for ClickHouse.
 ///
-/// Uses [`QueryPolicy::default()`], which is permissive. For untrusted input,
-/// use [`compile_with_policy`] with an explicit policy and scope.
-/// Compile a query using the legacy compatibility SQL-only wrapper.
+/// Uses [`QueryPolicy::default()`], which is permissive.
 ///
 /// # Security
 /// This wrapper inlines values directly into the SQL string. It escapes string
 /// literals for the target dialect (including ClickHouse backslash escaping),
 /// but it is intended for **trusted tooling and static queries only**. For
-/// untrusted input, use [`render_query`] (or [`render_query_with_parameters`])
-/// and pass the returned bind parameters to your driver instead of inlining.
+/// untrusted input, use [`render_query_with_options`] (or [`render_query`] /
+/// [`render_query_with_parameters`]) and pass the returned bind parameters to
+/// your driver instead of inlining them.
 pub fn compile_to_clickhouse(input: &str) -> Result<String, LqlError> {
     compile_compat(input, Target::ClickHouse)
 }
 
-/// Compile a query using the compatibility SQL-only wrapper.
+/// Compile a query using the legacy compatibility SQL-only wrapper for PostgreSQL.
 ///
-/// Uses [`QueryPolicy::default()`], which is permissive. For untrusted input,
-/// use [`compile_with_policy`] with an explicit policy and scope.
-/// Compile a query using the legacy compatibility SQL-only wrapper.
+/// Uses [`QueryPolicy::default()`], which is permissive.
 ///
 /// # Security
 /// This wrapper inlines values directly into the SQL string. It escapes string
 /// literals for the target dialect, but it is intended for **trusted tooling
-/// and static queries only**. For untrusted input, use [`render_query`] (or
+/// and static queries only**. For untrusted input, use
+/// [`render_query_with_options`] (or [`render_query`] /
 /// [`render_query_with_parameters`]) and pass the returned bind parameters to
 /// your driver instead of inlining them.
 pub fn compile_to_postgres(input: &str) -> Result<String, LqlError> {
@@ -952,6 +996,7 @@ pub fn validate_query_with_options(
             parameters: parameters.clone(),
             scope: scope.clone(),
             language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
         },
     )
     .map(|_| ())
@@ -968,10 +1013,13 @@ pub fn validate_query(input: &str) -> Result<(), LqlError> {
     validate_query_diagnostics(input).map_err(bundle_to_lql_error)
 }
 
-/// Compatibility compile entry point using [`QueryPolicy::default()`].
+/// Compatibility SQL-only compile entry point using [`QueryPolicy::default()`].
 ///
-/// For untrusted input, use [`compile_with_policy`] with an explicit policy
-/// and scope instead.
+/// # Security
+/// This helper inlines values directly into the SQL string and is intended for
+/// **trusted tooling and static queries only**. For untrusted input, use
+/// [`render_query_with_options`] with an explicit [`QueryPolicy`] and scope,
+/// and bind the returned parameters through your database driver instead.
 pub fn compile(input: &str, target: Target) -> Result<String, LqlError> {
     compile_compat(input, target)
 }
@@ -1035,6 +1083,9 @@ pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle
             diagnostic.primary_span = Some(Span::new(start, start + needle.len()));
         }
     }
+    if let Some(span) = diagnostic.primary_span {
+        diagnostic.primary_span = Some(span.clamp_to(input));
+    }
     DiagnosticBundle::one(diagnostic)
 }
 
@@ -1062,7 +1113,7 @@ pub fn wasm_check_value(
 
 // ── WASM bindings ──────────────────────────────────────────────────────────
 #[cfg(target_arch = "wasm32")]
-mod wasm {
+pub mod wasm {
     use serde::Serialize;
     use wasm_bindgen::prelude::*;
 

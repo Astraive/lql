@@ -991,6 +991,19 @@ fn analyze_internal(
                 columns: columns.clone(),
             },
             Statement::Timeseries { interval } => {
+                if interval.value > i64::MAX as u64 {
+                    let span = node_spans
+                        .and_then(|nodes| nodes.statements.get(statement_index))
+                        .map_or_else(|| Span::empty(0), |statement| statement.span);
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL104",
+                        format!(
+                            "duration value {} exceeds maximum supported 64-bit signed integer",
+                            interval.value
+                        ),
+                        Some(span),
+                    )));
+                }
                 let output = vec![
                     TypedColumn {
                         name: "timestamp".to_string(),
@@ -1529,6 +1542,22 @@ fn type_expr_with_depth(
             span,
         }),
         Expr::Literal(lit) => {
+            match lit {
+                Literal::Float(n) if !n.is_finite() => {
+                    return Err(type_error_at("float literal must be finite", span));
+                }
+                Literal::Duration(d) if d.value > i64::MAX as u64 => {
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL104",
+                        format!(
+                            "duration value {} exceeds maximum supported 64-bit signed integer",
+                            d.value
+                        ),
+                        Some(span),
+                    )));
+                }
+                _ => {}
+            }
             let ty = match lit {
                 Literal::String(_) => ValueType::String,
                 Literal::Timestamp(_) => ValueType::Timestamp,
@@ -1968,7 +1997,23 @@ fn aggregate_type(
             };
             Ok((arg.field_type.clone(), true))
         }
-        AggFunction::P50 | AggFunction::P95 | AggFunction::P99 | AggFunction::Percentile(_) => {
+        AggFunction::P50 | AggFunction::P95 | AggFunction::P99 => {
+            let Some(arg) = arg else {
+                return Err(type_error("aggregate requires an argument"));
+            };
+            if !arg.field_type.is_numeric() {
+                return Err(type_error(
+                    "percentile aggregate requires a numeric argument",
+                ));
+            }
+            Ok((ValueType::Float, true))
+        }
+        AggFunction::Percentile(p) => {
+            if !p.is_finite() || !(0.0..=100.0).contains(p) {
+                return Err(type_error(
+                    "percentile() must be a finite number between 0 and 100",
+                ));
+            }
             let Some(arg) = arg else {
                 return Err(type_error("aggregate requires an argument"));
             };
@@ -2234,6 +2279,41 @@ mod policy_tests {
     }
 
     #[test]
+    fn percentile_aggregates_require_numeric_arg_and_valid_bounds() {
+        let options = AnalysisOptions::duckdb();
+        for query in [
+            "from events | summarize p50(service)",
+            "from events | summarize p95(service)",
+            "from events | summarize p99(service)",
+            "from events | summarize percentile(service, 50)",
+        ] {
+            let err = crate::analyze_source(query, &options)
+                .expect_err("non-numeric percentile argument must be rejected");
+            assert!(err.to_string().contains("numeric"), "{query}: {err}");
+        }
+
+        // Programmatic AST bypassing parser with invalid percentile values.
+        for bad_pct in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 100.1] {
+            let pipeline = Pipeline {
+                statements: vec![
+                    Statement::From(crate::ast::Source::Table("events".to_string())),
+                    Statement::Summarize {
+                        aggregations: vec![crate::ast::AggExpr {
+                            function: AggFunction::Percentile(bad_pct),
+                            arg: Some(Expr::Column("duration_ms".to_string())),
+                            alias: Some("bad_pct".to_string()),
+                        }],
+                        by: Vec::new(),
+                    },
+                ],
+            };
+            let err = analyze(&pipeline, &options)
+                .expect_err("out-of-range or non-finite percentile must be rejected");
+            assert!(err.to_string().contains("percentile"), "{bad_pct}: {err}");
+        }
+    }
+
+    #[test]
     fn scalar_function_return_types_and_nullability_follow_catalog() {
         let options = AnalysisOptions::duckdb();
 
@@ -2358,6 +2438,42 @@ mod policy_tests {
                 "{query} produced unexpected diagnostic: {err}"
             );
         }
+    }
+
+    #[test]
+    fn programmatic_ast_rejects_non_finite_float_and_overlong_duration() {
+        let options = AnalysisOptions::duckdb();
+        for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let pipeline = Pipeline {
+                statements: vec![
+                    Statement::From(crate::ast::Source::Table("events".to_string())),
+                    Statement::Where(Expr::BinaryOp {
+                        left: Box::new(Expr::Column("duration_ms".to_string())),
+                        op: BinOp::Gt,
+                        right: Box::new(Expr::Literal(Literal::Float(bad_float))),
+                    }),
+                ],
+            };
+            let err = analyze(&pipeline, &options)
+                .expect_err("non-finite programmatic float literal must be rejected");
+            assert!(err.to_string().contains("finite"), "{bad_float}: {err}");
+        }
+
+        let over_i64_max = (i64::MAX as u64) + 1;
+        let pipeline = Pipeline {
+            statements: vec![
+                Statement::From(crate::ast::Source::Table("events".to_string())),
+                Statement::Timeseries {
+                    interval: crate::ast::Duration {
+                        value: over_i64_max,
+                        unit: crate::ast::DurationUnit::Seconds,
+                    },
+                },
+            ],
+        };
+        let err = analyze(&pipeline, &options)
+            .expect_err("timeseries duration above i64::MAX must be rejected");
+        assert_eq!(err.diagnostics[0].code, "LQL104");
     }
 
     #[test]

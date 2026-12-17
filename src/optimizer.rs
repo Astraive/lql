@@ -25,118 +25,83 @@ pub fn optimize(mut pipeline: TypedPipeline) -> TypedPipeline {
     pipeline
 }
 
+fn empty_scan() -> RelationNode {
+    RelationNode::Scan {
+        source: String::new(),
+        columns: Vec::new(),
+        physical_columns: Vec::new(),
+        filtered: false,
+    }
+}
+
+fn empty_typed_expr() -> TypedExpr {
+    TypedExpr {
+        expr: Expr::Wildcard,
+        field_type: ValueType::Unknown,
+        nullable: true,
+        symbol: None,
+        span: Span::empty(0),
+    }
+}
+
+fn take_relation(node: &mut RelationNode) -> RelationNode {
+    std::mem::replace(node, empty_scan())
+}
+
+fn take_expr(expr: &mut Expr) -> Expr {
+    std::mem::replace(expr, Expr::Wildcard)
+}
+
 /// Optimize a [`RelationNode`] tree bottom-up.
-pub fn optimize_node(node: RelationNode) -> RelationNode {
-    match node {
+pub fn optimize_node(mut node: RelationNode) -> RelationNode {
+    match &mut node {
         RelationNode::Scan { .. } => node,
         RelationNode::Filter {
             input,
             predicate,
             columns,
         } => {
-            let optimized_input = optimize_node(*input);
+            let optimized_input = optimize_node(take_relation(input));
+            let predicate = std::mem::replace(predicate, empty_typed_expr());
+            let columns = std::mem::take(columns);
             optimize_filter(optimized_input, predicate, columns)
         }
-        RelationNode::Extend {
-            input,
-            name,
-            expr,
-            columns,
-        } => RelationNode::Extend {
-            input: Box::new(optimize_node(*input)),
-            name,
-            expr,
-            columns,
-        },
-        RelationNode::Project {
-            input,
-            expressions,
-            columns,
-        } => RelationNode::Project {
-            input: Box::new(optimize_node(*input)),
-            expressions,
-            columns,
-        },
-        RelationNode::Aggregate {
-            input,
-            aggregations,
-            groups,
-            columns,
-        } => RelationNode::Aggregate {
-            input: Box::new(optimize_node(*input)),
-            aggregations,
-            groups,
-            columns,
-        },
-        RelationNode::Distinct {
-            input,
-            expressions,
-            columns,
-        } => RelationNode::Distinct {
-            input: Box::new(optimize_node(*input)),
-            expressions,
-            columns,
-        },
-        RelationNode::Sort {
-            input,
-            keys,
-            columns,
-        } => RelationNode::Sort {
-            input: Box::new(optimize_node(*input)),
-            keys,
-            columns,
-        },
-        RelationNode::Limit {
-            input,
-            count,
-            columns,
-        } => {
-            let optimized_input = optimize_node(*input);
-            match optimized_input {
-                RelationNode::Limit {
-                    input: inner_input,
-                    count: inner_count,
-                    ..
-                } => RelationNode::Limit {
-                    input: inner_input,
-                    count: count.min(inner_count),
-                    columns,
-                },
-                other => RelationNode::Limit {
-                    input: Box::new(other),
-                    count,
-                    columns,
-                },
+        RelationNode::Extend { input, .. }
+        | RelationNode::Project { input, .. }
+        | RelationNode::Aggregate { input, .. }
+        | RelationNode::Distinct { input, .. }
+        | RelationNode::Sort { input, .. }
+        | RelationNode::Offset { input, .. }
+        | RelationNode::TimeSeries { input, .. } => {
+            **input = optimize_node(take_relation(input));
+            node
+        }
+        RelationNode::Limit { input, count, .. } => {
+            let mut optimized_input = optimize_node(take_relation(input));
+            if let RelationNode::Limit {
+                input: inner_input,
+                count: inner_count,
+                ..
+            } = &mut optimized_input
+            {
+                **input = take_relation(inner_input);
+                *count = (*count).min(*inner_count);
+                node
+            } else {
+                **input = optimized_input;
+                node
             }
         }
-        RelationNode::Offset {
-            input,
-            count,
-            columns,
-        } => RelationNode::Offset {
-            input: Box::new(optimize_node(*input)),
-            count,
-            columns,
-        },
-        RelationNode::TimeSeries {
-            input,
-            interval,
-            columns,
-        } => RelationNode::TimeSeries {
-            input: Box::new(optimize_node(*input)),
-            interval,
-            columns,
-        },
     }
 }
 
 /// Optimize a `Filter` node whose `input` has already been optimized.
 fn optimize_filter(
-    input: RelationNode,
+    mut input: RelationNode,
     predicate: TypedExpr,
     columns: Vec<TypedColumn>,
 ) -> RelationNode {
-    match input {
+    match &mut input {
         // Merge adjacent filters in O(1) when below a barrier, preserving
         // inner-then-outer evaluation and bind parameter order.
         RelationNode::Filter {
@@ -144,20 +109,22 @@ fn optimize_filter(
             predicate: inner_predicate,
             ..
         } => {
+            let inner_predicate = std::mem::replace(inner_predicate, empty_typed_expr());
             let merged = combine_and(inner_predicate, predicate);
+            let inner = take_relation(inner_input);
             if matches!(
-                inner_input.as_ref(),
+                inner,
                 RelationNode::Scan { .. }
                     | RelationNode::Limit { .. }
                     | RelationNode::Offset { .. }
             ) {
                 RelationNode::Filter {
-                    input: inner_input,
+                    input: Box::new(inner),
                     predicate: merged,
                     columns,
                 }
             } else {
-                optimize_filter(*inner_input, merged, columns)
+                optimize_filter(inner, merged, columns)
             }
         }
 
@@ -175,17 +142,11 @@ fn optimize_filter(
         // Sort does not change the row set or column values; all conjuncts can
         // safely push below Sort.
         RelationNode::Sort {
-            input: sort_input,
-            keys,
-            columns: sort_columns,
+            input: sort_input, ..
         } => {
             let inner_cols = sort_input.columns().to_vec();
-            let pushed_input = optimize_filter(*sort_input, predicate, inner_cols);
-            RelationNode::Sort {
-                input: Box::new(pushed_input),
-                keys,
-                columns: sort_columns,
-            }
+            **sort_input = optimize_filter(take_relation(sort_input), predicate, inner_cols);
+            input
         }
 
         // Extend: push conjuncts that do not reference the extended/shadowed
@@ -193,8 +154,7 @@ fn optimize_filter(
         RelationNode::Extend {
             input: extend_input,
             name,
-            expr,
-            columns: extend_columns,
+            ..
         } => {
             let input_col_names: HashSet<&str> = extend_input
                 .columns()
@@ -210,20 +170,12 @@ fn optimize_filter(
                         .iter()
                         .all(|col| input_col_names.contains(col.as_str()))
             });
-            let new_input = match pushed {
-                Some(pushed_pred) => {
-                    let inner_cols = extend_input.columns().to_vec();
-                    optimize_filter(*extend_input, pushed_pred, inner_cols)
-                }
-                None => *extend_input,
-            };
-            let rebuilt = RelationNode::Extend {
-                input: Box::new(new_input),
-                name,
-                expr,
-                columns: extend_columns,
-            };
-            wrap_optional_filter(rebuilt, kept, columns)
+            if let Some(pushed_pred) = pushed {
+                let inner_cols = extend_input.columns().to_vec();
+                **extend_input =
+                    optimize_filter(take_relation(extend_input), pushed_pred, inner_cols);
+            }
+            wrap_optional_filter(input, kept, columns)
         }
 
         // Project: push conjuncts that only reference unambiguous direct
@@ -233,27 +185,18 @@ fn optimize_filter(
             expressions,
             columns: proj_columns,
         } => {
-            let passthrough =
-                passthrough_columns(&expressions, &proj_columns, proj_input.columns());
+            let passthrough = passthrough_columns(expressions, proj_columns, proj_input.columns());
             let (pushed, kept) = partition_conjuncts(predicate, |conjunct| {
                 let Some(refs) = collect_column_refs(&conjunct.expr) else {
                     return false;
                 };
                 refs.iter().all(|col| passthrough.contains(col.as_str()))
             });
-            let new_input = match pushed {
-                Some(pushed_pred) => {
-                    let inner_cols = proj_input.columns().to_vec();
-                    optimize_filter(*proj_input, pushed_pred, inner_cols)
-                }
-                None => *proj_input,
-            };
-            let rebuilt = RelationNode::Project {
-                input: Box::new(new_input),
-                expressions,
-                columns: proj_columns,
-            };
-            wrap_optional_filter(rebuilt, kept, columns)
+            if let Some(pushed_pred) = pushed {
+                let inner_cols = proj_input.columns().to_vec();
+                **proj_input = optimize_filter(take_relation(proj_input), pushed_pred, inner_cols);
+            }
+            wrap_optional_filter(input, kept, columns)
         }
 
         // Distinct: row-level deterministic filtering commutes with DISTINCT
@@ -263,73 +206,50 @@ fn optimize_filter(
             expressions,
             columns: dist_columns,
         } => {
-            let passthrough =
-                passthrough_columns(&expressions, &dist_columns, dist_input.columns());
+            let passthrough = passthrough_columns(expressions, dist_columns, dist_input.columns());
             let (pushed, kept) = partition_conjuncts(predicate, |conjunct| {
                 let Some(refs) = collect_column_refs(&conjunct.expr) else {
                     return false;
                 };
                 refs.iter().all(|col| passthrough.contains(col.as_str()))
             });
-            let new_input = match pushed {
-                Some(pushed_pred) => {
-                    let inner_cols = dist_input.columns().to_vec();
-                    optimize_filter(*dist_input, pushed_pred, inner_cols)
-                }
-                None => *dist_input,
-            };
-            let rebuilt = RelationNode::Distinct {
-                input: Box::new(new_input),
-                expressions,
-                columns: dist_columns,
-            };
-            wrap_optional_filter(rebuilt, kept, columns)
+            if let Some(pushed_pred) = pushed {
+                let inner_cols = dist_input.columns().to_vec();
+                **dist_input = optimize_filter(take_relation(dist_input), pushed_pred, inner_cols);
+            }
+            wrap_optional_filter(input, kept, columns)
         }
 
         // Aggregate: push conjuncts only when `groups` is non-empty and every
         // referenced column is an unaliased raw-column group key.
         RelationNode::Aggregate {
             input: agg_input,
-            aggregations,
             groups,
             columns: agg_columns,
+            ..
         } => {
             if groups.is_empty() {
                 // Ungrouped aggregation always emits 1 row even on an empty
                 // input, so pushing a predicate below it would change 0 rows
                 // into 1 row.
                 return RelationNode::Filter {
-                    input: Box::new(RelationNode::Aggregate {
-                        input: agg_input,
-                        aggregations,
-                        groups,
-                        columns: agg_columns,
-                    }),
+                    input: Box::new(input),
                     predicate,
                     columns,
                 };
             }
-            let group_keys = unaliased_group_keys(&groups, &agg_columns);
+            let group_keys = unaliased_group_keys(groups, agg_columns);
             let (pushed, kept) = partition_conjuncts(predicate, |conjunct| {
                 let Some(refs) = collect_column_refs(&conjunct.expr) else {
                     return false;
                 };
                 !refs.is_empty() && refs.iter().all(|col| group_keys.contains(col.as_str()))
             });
-            let new_input = match pushed {
-                Some(pushed_pred) => {
-                    let inner_cols = agg_input.columns().to_vec();
-                    optimize_filter(*agg_input, pushed_pred, inner_cols)
-                }
-                None => *agg_input,
-            };
-            let rebuilt = RelationNode::Aggregate {
-                input: Box::new(new_input),
-                aggregations,
-                groups,
-                columns: agg_columns,
-            };
-            wrap_optional_filter(rebuilt, kept, columns)
+            if let Some(pushed_pred) = pushed {
+                let inner_cols = agg_input.columns().to_vec();
+                **agg_input = optimize_filter(take_relation(agg_input), pushed_pred, inner_cols);
+            }
+            wrap_optional_filter(input, kept, columns)
         }
     }
 }
@@ -379,36 +299,31 @@ where
     (join_and_conjuncts(pushed), join_and_conjuncts(kept))
 }
 
-fn split_and_conjuncts(expr: TypedExpr, out: &mut Vec<TypedExpr>) {
-    match expr.expr {
-        Expr::BinaryOp {
-            left,
-            op: BinOp::And,
-            right,
-        } => {
-            let left_typed = TypedExpr {
-                expr: *left,
-                field_type: ValueType::Bool,
-                nullable: expr.nullable,
-                symbol: None,
-                span: expr.span,
-            };
-            let right_typed = TypedExpr {
-                expr: *right,
-                field_type: ValueType::Bool,
-                nullable: expr.nullable,
-                symbol: None,
-                span: expr.span,
-            };
-            split_and_conjuncts(left_typed, out);
-            split_and_conjuncts(right_typed, out);
-        }
-        other => {
-            out.push(TypedExpr {
-                expr: other,
-                ..expr
-            });
-        }
+fn split_and_conjuncts(mut expr: TypedExpr, out: &mut Vec<TypedExpr>) {
+    if let Expr::BinaryOp {
+        left,
+        op: BinOp::And,
+        right,
+    } = &mut expr.expr
+    {
+        let left_typed = TypedExpr {
+            expr: take_expr(left),
+            field_type: ValueType::Bool,
+            nullable: expr.nullable,
+            symbol: None,
+            span: expr.span,
+        };
+        let right_typed = TypedExpr {
+            expr: take_expr(right),
+            field_type: ValueType::Bool,
+            nullable: expr.nullable,
+            symbol: None,
+            span: expr.span,
+        };
+        split_and_conjuncts(left_typed, out);
+        split_and_conjuncts(right_typed, out);
+    } else {
+        out.push(expr);
     }
 }
 

@@ -2,7 +2,7 @@ pub mod clickhouse;
 pub mod duckdb;
 
 use crate::ast::{AggFunction, BinOp, Expr, Literal, NullsOrder, Order, UnaryOp};
-use crate::error::{Diagnostic, DiagnosticBundle, Span};
+use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
 use crate::escape::{quote_identifier, quote_string_literal};
 use crate::functions::{is_builtin_function, validate_function_arity};
 use crate::ir::{
@@ -12,6 +12,12 @@ use crate::ir::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
+
+/// Defensive ceiling on the length of a `RelationNode` chain rendered to SQL.
+const MAX_RENDER_RELATION_DEPTH: usize = 512;
+
+/// Defensive ceiling on expression nesting depth during SQL rendering.
+const MAX_RENDER_EXPR_DEPTH: usize = crate::parser::DEFAULT_MAX_DEPTH + 32;
 
 /// Target database dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +71,7 @@ pub fn render(pipeline: &TypedPipeline, target: Target) -> Result<CompiledQuery,
         target,
         bindings: Vec::new(),
     };
-    let block = build_select_block(&pipeline.root);
+    let block = build_select_block(&pipeline.root)?;
     let mut sql = String::with_capacity(256);
     write_select_block(&block, &mut sql, &mut ctx)?;
     Ok(CompiledQuery {
@@ -196,14 +202,41 @@ impl<'a> SelectBlock<'a> {
     }
 }
 
-fn build_select_block(node: &RelationNode) -> SelectBlock<'_> {
-    match node {
-        RelationNode::Scan {
+fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, DiagnosticBundle> {
+    let mut chain = Vec::new();
+    let mut current = root;
+    loop {
+        if chain.len() >= MAX_RENDER_RELATION_DEPTH {
+            return Err(LqlError::RecursionLimitExceeded {
+                max_depth: MAX_RENDER_RELATION_DEPTH,
+            }
+            .bundle());
+        }
+        chain.push(current);
+        match current {
+            RelationNode::Scan { .. } => break,
+            RelationNode::Filter { input, .. }
+            | RelationNode::Extend { input, .. }
+            | RelationNode::Project { input, .. }
+            | RelationNode::Aggregate { input, .. }
+            | RelationNode::Distinct { input, .. }
+            | RelationNode::Sort { input, .. }
+            | RelationNode::Limit { input, .. }
+            | RelationNode::Offset { input, .. }
+            | RelationNode::TimeSeries { input, .. } => {
+                current = input;
+            }
+        }
+    }
+
+    let mut iter = chain.into_iter().rev();
+    let mut block = match iter.next() {
+        Some(RelationNode::Scan {
             source,
             columns,
             physical_columns,
             filtered,
-        } => {
+        }) => {
             let needs_physical_projection =
                 columns.is_empty() || !physical_columns.is_empty() || *filtered;
             SelectBlock {
@@ -223,124 +256,111 @@ fn build_select_block(node: &RelationNode) -> SelectBlock<'_> {
                 offset: None,
             }
         }
-        RelationNode::Filter {
-            input, predicate, ..
-        } => {
-            let mut block = build_select_block(input);
-            if !block.can_accept_filter() {
-                block = SelectBlock::wrap(block);
+        _ => unreachable!("RelationNode chain always terminates in Scan"),
+    };
+
+    for node in iter {
+        match node {
+            RelationNode::Scan { .. } => unreachable!("Scan only appears at bottom of chain"),
+            RelationNode::Filter { predicate, .. } => {
+                if !block.can_accept_filter() {
+                    block = SelectBlock::wrap(block);
+                }
+                block.where_clauses.push(predicate);
             }
-            block.where_clauses.push(predicate);
-            block
-        }
-        RelationNode::Extend {
-            input,
-            name,
-            expr,
-            columns,
-        } => {
-            let wildcard = input.preserves_wildcard_output()
-                && !input.columns().iter().any(|column| column.name == *name);
-            let mut block = build_select_block(input);
-            if !block.can_accept_projection() {
-                block = SelectBlock::wrap(block);
-            }
-            block.projection = Projection::Extend {
-                wildcard,
+            RelationNode::Extend {
+                input,
                 name,
                 expr,
                 columns,
-            };
-            block
-        }
-        RelationNode::Project {
-            input,
-            expressions,
-            columns,
-        } => {
-            let mut block = build_select_block(input);
-            if !block.can_accept_projection() {
-                block = SelectBlock::wrap(block);
+            } => {
+                let wildcard = input.preserves_wildcard_output()
+                    && !input.columns().iter().any(|column| column.name == *name);
+                if !block.can_accept_projection() {
+                    block = SelectBlock::wrap(block);
+                }
+                block.projection = Projection::Extend {
+                    wildcard,
+                    name,
+                    expr,
+                    columns,
+                };
             }
-            block.projection = Projection::Project {
-                distinct: false,
+            RelationNode::Project {
+                input,
                 expressions,
-                input_columns: input.columns(),
                 columns,
-            };
-            block
-        }
-        RelationNode::Distinct {
-            input,
-            expressions,
-            columns,
-        } => {
-            let mut block = build_select_block(input);
-            if !block.can_accept_projection() {
-                block = SelectBlock::wrap(block);
+            } => {
+                if !block.can_accept_projection() {
+                    block = SelectBlock::wrap(block);
+                }
+                block.projection = Projection::Project {
+                    distinct: false,
+                    expressions,
+                    input_columns: input.columns(),
+                    columns,
+                };
             }
-            block.projection = Projection::Project {
-                distinct: true,
+            RelationNode::Distinct {
+                input,
                 expressions,
-                input_columns: input.columns(),
                 columns,
-            };
-            block
-        }
-        RelationNode::Aggregate {
-            input,
-            aggregations,
-            groups,
-            columns,
-        } => {
-            let mut block = build_select_block(input);
-            if !block.can_accept_projection() {
-                block = SelectBlock::wrap(block);
+            } => {
+                if !block.can_accept_projection() {
+                    block = SelectBlock::wrap(block);
+                }
+                block.projection = Projection::Project {
+                    distinct: true,
+                    expressions,
+                    input_columns: input.columns(),
+                    columns,
+                };
             }
-            block.projection = Projection::Aggregate {
-                groups,
+            RelationNode::Aggregate {
                 aggregations,
+                groups,
                 columns,
-            };
-            block
-        }
-        RelationNode::TimeSeries {
-            input, interval, ..
-        } => {
-            let mut block = build_select_block(input);
-            if !block.can_accept_projection() {
-                block = SelectBlock::wrap(block);
+                ..
+            } => {
+                if !block.can_accept_projection() {
+                    block = SelectBlock::wrap(block);
+                }
+                block.projection = Projection::Aggregate {
+                    groups,
+                    aggregations,
+                    columns,
+                };
             }
-            block.projection = Projection::TimeSeries { interval };
-            block
-        }
-        RelationNode::Sort { input, keys, .. } => {
-            let mut block = build_select_block(input);
-            if !block.can_accept_sort(keys) {
-                block = SelectBlock::wrap(block);
+            RelationNode::TimeSeries { interval, .. } => {
+                if !block.can_accept_projection() {
+                    block = SelectBlock::wrap(block);
+                }
+                block.projection = Projection::TimeSeries { interval };
             }
-            block.order_by = Some(keys);
-            block
-        }
-        RelationNode::Offset { input, count, .. } => {
-            let mut block = build_select_block(input);
-            // SQL evaluates OFFSET before LIMIT, so `limit N | offset M` must
-            // stay separate while `offset M | limit N` fuses into one block.
-            if block.offset.is_some() || block.limit.is_some() {
-                block = SelectBlock::wrap(block);
+            RelationNode::Sort { keys, .. } => {
+                if !block.can_accept_sort(keys) {
+                    block = SelectBlock::wrap(block);
+                }
+                block.order_by = Some(keys);
             }
-            block.offset = Some(*count);
-            block
-        }
-        RelationNode::Limit { input, count, .. } => {
-            let mut block = build_select_block(input);
-            if block.limit.is_some() {
-                block = SelectBlock::wrap(block);
+            RelationNode::Offset { count, .. } => {
+                // SQL evaluates OFFSET before LIMIT, so `limit N | offset M` must
+                // stay separate while `offset M | limit N` fuses into one block.
+                if block.offset.is_some() || block.limit.is_some() {
+                    block = SelectBlock::wrap(block);
+                }
+                block.offset = Some(*count);
             }
-            block.limit = Some(*count);
-            block
+            RelationNode::Limit { count, .. } => {
+                if block.limit.is_some() {
+                    block = SelectBlock::wrap(block);
+                }
+                block.limit = Some(*count);
+            }
         }
     }
+
+    Ok(block)
 }
 
 fn write_select_block(
@@ -356,7 +376,7 @@ fn write_select_block(
                 out,
                 "SELECT b.{ts_col} AS {ts_col}, COUNT(*) AS {count_col} FROM (SELECT "
             );
-            write_timeseries_bucket(interval, out, ctx);
+            write_timeseries_bucket(interval, out, ctx)?;
             let _ = write!(out, " AS {ts_col}");
             write_from_and_where(block, out, ctx)?;
             let _ = write!(out, ") AS b GROUP BY b.{ts_col}");
@@ -371,7 +391,7 @@ fn write_select_block(
         columns,
     } = &block.projection
     {
-        if let Some(plan) = build_dedup_aggregate_plan(aggregations, ctx.target) {
+        if let Some(plan) = build_dedup_aggregate_plan(aggregations, ctx.target)? {
             return write_dedup_aggregate_block(
                 block,
                 groups,
@@ -522,7 +542,7 @@ fn write_select_block(
         Projection::TimeSeries { interval } => {
             let ts_col = quote_identifier("timestamp", ctx.target);
             let count_col = quote_identifier("count", ctx.target);
-            write_timeseries_bucket(interval, out, ctx);
+            write_timeseries_bucket(interval, out, ctx)?;
             let _ = write!(out, " AS {ts_col}, COUNT(*) AS {count_col}");
         }
     }
@@ -537,7 +557,7 @@ fn write_select_block(
         Projection::TimeSeries { interval } => {
             out.push_str(" GROUP BY ");
             match ctx.target {
-                Target::ClickHouse => write_timeseries_bucket(interval, out, ctx),
+                Target::ClickHouse => write_timeseries_bucket(interval, out, ctx)?,
                 Target::DuckDB | Target::PostgreSQL => out.push('1'),
             }
         }
@@ -654,34 +674,44 @@ fn write_timeseries_bucket(
     interval: &crate::ast::Duration,
     out: &mut String,
     ctx: &mut RenderContext,
-) {
+) -> Result<(), DiagnosticBundle> {
     let ts_col = quote_identifier("timestamp", ctx.target);
     match ctx.target {
         Target::DuckDB => {
             out.push_str("time_bucket(");
-            write_duration(interval, out, ctx);
+            write_duration(interval, out, ctx)?;
             let _ = write!(out, ", q.{ts_col})");
         }
         Target::ClickHouse => {
             let _ = write!(out, "toStartOfInterval(q.{ts_col}, ");
-            write_duration(interval, out, ctx);
+            write_duration(interval, out, ctx)?;
             out.push(')');
         }
         Target::PostgreSQL => {
             out.push_str("date_bin(");
-            write_duration(interval, out, ctx);
+            write_duration(interval, out, ctx)?;
             let _ = write!(out, ", q.{ts_col}, TIMESTAMP 'epoch')");
         }
     }
+    Ok(())
 }
 
-fn percentile_fraction(func: &AggFunction) -> Option<f64> {
+fn percentile_fraction(func: &AggFunction) -> Result<Option<f64>, DiagnosticBundle> {
     match func {
-        AggFunction::P50 => Some(0.5),
-        AggFunction::P95 => Some(0.95),
-        AggFunction::P99 => Some(0.99),
-        AggFunction::Percentile(p) => Some(*p / 100.0),
-        _ => None,
+        AggFunction::P50 => Ok(Some(0.5)),
+        AggFunction::P95 => Ok(Some(0.95)),
+        AggFunction::P99 => Ok(Some(0.99)),
+        AggFunction::Percentile(p) => {
+            if !p.is_finite() || !(0.0..=100.0).contains(p) {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL201",
+                    "percentile() must be a finite number between 0 and 100",
+                    Some(Span::empty(0)),
+                )));
+            }
+            Ok(Some(*p / 100.0))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -705,13 +735,13 @@ struct DedupAggregatePlan<'a> {
 fn build_dedup_aggregate_plan<'a>(
     aggregations: &'a [TypedAggregation],
     target: Target,
-) -> Option<DedupAggregatePlan<'a>> {
+) -> Result<Option<DedupAggregatePlan<'a>>, DiagnosticBundle> {
     let mut percentile_batches: Vec<PercentileBatch<'a>> = Vec::new();
     let mut pg_last_args: Vec<&'a TypedExpr> = Vec::new();
     let mut plans = Vec::with_capacity(aggregations.len());
 
     for (idx, agg) in aggregations.iter().enumerate() {
-        if let Some(pct) = percentile_fraction(&agg.function) {
+        if let Some(pct) = percentile_fraction(&agg.function)? {
             if let Some(arg) = &agg.arg {
                 if let Some((batch_index, batch)) = percentile_batches
                     .iter_mut()
@@ -769,14 +799,14 @@ fn build_dedup_aggregate_plan<'a>(
     let has_batched_percentiles = percentile_batches.iter().any(|b| b.members.len() >= 2);
     let has_pg_last = !pg_last_args.is_empty();
     if !has_batched_percentiles && !has_pg_last {
-        return None;
+        return Ok(None);
     }
 
-    Some(DedupAggregatePlan {
+    Ok(Some(DedupAggregatePlan {
         percentile_batches,
         pg_last_args,
         plans,
-    })
+    }))
 }
 
 fn write_dedup_aggregate_block(
@@ -1023,7 +1053,7 @@ fn write_aggregate_expr(
             }
         },
         (func, Some(arg)) => {
-            let pct = percentile_fraction(func).unwrap_or(0.5);
+            let pct = percentile_fraction(func)?.unwrap_or(0.5);
             match ctx.target {
                 Target::DuckDB => {
                     out.push_str("quantile_cont(");
@@ -1077,34 +1107,31 @@ fn write_expr(
     ctx: &mut RenderContext,
     alias: &str,
 ) -> Result<(), DiagnosticBundle> {
-    match &expr.expr {
-        Expr::Alias { expr, .. } => write_raw_expr(expr, out, ctx, alias),
-        Expr::Literal(lit) => {
-            write_literal(lit, &expr.field_type, out, ctx);
-            Ok(())
-        }
-        _ => write_raw_expr_with_span(&expr.expr, expr.span, out, ctx, alias),
-    }
+    write_expr_with_depth(&expr.expr, &expr.field_type, expr.span, out, ctx, alias, 0)
 }
 
-fn write_raw_expr(
+fn write_expr_with_depth(
     expr: &Expr,
-    out: &mut String,
-    ctx: &mut RenderContext,
-    alias: &str,
-) -> Result<(), DiagnosticBundle> {
-    write_raw_expr_with_span(expr, Span::empty(0), out, ctx, alias)
-}
-
-fn write_raw_expr_with_span(
-    expr: &Expr,
+    field_type: &ValueType,
     span: Span,
     out: &mut String,
     ctx: &mut RenderContext,
     alias: &str,
+    depth: usize,
 ) -> Result<(), DiagnosticBundle> {
+    if depth > MAX_RENDER_EXPR_DEPTH {
+        return Err(LqlError::RecursionLimitExceeded {
+            max_depth: MAX_RENDER_EXPR_DEPTH,
+        }
+        .bundle());
+    }
+    let next_depth = depth + 1;
+    let unknown = ValueType::Unknown;
+    let empty_span = Span::empty(0);
     match expr {
-        Expr::Alias { expr, .. } => write_raw_expr(expr, out, ctx, alias),
+        Expr::Alias { expr, .. } => {
+            write_expr_with_depth(expr, &unknown, empty_span, out, ctx, alias, next_depth)
+        }
         Expr::Column(name) => {
             if name == "*" {
                 out.push('*');
@@ -1120,10 +1147,7 @@ fn write_raw_expr_with_span(
             format!("missing parameter '${name}'"),
             Some(span),
         ))),
-        Expr::Literal(lit) => {
-            write_literal(lit, &ValueType::Unknown, out, ctx);
-            Ok(())
-        }
+        Expr::Literal(lit) => write_literal(lit, field_type, out, ctx),
         Expr::Wildcard => {
             out.push('*');
             Ok(())
@@ -1133,7 +1157,7 @@ fn write_raw_expr_with_span(
                 UnaryOp::Not => out.push_str("NOT ("),
                 UnaryOp::Neg => out.push_str("-("),
             }
-            write_raw_expr(inner, out, ctx, alias)?;
+            write_expr_with_depth(inner, &unknown, empty_span, out, ctx, alias, next_depth)?;
             out.push(')');
             Ok(())
         }
@@ -1141,7 +1165,7 @@ fn write_raw_expr_with_span(
             if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
                 let value = if is_null_expr(left) { right } else { left };
                 out.push('(');
-                write_raw_expr(value, out, ctx, alias)?;
+                write_expr_with_depth(value, &unknown, empty_span, out, ctx, alias, next_depth)?;
                 if matches!(op, BinOp::Neq) {
                     out.push_str(" IS NOT NULL)");
                 } else {
@@ -1154,62 +1178,94 @@ fn write_raw_expr_with_span(
                 BinOp::Contains | BinOp::Has => match ctx.target {
                     Target::DuckDB => {
                         out.push_str("contains(");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(", ");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push(')');
                     }
                     Target::ClickHouse => {
                         out.push_str("position(");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(", ");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(") > 0");
                     }
                     Target::PostgreSQL => {
                         out.push_str("POSITION(");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(" IN ");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(") > 0");
                     }
                 },
                 BinOp::StartsWith => match ctx.target {
                     Target::DuckDB | Target::PostgreSQL => {
                         out.push_str("starts_with(");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(", ");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push(')');
                     }
                     Target::ClickHouse => {
                         out.push_str("startsWith(");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(", ");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push(')');
                     }
                 },
                 BinOp::EndsWith => match ctx.target {
                     Target::DuckDB => {
                         out.push_str("ends_with(");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(", ");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push(')');
                     }
                     Target::ClickHouse => {
                         out.push_str("endsWith(");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(", ");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push(')');
                     }
                     Target::PostgreSQL => {
                         out.push_str("starts_with(reverse(");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str("), reverse(");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str("))");
                     }
                 },
@@ -1219,9 +1275,13 @@ fn write_raw_expr_with_span(
                             out.push_str("NOT ");
                         }
                         out.push_str("regexp_matches(");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(", ");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push(')');
                     }
                     Target::ClickHouse => {
@@ -1229,31 +1289,43 @@ fn write_raw_expr_with_span(
                             out.push_str("NOT ");
                         }
                         out.push_str("match(");
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push_str(", ");
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         out.push(')');
                     }
                     Target::PostgreSQL => {
-                        write_raw_expr(left, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                         if matches!(op, BinOp::NotMatches) {
                             out.push_str(" !~ ");
                         } else {
                             out.push_str(" ~ ");
                         }
-                        write_raw_expr(right, out, ctx, alias)?;
+                        write_expr_with_depth(
+                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                        )?;
                     }
                 },
                 BinOp::Div if ctx.target == Target::PostgreSQL => {
                     out.push_str("CAST(");
-                    write_raw_expr(left, out, ctx, alias)?;
+                    write_expr_with_depth(left, &unknown, empty_span, out, ctx, alias, next_depth)?;
                     out.push_str(" AS DOUBLE PRECISION) / ");
-                    write_raw_expr(right, out, ctx, alias)?;
+                    write_expr_with_depth(
+                        right, &unknown, empty_span, out, ctx, alias, next_depth,
+                    )?;
                 }
                 _ => {
-                    write_raw_expr(left, out, ctx, alias)?;
+                    write_expr_with_depth(left, &unknown, empty_span, out, ctx, alias, next_depth)?;
                     let _ = write!(out, " {op} ");
-                    write_raw_expr(right, out, ctx, alias)?;
+                    write_expr_with_depth(
+                        right, &unknown, empty_span, out, ctx, alias, next_depth,
+                    )?;
                 }
             }
             out.push(')');
@@ -1269,7 +1341,7 @@ fn write_raw_expr_with_span(
             if wrap_ch_null {
                 out.push('(');
             }
-            write_raw_expr(value, out, ctx, alias)?;
+            write_expr_with_depth(value, &unknown, empty_span, out, ctx, alias, next_depth)?;
             if *negated {
                 out.push_str(" NOT IN (");
             } else {
@@ -1279,7 +1351,7 @@ fn write_raw_expr_with_span(
                 if idx > 0 {
                     out.push_str(", ");
                 }
-                write_raw_expr(v, out, ctx, alias)?;
+                write_expr_with_depth(v, &unknown, empty_span, out, ctx, alias, next_depth)?;
             }
             out.push(')');
             // ClickHouse's default `transform_null_in = 0` treats NULL in an IN/NOT IN
@@ -1300,15 +1372,15 @@ fn write_raw_expr_with_span(
             negated,
         } => {
             out.push('(');
-            write_raw_expr(value, out, ctx, alias)?;
+            write_expr_with_depth(value, &unknown, empty_span, out, ctx, alias, next_depth)?;
             if *negated {
                 out.push_str(" NOT BETWEEN ");
             } else {
                 out.push_str(" BETWEEN ");
             }
-            write_raw_expr(low, out, ctx, alias)?;
+            write_expr_with_depth(low, &unknown, empty_span, out, ctx, alias, next_depth)?;
             out.push_str(" AND ");
-            write_raw_expr(high, out, ctx, alias)?;
+            write_expr_with_depth(high, &unknown, empty_span, out, ctx, alias, next_depth)?;
             out.push(')');
             Ok(())
         }
@@ -1328,14 +1400,20 @@ fn write_raw_expr_with_span(
                     Some(span),
                 )));
             }
+            let write_arg = |arg: &Expr,
+                             out: &mut String,
+                             ctx: &mut RenderContext|
+             -> Result<(), DiagnosticBundle> {
+                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, alias, next_depth)
+            };
             match lower.as_str() {
                 "if" => {
                     out.push_str("CASE WHEN ");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push_str(" THEN ");
-                    write_raw_expr(&args[1], out, ctx, alias)?;
+                    write_arg(&args[1], out, ctx)?;
                     out.push_str(" ELSE ");
-                    write_raw_expr(&args[2], out, ctx, alias)?;
+                    write_arg(&args[2], out, ctx)?;
                     out.push_str(" END");
                 }
                 "ago" => {
@@ -1343,26 +1421,26 @@ fn write_raw_expr_with_span(
                         Target::DuckDB => out.push_str("CAST(NOW() AS TIMESTAMP) - "),
                         Target::ClickHouse | Target::PostgreSQL => out.push_str("NOW() - "),
                     }
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                 }
                 "tolower" => {
                     out.push_str("LOWER(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "toupper" => {
                     out.push_str("UPPER(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "strlen" => {
                     out.push_str("LENGTH(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "trim" => {
                     out.push_str("TRIM(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "substring" => {
@@ -1370,85 +1448,85 @@ fn write_raw_expr_with_span(
                         Target::ClickHouse => out.push_str("substring("),
                         Target::DuckDB | Target::PostgreSQL => out.push_str("SUBSTRING("),
                     }
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push_str(", ");
-                    write_raw_expr(&args[1], out, ctx, alias)?;
+                    write_arg(&args[1], out, ctx)?;
                     out.push_str(", ");
-                    write_raw_expr(&args[2], out, ctx, alias)?;
+                    write_arg(&args[2], out, ctx)?;
                     out.push(')');
                 }
                 "typeof" => {
-                    write_typeof(&args[0], out, ctx, alias)?;
+                    write_typeof(&args[0], out, ctx, alias, next_depth)?;
                 }
                 "replace" => {
                     match ctx.target {
                         Target::ClickHouse => out.push_str("replaceAll("),
                         Target::DuckDB | Target::PostgreSQL => out.push_str("REPLACE("),
                     }
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push_str(", ");
-                    write_raw_expr(&args[1], out, ctx, alias)?;
+                    write_arg(&args[1], out, ctx)?;
                     out.push_str(", ");
-                    write_raw_expr(&args[2], out, ctx, alias)?;
+                    write_arg(&args[2], out, ctx)?;
                     out.push(')');
                 }
                 "to_string" => match ctx.target {
                     Target::DuckDB => {
                         out.push_str("CAST(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(" AS VARCHAR)");
                     }
                     Target::ClickHouse => {
                         out.push_str("toString(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push(')');
                     }
                     Target::PostgreSQL => {
                         out.push_str("CAST(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(" AS TEXT)");
                     }
                 },
                 "to_int" => match ctx.target {
                     Target::DuckDB | Target::PostgreSQL => {
                         out.push_str("CAST(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(" AS BIGINT)");
                     }
                     Target::ClickHouse => {
                         out.push_str("toInt64(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push(')');
                     }
                 },
                 "to_float" => match ctx.target {
                     Target::DuckDB => {
                         out.push_str("CAST(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(" AS DOUBLE)");
                     }
                     Target::ClickHouse => {
                         out.push_str("toFloat64(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push(')');
                     }
                     Target::PostgreSQL => {
                         out.push_str("CAST(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(" AS DOUBLE PRECISION)");
                     }
                 },
                 "abs" => {
                     out.push_str("ABS(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "round" => {
                     if ctx.target == Target::PostgreSQL && args.len() == 2 {
                         out.push_str("CAST(ROUND(CAST(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(" AS NUMERIC), CAST(");
-                        write_raw_expr(&args[1], out, ctx, alias)?;
+                        write_arg(&args[1], out, ctx)?;
                         out.push_str(" AS INTEGER)) AS DOUBLE PRECISION)");
                     } else {
                         out.push_str("ROUND(");
@@ -1456,24 +1534,24 @@ fn write_raw_expr_with_span(
                             if idx > 0 {
                                 out.push_str(", ");
                             }
-                            write_raw_expr(a, out, ctx, alias)?;
+                            write_arg(a, out, ctx)?;
                         }
                         out.push(')');
                     }
                 }
                 "floor" => {
                     out.push_str("FLOOR(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "ceil" => {
                     out.push_str("CEIL(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "sqrt" => {
                     out.push_str("SQRT(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "log" => {
@@ -1481,7 +1559,7 @@ fn write_raw_expr_with_span(
                         Target::ClickHouse => out.push_str("log("),
                         Target::DuckDB | Target::PostgreSQL => out.push_str("LN("),
                     }
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "coalesce" => {
@@ -1490,7 +1568,7 @@ fn write_raw_expr_with_span(
                         if idx > 0 {
                             out.push_str(", ");
                         }
-                        write_raw_expr(a, out, ctx, alias)?;
+                        write_arg(a, out, ctx)?;
                     }
                     out.push(')');
                 }
@@ -1500,12 +1578,12 @@ fn write_raw_expr_with_span(
                 },
                 "isempty" => {
                     out.push_str("(COALESCE(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push_str(", '') = '')");
                 }
                 "isnotempty" => {
                     out.push_str("(COALESCE(");
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push_str(", '') != '')");
                 }
                 "array_length" => {
@@ -1514,56 +1592,56 @@ fn write_raw_expr_with_span(
                         Target::ClickHouse => out.push_str("length("),
                         Target::PostgreSQL => out.push_str("CARDINALITY("),
                     }
-                    write_raw_expr(&args[0], out, ctx, alias)?;
+                    write_arg(&args[0], out, ctx)?;
                     out.push(')');
                 }
                 "split" => match ctx.target {
                     Target::DuckDB => {
                         out.push_str("STRING_SPLIT(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(", ");
-                        write_raw_expr(&args[1], out, ctx, alias)?;
+                        write_arg(&args[1], out, ctx)?;
                         out.push(')');
                     }
                     Target::ClickHouse => {
                         out.push_str("if(isNull(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(") OR isNull(");
-                        write_raw_expr(&args[1], out, ctx, alias)?;
+                        write_arg(&args[1], out, ctx)?;
                         out.push_str("), emptyArrayString(), splitByString(ifNull(");
-                        write_raw_expr(&args[1], out, ctx, alias)?;
+                        write_arg(&args[1], out, ctx)?;
                         out.push_str(", ''), ifNull(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(", '')))");
                     }
                     Target::PostgreSQL => {
                         out.push_str("string_to_array(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(", ");
-                        write_raw_expr(&args[1], out, ctx, alias)?;
+                        write_arg(&args[1], out, ctx)?;
                         out.push(')');
                     }
                 },
                 "bin" => match ctx.target {
                     Target::DuckDB => {
                         out.push_str("time_bucket(");
-                        write_raw_expr(&args[1], out, ctx, alias)?;
+                        write_arg(&args[1], out, ctx)?;
                         out.push_str(", ");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push(')');
                     }
                     Target::ClickHouse => {
                         out.push_str("toStartOfInterval(");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(", ");
-                        write_raw_expr(&args[1], out, ctx, alias)?;
+                        write_arg(&args[1], out, ctx)?;
                         out.push(')');
                     }
                     Target::PostgreSQL => {
                         out.push_str("date_bin(");
-                        write_raw_expr(&args[1], out, ctx, alias)?;
+                        write_arg(&args[1], out, ctx)?;
                         out.push_str(", ");
-                        write_raw_expr(&args[0], out, ctx, alias)?;
+                        write_arg(&args[0], out, ctx)?;
                         out.push_str(", TIMESTAMP 'epoch')");
                     }
                 },
@@ -1611,27 +1689,31 @@ fn write_typeof(
     out: &mut String,
     ctx: &mut RenderContext,
     alias: &str,
+    depth: usize,
 ) -> Result<(), DiagnosticBundle> {
     fn write_type_expr(
         arg: &Expr,
         out: &mut String,
         ctx: &mut RenderContext,
         alias: &str,
+        depth: usize,
     ) -> Result<(), DiagnosticBundle> {
+        let unknown = ValueType::Unknown;
+        let empty_span = Span::empty(0);
         match ctx.target {
             Target::DuckDB => {
                 out.push_str("LOWER(TYPEOF(");
-                write_raw_expr(arg, out, ctx, alias)?;
+                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, alias, depth)?;
                 out.push_str("))");
             }
             Target::ClickHouse => {
                 out.push_str("lower(replaceRegexpOne(replaceRegexpOne(toTypeName(");
-                write_raw_expr(arg, out, ctx, alias)?;
+                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, alias, depth)?;
                 out.push_str("), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1'))");
             }
             Target::PostgreSQL => {
                 out.push_str("LOWER(CAST(pg_typeof(");
-                write_raw_expr(arg, out, ctx, alias)?;
+                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, alias, depth)?;
                 out.push_str(") AS TEXT))");
             }
         }
@@ -1642,122 +1724,135 @@ fn write_typeof(
     match ctx.target {
         Target::DuckDB => {
             out.push_str("WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE '%[]' OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'array%' OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'list%' THEN 'array' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'boolean' THEN 'bool' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('float', 'double') THEN 'float' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'decimal%' THEN 'decimal' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'varchar' THEN 'string' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'timestamp%' OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'date' THEN 'timestamp' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'interval' THEN 'duration' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'json' THEN 'json' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'struct%' OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'map%' THEN 'object' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" END");
         }
         Target::ClickHouse => {
             out.push_str("WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'array(%' THEN 'array' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'bool' THEN 'bool' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('float32', 'float64') THEN 'float' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'decimal%' THEN 'decimal' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('string', 'uuid') OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'fixedstring%' THEN 'string' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'datetime%' OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('date', 'date32') THEN 'timestamp' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'interval%' THEN 'duration' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'json' OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'object%' THEN 'json' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'map(%' OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'tuple(%' THEN 'object' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'nothing' THEN 'unknown' ELSE ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" END");
         }
         Target::PostgreSQL => {
             out.push_str("WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE '%[]' THEN 'array' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'boolean' THEN 'bool' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('real', 'double precision') THEN 'float' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'numeric%' THEN 'decimal' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('text', 'bpchar', 'name', 'uuid') OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'character%' THEN 'string' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" LIKE 'timestamp%' OR ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'date' THEN 'timestamp' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" = 'interval' THEN 'duration' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('json', 'jsonb') THEN 'json' WHEN ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" IN ('record', 'hstore') THEN 'object' ELSE ");
-            write_type_expr(arg, out, ctx, alias)?;
+            write_type_expr(arg, out, ctx, alias, depth)?;
             out.push_str(" END");
         }
     }
     Ok(())
 }
 
-fn write_literal(lit: &Literal, ty: &ValueType, out: &mut String, ctx: &mut RenderContext) {
+fn write_literal(
+    lit: &Literal,
+    ty: &ValueType,
+    out: &mut String,
+    ctx: &mut RenderContext,
+) -> Result<(), DiagnosticBundle> {
     if let Literal::Duration(duration) = lit {
-        write_duration(duration, out, ctx);
-        return;
+        return write_duration(duration, out, ctx);
     }
     if matches!(lit, Literal::Null) {
         out.push_str("NULL");
-        return;
+        return Ok(());
     }
     let (value, inferred) = match lit {
         Literal::String(s) => (json!(s), ValueType::String),
         Literal::Timestamp(s) => (json!(s), ValueType::Timestamp),
         Literal::Dynamic(value) => (value.clone(), ValueType::Dynamic),
         Literal::Integer(n) => (json!(n), ValueType::Int),
-        Literal::Float(n) => (json!(n), ValueType::Float),
+        Literal::Float(n) => {
+            if !n.is_finite() {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL200",
+                    format!("float literal '{n}' must be finite"),
+                    Some(Span::empty(0)),
+                )));
+            }
+            (json!(n), ValueType::Float)
+        }
         Literal::Bool(b) => (json!(b), ValueType::Bool),
         Literal::Null | Literal::Duration(_) => unreachable!("null and duration handled above"),
     };
@@ -1767,9 +1862,24 @@ fn write_literal(lit: &Literal, ty: &ValueType, out: &mut String, ctx: &mut Rend
         ty.clone()
     };
     bind_into(out, ctx, bound_ty, value);
+    Ok(())
 }
 
-fn write_duration(duration: &crate::ast::Duration, out: &mut String, ctx: &mut RenderContext) {
+fn write_duration(
+    duration: &crate::ast::Duration,
+    out: &mut String,
+    ctx: &mut RenderContext,
+) -> Result<(), DiagnosticBundle> {
+    if duration.value > i64::MAX as u64 {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL104",
+            format!(
+                "duration value {} exceeds maximum supported 64-bit signed integer",
+                duration.value
+            ),
+            Some(Span::empty(0)),
+        )));
+    }
     match ctx.target {
         Target::DuckDB | Target::PostgreSQL => {
             let unit = match duration.unit {
@@ -1799,6 +1909,7 @@ fn write_duration(duration: &crate::ast::Duration, out: &mut String, ctx: &mut R
             out.push(')');
         }
     }
+    Ok(())
 }
 
 fn bind_into(out: &mut String, ctx: &mut RenderContext, ty: ValueType, value: Value) {
@@ -1849,6 +1960,7 @@ pub fn compile_with_policy(
         target,
         policy,
         language_version: "0.1".to_string(),
+        offset: None,
     };
     let typed =
         crate::ir::analyze(pipeline, &options).map_err(|d| crate::error::LqlError::Compile {
@@ -1864,6 +1976,73 @@ pub fn compile_with_policy(
     Ok(inline_parameters(&plan))
 }
 
+/// Locate the first occurrence of `marker` outside single-quoted, double-quoted,
+/// and backtick-quoted SQL regions. Doubled quotes (`''`, `""`, `` `` ``) are
+/// respected in all dialects, and backslash escapes (`\'`, `\\`, etc.) are
+/// respected inside single-quoted literals for ClickHouse.
+fn find_unquoted_marker(sql: &str, marker: &str, target: Target) -> Option<usize> {
+    if marker.is_empty() {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if target == Target::ClickHouse && bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                            i += ch_len;
+                        }
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                if sql[i..].starts_with(marker) {
+                    let boundary_ok = target != Target::PostgreSQL
+                        || bytes
+                            .get(i + marker.len())
+                            .is_none_or(|b| !b.is_ascii_digit());
+                    if boundary_ok {
+                        return Some(i);
+                    }
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+    }
+    None
+}
+
 /// Substitute bind placeholders with their inlined, dialect-escaped values in
 /// a single left-to-right pass. Values are appended to a fresh buffer and are
 /// therefore never re-scanned, so an inlined value that itself contains a
@@ -1877,6 +2056,10 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
                 // renderer's own string-literal rules.
                 quote_string_literal(s, target)
             }
+            Value::Object(_) | Value::Array(_) => {
+                let serialized = parameter.value.to_string();
+                quote_string_literal(&serialized, target)
+            }
             Value::Null => "NULL".to_string(),
             other => other.to_string(),
         }
@@ -1886,9 +2069,10 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
     let mut rest = plan.sql.as_str();
 
     for (index, parameter) in plan.parameters.iter().enumerate() {
-        // Each marker is located exactly once, in the original SQL. The inlined
-        // value is appended to `sql` and never becomes search input again, so a
-        // value containing a later marker token cannot consume that binding.
+        // Each marker is located exactly once, outside quoted SQL regions, in
+        // the original SQL. The inlined value is appended to `sql` and never
+        // becomes search input again, so a value containing a later marker
+        // token cannot consume that binding.
         let marker = match plan.target {
             Target::DuckDB => "?".to_string(),
             Target::ClickHouse => format!(
@@ -1898,7 +2082,7 @@ pub fn inline_parameters(plan: &CompiledQuery) -> String {
             ),
             Target::PostgreSQL => format!("${}", index + 1),
         };
-        let Some(start) = rest.find(&marker) else {
+        let Some(start) = find_unquoted_marker(rest, &marker, plan.target) else {
             // No matching placeholder remains; keep the rest of the SQL verbatim.
             break;
         };
@@ -2056,6 +2240,231 @@ mod tests {
         assert!(!plan.sql.contains("\"events\".\"ts\""));
         assert!(!plan.sql.contains("json_extract_string"));
         assert!(!plan.sql.contains("event_name"));
+    }
+
+    #[test]
+    fn inline_parameters_skips_quoted_identifiers_and_literals() {
+        // DuckDB: double-quoted `?` identifier and single-quoted `'?'` literal.
+        let duckdb_plan = CompiledQuery {
+            target: Target::DuckDB,
+            sql: r#"SELECT q."?", 'it''s ?', q."a""?""b" FROM events WHERE q."?" = ?"#.to_string(),
+            parameters: vec![BoundValue {
+                logical_type: ValueType::String,
+                value: json!("value"),
+            }],
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+        };
+        assert_eq!(
+            inline_parameters(&duckdb_plan),
+            r#"SELECT q."?", 'it''s ?', q."a""?""b" FROM events WHERE q."?" = 'value'"#
+        );
+
+        // PostgreSQL: double-quoted `$1` identifier and `$10` boundary check.
+        let pg_plan = CompiledQuery {
+            target: Target::PostgreSQL,
+            sql: r#"SELECT q."$1", 'literal $1', $10 FROM events WHERE q."$1" = $1"#.to_string(),
+            parameters: vec![BoundValue {
+                logical_type: ValueType::String,
+                value: json!("val1"),
+            }],
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+        };
+        assert_eq!(
+            inline_parameters(&pg_plan),
+            r#"SELECT q."$1", 'literal $1', $10 FROM events WHERE q."$1" = 'val1'"#
+        );
+
+        // ClickHouse: backtick-quoted `{p0:String}`, doubled backticks, and
+        // backslash-escaped single quotes / trailing escaped backslashes.
+        let ch_plan = CompiledQuery {
+            target: Target::ClickHouse,
+            sql: concat!(
+                "SELECT q.`{p0:String}`, q.`a``{p0:String}``b`, ",
+                r"'it\'s {p0:String}', 'ends with \\', {p0:String}"
+            )
+            .to_string(),
+            parameters: vec![BoundValue {
+                logical_type: ValueType::String,
+                value: json!("resolved"),
+            }],
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+        };
+        assert_eq!(
+            inline_parameters(&ch_plan),
+            concat!(
+                "SELECT q.`{p0:String}`, q.`a``{p0:String}``b`, ",
+                r"'it\'s {p0:String}', 'ends with \\', 'resolved'"
+            )
+        );
+    }
+
+    #[test]
+    fn inline_parameters_quotes_dynamic_json_objects_and_arrays() {
+        for (target, placeholder, expected_obj, expected_arr) in [
+            (
+                Target::DuckDB,
+                "?, ?",
+                r#"'{"k":"it''s"}'"#,
+                r#"'[1,"a\\b"]'"#,
+            ),
+            (
+                Target::PostgreSQL,
+                "$1, $2",
+                r#"'{"k":"it''s"}'"#,
+                r#"'[1,"a\\b"]'"#,
+            ),
+            (
+                Target::ClickHouse,
+                "{p0:String}, {p1:String}",
+                r#"'{"k":"it\'s"}'"#,
+                r#"'[1,"a\\\\b"]'"#,
+            ),
+        ] {
+            let plan = CompiledQuery {
+                target,
+                sql: format!("SELECT {placeholder}"),
+                parameters: vec![
+                    BoundValue {
+                        logical_type: ValueType::Dynamic,
+                        value: json!({"k": "it's"}),
+                    },
+                    BoundValue {
+                        logical_type: ValueType::Dynamic,
+                        value: json!([1, "a\\b"]),
+                    },
+                ],
+                output_schema: Vec::new(),
+                language_version: "0.1".to_string(),
+            };
+            assert_eq!(
+                inline_parameters(&plan),
+                format!("SELECT {expected_obj}, {expected_arr}")
+            );
+        }
+    }
+
+    #[test]
+    fn render_rejects_programmatic_non_finite_float_and_overlong_duration() {
+        let base_scan = crate::ir::RelationNode::Scan {
+            source: "events".to_string(),
+            columns: vec![crate::ir::TypedColumn {
+                name: "duration_ms".to_string(),
+                field_type: ValueType::Float,
+                nullable: false,
+                origin: "events".to_string(),
+            }],
+            physical_columns: Vec::new(),
+            filtered: false,
+        };
+
+        for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+                let typed = crate::ir::TypedPipeline {
+                    root: crate::ir::RelationNode::Filter {
+                        input: Box::new(base_scan.clone()),
+                        predicate: crate::ir::TypedExpr {
+                            expr: Expr::BinaryOp {
+                                left: Box::new(Expr::Column("duration_ms".to_string())),
+                                op: BinOp::Gt,
+                                right: Box::new(Expr::Literal(Literal::Float(bad_float))),
+                            },
+                            field_type: ValueType::Bool,
+                            nullable: true,
+                            symbol: None,
+                            span: Span::empty(0),
+                        },
+                        columns: base_scan.columns().to_vec(),
+                    },
+                    output_schema: base_scan.columns().to_vec(),
+                    target,
+                    language_version: "0.1".to_string(),
+                };
+                let err =
+                    render(&typed, target).expect_err("non-finite float must fail during render");
+                assert!(err.to_string().contains("finite"), "{target:?}: {err}");
+            }
+        }
+
+        for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+            let typed_ts = crate::ir::TypedPipeline {
+                root: crate::ir::RelationNode::TimeSeries {
+                    input: Box::new(base_scan.clone()),
+                    interval: crate::ast::Duration {
+                        value: (i64::MAX as u64) + 1,
+                        unit: crate::ast::DurationUnit::Seconds,
+                    },
+                    columns: Vec::new(),
+                },
+                output_schema: Vec::new(),
+                target,
+                language_version: "0.1".to_string(),
+            };
+            let err =
+                render(&typed_ts, target).expect_err("duration > i64::MAX must fail during render");
+            assert_eq!(err.diagnostics[0].code, "LQL104");
+        }
+    }
+
+    #[test]
+    fn renderer_enforces_defensive_relation_and_expr_depth_ceilings() {
+        let mut root = RelationNode::Scan {
+            source: "events".to_string(),
+            columns: Vec::new(),
+            physical_columns: Vec::new(),
+            filtered: false,
+        };
+        for _ in 0..600 {
+            root = RelationNode::Limit {
+                input: Box::new(root),
+                count: 1,
+                columns: Vec::new(),
+            };
+        }
+        let deep_rel_pipeline = TypedPipeline {
+            root,
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+            target: Target::DuckDB,
+        };
+        let err = render(&deep_rel_pipeline, Target::DuckDB)
+            .expect_err("600-stage programmatic RelationNode must hit defensive ceiling");
+        assert_eq!(err.diagnostics[0].code, "LQL004");
+
+        let mut deep_expr = Expr::Literal(Literal::Bool(true));
+        for _ in 0..500 {
+            deep_expr = Expr::BinaryOp {
+                left: Box::new(deep_expr),
+                op: BinOp::Or,
+                right: Box::new(Expr::Literal(Literal::Bool(false))),
+            };
+        }
+        let deep_expr_pipeline = TypedPipeline {
+            root: RelationNode::Filter {
+                input: Box::new(RelationNode::Scan {
+                    source: "events".to_string(),
+                    columns: Vec::new(),
+                    physical_columns: Vec::new(),
+                    filtered: false,
+                }),
+                predicate: TypedExpr {
+                    expr: deep_expr,
+                    field_type: ValueType::Bool,
+                    nullable: false,
+                    symbol: None,
+                    span: Span::empty(0),
+                },
+                columns: Vec::new(),
+            },
+            output_schema: Vec::new(),
+            language_version: "0.1".to_string(),
+            target: Target::DuckDB,
+        };
+        let err = render(&deep_expr_pipeline, Target::DuckDB)
+            .expect_err("500-deep programmatic Expr must hit renderer defensive ceiling");
+        assert_eq!(err.diagnostics[0].code, "LQL004");
     }
 
     #[test]

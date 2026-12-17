@@ -816,6 +816,7 @@ fn assert_semantic_equivalence(
             target,
             policy: policy.clone(),
             language_version: "0.1".to_string(),
+            offset: None,
         };
         let unoptimized: TypedPipeline = lql::analyze_pipeline(&parsed, &options).unwrap();
         let optimized: TypedPipeline = optimizer::optimize(unoptimized.clone());

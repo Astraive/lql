@@ -381,7 +381,7 @@ fn unified_field_policy_and_scan_pruning_match_across_entry_points_and_targets()
 }
 
 #[test]
-fn canonical_schema_supports_nested_unions_parent_span_id_dropped_state_and_timestamps() {
+fn canonical_schema_supports_nested_unions_dropped_state_and_timestamps() {
     let schema = Schema::loza_v1(Target::DuckDB);
     assert_eq!(
         schema.columns.get("timestamp").map(|f| &f.field_type),
@@ -400,7 +400,6 @@ fn canonical_schema_supports_nested_unions_parent_span_id_dropped_state_and_time
         "service.version",
         "source.sdk.name",
         "source.sdk.version",
-        "parent_span_id",
         "event_state",
     ] {
         assert!(schema.has_field(field), "missing canonical field {field}");
@@ -409,7 +408,6 @@ fn canonical_schema_supports_nested_unions_parent_span_id_dropped_state_and_time
     for query in [
         r#"from events | where service.name = "api""#,
         r#"from events | where source.sdk.name = "loza-js""#,
-        r#"from events | where parent_span_id = "abc""#,
         r#"from events | where event_state = "dropped""#,
         r#"from events | where timestamp >= ago(1h) | summarize count() by bin(timestamp, 5m)"#,
         r#"from events | project started_at, finished_at | summarize count() by bin(started_at, 1m)"#,

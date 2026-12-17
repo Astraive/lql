@@ -429,9 +429,16 @@ fn live_query_fixtures_execute_against_live_collector() {
                 let expected_rows = case["expected_row_count"]
                     .as_u64()
                     .expect("expected_row_count") as usize;
-                let result = client
-                    .query(query, params, limit)
-                    .expect("typed scoped query must succeed against live collector");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let result = loop {
+                    let result = client
+                        .query(query, params.clone(), limit)
+                        .expect("typed scoped query must succeed against live collector");
+                    if result.row_count == expected_rows || std::time::Instant::now() >= deadline {
+                        break result;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                };
                 assert_eq!(
                     result.row_count, expected_rows,
                     "typed scoped query row_count mismatch: {result:?}"

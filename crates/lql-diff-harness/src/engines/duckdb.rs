@@ -50,6 +50,8 @@ impl EngineDriver for DuckDbDriver {
                     http_path VARCHAR,
                     http_status BIGINT,
                     status_code BIGINT,
+                    error_type VARCHAR,
+                    error_stack VARCHAR,
                     incident_id VARCHAR,
                     request_id VARCHAR,
                     trace_id VARCHAR,
@@ -67,9 +69,9 @@ impl EngineDriver for DuckDbDriver {
                 INSERT INTO events (
                     event_id, event_name, timestamp, ts, service, level, outcome,
                     duration_ms, region, host, http_method, http_path,
-                    http_status, status_code, incident_id, request_id,
+                    http_status, status_code, error_type, error_stack, incident_id, request_id,
                     trace_id, span_id, raw
-                ) VALUES (?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .map_err(|e| format!("DuckDB prepare insert error: {}", e))?;
@@ -93,6 +95,8 @@ impl EngineDriver for DuckDbDriver {
                 row.http_path,
                 row.http_status,
                 row.status_code,
+                row.resolved_error_type(),
+                row.resolved_error_stack(),
                 row.incident_id,
                 row.request_id,
                 row.trace_id,

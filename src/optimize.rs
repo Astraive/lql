@@ -23,7 +23,7 @@ enum RequiredColumns {
 /// `pipeline.output_schema`, `pipeline.language_version`, and `pipeline.target`
 /// are preserved unchanged.
 pub fn optimize(pipeline: &TypedPipeline) -> TypedPipeline {
-    let root = optimize_node(pipeline.root.clone(), RequiredColumns::All);
+    let root = optimize_node(&pipeline.root, RequiredColumns::All);
     TypedPipeline {
         root,
         output_schema: pipeline.output_schema.clone(),
@@ -32,23 +32,25 @@ pub fn optimize(pipeline: &TypedPipeline) -> TypedPipeline {
     }
 }
 
-fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode {
+fn optimize_node(node: &RelationNode, required: RequiredColumns) -> RelationNode {
     match node {
         RelationNode::Scan {
             source,
-            mut columns,
-            mut physical_columns,
+            columns,
+            physical_columns,
             filtered,
         } => {
+            let mut columns = columns.clone();
+            let mut physical_columns = physical_columns.clone();
             if let RequiredColumns::Subset(req) = required {
                 columns.retain(|column| req.contains(&column.name));
                 physical_columns.retain(|mapping| req.contains(&mapping.logical));
             }
             RelationNode::Scan {
-                source,
+                source: source.clone(),
                 columns,
                 physical_columns,
-                filtered,
+                filtered: *filtered,
             }
         }
         RelationNode::Filter {
@@ -64,11 +66,11 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                     }
                 }
             };
-            let optimized_input = optimize_node(*input, child_required);
+            let optimized_input = optimize_node(input, child_required);
             let columns = optimized_input.columns().to_vec();
             RelationNode::Filter {
                 input: Box::new(optimized_input),
-                predicate,
+                predicate: predicate.clone(),
                 columns,
             }
         }
@@ -77,7 +79,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                 RequiredColumns::All => RequiredColumns::All,
                 RequiredColumns::Subset(mut req) => {
                     let mut needs_all = false;
-                    for (expr, _, _) in &keys {
+                    for (expr, _, _) in keys {
                         if collect_expr_columns(&expr.expr, &mut req) {
                             needs_all = true;
                         }
@@ -89,29 +91,29 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                     }
                 }
             };
-            let optimized_input = optimize_node(*input, child_required);
+            let optimized_input = optimize_node(input, child_required);
             let columns = optimized_input.columns().to_vec();
             RelationNode::Sort {
                 input: Box::new(optimized_input),
-                keys,
+                keys: keys.clone(),
                 columns,
             }
         }
         RelationNode::Limit { input, count, .. } => {
-            let optimized_input = optimize_node(*input, required);
+            let optimized_input = optimize_node(input, required);
             let columns = optimized_input.columns().to_vec();
             RelationNode::Limit {
                 input: Box::new(optimized_input),
-                count,
+                count: *count,
                 columns,
             }
         }
         RelationNode::Offset { input, count, .. } => {
-            let optimized_input = optimize_node(*input, required);
+            let optimized_input = optimize_node(input, required);
             let columns = optimized_input.columns().to_vec();
             RelationNode::Offset {
                 input: Box::new(optimized_input),
-                count,
+                count: *count,
                 columns,
             }
         }
@@ -123,11 +125,11 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             // `compiler::render_relation` implicitly reads `q."timestamp"`.
             let mut req = HashSet::with_capacity(1);
             req.insert("timestamp".to_string());
-            let optimized_input = optimize_node(*input, RequiredColumns::Subset(req));
+            let optimized_input = optimize_node(input, RequiredColumns::Subset(req));
             RelationNode::TimeSeries {
                 input: Box::new(optimized_input),
-                interval,
-                columns,
+                interval: interval.clone(),
+                columns: columns.clone(),
             }
         }
         RelationNode::Aggregate {
@@ -138,12 +140,12 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
         } => {
             let mut req = HashSet::new();
             let mut needs_all = false;
-            for group in &groups {
+            for group in groups {
                 if collect_expr_columns(&group.expr, &mut req) {
                     needs_all = true;
                 }
             }
-            for agg in &aggregations {
+            for agg in aggregations {
                 if let Some(arg) = &agg.arg {
                     if collect_expr_columns(&arg.expr, &mut req) {
                         needs_all = true;
@@ -155,12 +157,12 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             } else {
                 RequiredColumns::Subset(req)
             };
-            let optimized_input = optimize_node(*input, child_required);
+            let optimized_input = optimize_node(input, child_required);
             RelationNode::Aggregate {
                 input: Box::new(optimized_input),
-                aggregations,
-                groups,
-                columns,
+                aggregations: aggregations.clone(),
+                groups: groups.clone(),
+                columns: columns.clone(),
             }
         }
         RelationNode::Distinct {
@@ -178,7 +180,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             } else {
                 let mut req = HashSet::new();
                 let mut needs_all = false;
-                for expression in &expressions {
+                for expression in expressions {
                     if collect_expr_columns(&expression.expr, &mut req) {
                         needs_all = true;
                     }
@@ -189,11 +191,11 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                     RequiredColumns::Subset(req)
                 }
             };
-            let optimized_input = optimize_node(*input, child_required);
+            let optimized_input = optimize_node(input, child_required);
             RelationNode::Distinct {
                 input: Box::new(optimized_input),
-                expressions,
-                columns,
+                expressions: expressions.clone(),
+                columns: columns.clone(),
             }
         }
         RelationNode::Project {
@@ -205,11 +207,11 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                 .iter()
                 .any(|expression| expression.expr.is_wildcard());
             if has_wildcard {
-                let optimized_input = optimize_node(*input, RequiredColumns::All);
+                let optimized_input = optimize_node(input, RequiredColumns::All);
                 return RelationNode::Project {
                     input: Box::new(optimized_input),
-                    expressions,
-                    columns,
+                    expressions: expressions.clone(),
+                    columns: columns.clone(),
                 };
             }
 
@@ -219,13 +221,13 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                     let mut kept_cols = Vec::with_capacity(columns.len());
                     let mut dropped_exprs = Vec::new();
                     let mut dropped_cols = Vec::new();
-                    for (expression, column) in expressions.into_iter().zip(columns) {
+                    for (expression, column) in expressions.iter().zip(columns.iter()) {
                         if req.contains(&column.name) || !is_safe_to_eliminate(&expression.expr) {
-                            kept_exprs.push(expression);
-                            kept_cols.push(column);
+                            kept_exprs.push(expression.clone());
+                            kept_cols.push(column.clone());
                         } else {
-                            dropped_exprs.push(expression);
-                            dropped_cols.push(column);
+                            dropped_exprs.push(expression.clone());
+                            dropped_cols.push(column.clone());
                         }
                     }
                     if kept_exprs.is_empty() {
@@ -233,7 +235,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                             // Downstream needs no columns (e.g., COUNT(*)) and all
                             // expressions were unreferenced and safe to drop;
                             // bypass this projection completely.
-                            return optimize_node(*input, required);
+                            return optimize_node(input, required);
                         }
                         // Downstream requested columns not produced by this projection;
                         // never bypass a projection that drops a required column.
@@ -242,7 +244,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
                         (kept_exprs, kept_cols)
                     }
                 }
-                _ => (expressions, columns),
+                _ => (expressions.clone(), columns.clone()),
             };
 
             let mut req = HashSet::new();
@@ -257,7 +259,7 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             } else {
                 RequiredColumns::Subset(req)
             };
-            let optimized_input = optimize_node(*input, child_required);
+            let optimized_input = optimize_node(input, child_required);
             RelationNode::Project {
                 input: Box::new(optimized_input),
                 expressions: kept_expressions,
@@ -268,49 +270,50 @@ fn optimize_node(node: RelationNode, required: RequiredColumns) -> RelationNode 
             input,
             name,
             expr,
-            mut columns,
+            columns,
         } => match required {
             RequiredColumns::All => {
-                let optimized_input = optimize_node(*input, RequiredColumns::All);
+                let optimized_input = optimize_node(input, RequiredColumns::All);
                 RelationNode::Extend {
                     input: Box::new(optimized_input),
-                    name,
-                    expr,
-                    columns,
+                    name: name.clone(),
+                    expr: expr.clone(),
+                    columns: columns.clone(),
                 }
             }
             RequiredColumns::Subset(req) => {
-                let is_name_required = req.contains(&name);
+                let is_name_required = req.contains(name);
                 if !is_name_required && is_safe_to_eliminate(&expr.expr) {
-                    return optimize_node(*input, RequiredColumns::Subset(req));
+                    return optimize_node(input, RequiredColumns::Subset(req));
                 }
 
                 // Shadowing: this `Extend` defines `name`, so downstream
                 // references to `name` do not require `name` from `input`
                 // unless `expr` itself references `name`.
                 let mut child_req = req.clone();
-                child_req.remove(&name);
+                child_req.remove(name);
                 let needs_all = collect_expr_columns(&expr.expr, &mut child_req);
                 let child_required = if needs_all {
                     RequiredColumns::All
                 } else {
                     RequiredColumns::Subset(child_req)
                 };
-                let optimized_input = optimize_node(*input, child_required);
+                let optimized_input = optimize_node(input, child_required);
 
                 let preserves_wildcard = optimized_input.preserves_wildcard_output()
                     && !optimized_input
                         .columns()
                         .iter()
-                        .any(|column| column.name == name);
+                        .any(|column| column.name == *name);
+                let mut columns = columns.clone();
                 if !preserves_wildcard {
-                    columns.retain(|column| req.contains(&column.name) || column.name == name);
+                    columns.retain(|column| req.contains(&column.name) || column.name == *name);
                 }
 
                 RelationNode::Extend {
                     input: Box::new(optimized_input),
-                    name,
-                    expr,
+                    name: name.clone(),
+                    expr: expr.clone(),
                     columns,
                 }
             }

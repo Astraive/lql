@@ -30,6 +30,7 @@ impl From<Arity> for AritySpec {
 pub enum ReturnTypeSpec {
     Fixed { value_type: ValueType },
     Arg { index: usize },
+    CommonFrom { start_index: usize },
 }
 
 impl From<&ReturnType> for ReturnTypeSpec {
@@ -39,6 +40,9 @@ impl From<&ReturnType> for ReturnTypeSpec {
                 value_type: value_type.clone(),
             },
             ReturnType::Arg(index) => Self::Arg { index: *index },
+            ReturnType::CommonFrom(start_index) => Self::CommonFrom {
+                start_index: *start_index,
+            },
         }
     }
 }

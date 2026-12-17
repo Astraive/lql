@@ -12,7 +12,16 @@ fn schema_without_region() -> Schema {
 
 #[test]
 fn every_catalog_builtin_renders_for_all_targets() {
-    use lql::functions::{Arity, FUNCTION_CATALOG};
+    use lql::functions::{Arity, ParamType, FUNCTION_CATALOG};
+
+    let sample_arg = |param: ParamType| match param {
+        ParamType::Any | ParamType::Int | ParamType::Numeric => "1",
+        ParamType::Bool => "true",
+        ParamType::String => "\"sample\"",
+        ParamType::Timestamp => "timestamp",
+        ParamType::Duration => "1h",
+        ParamType::Array => "split(\"a,b\", \",\")",
+    };
 
     for signature in FUNCTION_CATALOG {
         let count = match signature.arity {
@@ -20,15 +29,11 @@ fn every_catalog_builtin_renders_for_all_targets() {
             Arity::Range(min, _) => min,
             Arity::AtLeast(min) => min,
         };
-        let query = match signature.name {
-            "ago" => "from events | project ago(1h)".to_string(),
-            "bin" => "from events | project bin(timestamp, 1h)".to_string(),
-            _ => format!(
-                "from events | project {}({})",
-                signature.name,
-                vec!["1"; count].join(", ")
-            ),
-        };
+        let args = (0..count)
+            .map(|index| sample_arg(signature.params.expected_at(index)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!("from events | project {}({})", signature.name, args);
         for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
             let plan = render_query(&query, target)
                 .unwrap_or_else(|error| panic!("{} failed for {:?}: {}", query, target, error));
@@ -951,7 +956,7 @@ fn validate_rejects_invalid_function_arity() {
 #[test]
 fn string_and_array_builtins_compile_for_both_targets() {
     let duckdb = compile_to_duckdb(
-        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(attrs)"#,
+        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(split(service, "/"))"#,
     )
     .unwrap();
     assert!(duckdb.contains("REPLACE("));
@@ -959,7 +964,7 @@ fn string_and_array_builtins_compile_for_both_targets() {
     assert!(duckdb.contains("ARRAY_LENGTH("));
 
     let clickhouse = compile_to_clickhouse(
-        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(attrs)"#,
+        r#"from events | project replace(message, "old", "new"), split(service, "/"), array_length(split(service, "/"))"#,
     )
     .unwrap();
     assert!(clickhouse.contains("replaceAll("));
@@ -993,13 +998,13 @@ fn strlen_returns_integer_and_supports_arithmetic_and_comparisons() {
 #[test]
 fn clickhouse_split_guards_nullable_inputs_and_preserves_parameter_bindings() {
     let ch_plan = render_query(
-        r#"from events | project split(error, "-")"#,
+        r#"from events | project split(message, "-")"#,
         Target::ClickHouse,
     )
     .unwrap();
     assert!(
         ch_plan.sql.contains(
-            "if(isNull(q.`error`) OR isNull({p0:String}), emptyArrayString(), splitByString(ifNull({p1:String}, ''), ifNull(q.`error`, '')))"
+            "if(isNull(q.`message`) OR isNull({p0:String}), emptyArrayString(), splitByString(ifNull({p1:String}, ''), ifNull(q.`message`, '')))"
         ),
         "unexpected ClickHouse split SQL: {}",
         ch_plan.sql
@@ -1010,20 +1015,20 @@ fn clickhouse_split_guards_nullable_inputs_and_preserves_parameter_bindings() {
     assert_eq!(ch_plan.parameters[0].logical_type, ValueType::String);
     assert_eq!(ch_plan.parameters[1].logical_type, ValueType::String);
 
-    let ch_inlined = compile_to_clickhouse(r#"from events | project split(error, "-")"#).unwrap();
+    let ch_inlined = compile_to_clickhouse(r#"from events | project split(message, "-")"#).unwrap();
     assert!(
         ch_inlined.contains(
-            "if(isNull(q.`error`) OR isNull('-'), emptyArrayString(), splitByString(ifNull('-', ''), ifNull(q.`error`, '')))"
+            "if(isNull(q.`message`) OR isNull('-'), emptyArrayString(), splitByString(ifNull('-', ''), ifNull(q.`message`, '')))"
         ),
         "unexpected inlined ClickHouse split SQL: {}",
         ch_inlined
     );
 
-    let duckdb = compile_to_duckdb(r#"from events | project split(error, "-")"#).unwrap();
-    assert!(duckdb.contains(r#"STRING_SPLIT(q."error", '-')"#));
+    let duckdb = compile_to_duckdb(r#"from events | project split(message, "-")"#).unwrap();
+    assert!(duckdb.contains(r#"STRING_SPLIT(q."message", '-')"#));
 
-    let postgres = compile_to_postgres(r#"from events | project split(error, "-")"#).unwrap();
-    assert!(postgres.contains(r#"string_to_array(q."error", '-')"#));
+    let postgres = compile_to_postgres(r#"from events | project split(message, "-")"#).unwrap();
+    assert!(postgres.contains(r#"string_to_array(q."message", '-')"#));
 }
 
 #[test]
@@ -1032,10 +1037,6 @@ fn split_array_length_log_and_sqrt_report_accurate_types_and_support_comparisons
         let split_plan =
             render_query(r#"from events | project split(service, "/")"#, target).unwrap();
         assert_eq!(split_plan.output_schema[0].field_type, ValueType::Array);
-
-        let arr_len_plan =
-            render_query("from events | project array_length(attrs)", target).unwrap();
-        assert_eq!(arr_len_plan.output_schema[0].field_type, ValueType::Int);
 
         let split_len_plan = render_query(
             r#"from events | project array_length(split(service, "/"))"#,
@@ -1051,7 +1052,7 @@ fn split_array_length_log_and_sqrt_report_accurate_types_and_support_comparisons
         .expect("array_length should be valid in numeric comparisons");
 
         let arr_len_arith = render_query(
-            "from events | extend parts = array_length(attrs) + 1 | project parts",
+            r#"from events | extend parts = array_length(split(service, "/")) + 1 | project parts"#,
             target,
         )
         .unwrap();
@@ -2537,6 +2538,155 @@ fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_ta
 }
 
 #[test]
+fn iterative_drop_handles_twenty_thousand_deep_trees_on_two_mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // 1. Deep Expr (binary chain, 25,000 nodes)
+            let mut expr = lql::Expr::Literal(lql::ast::Literal::Integer(1));
+            for _ in 0..25_000 {
+                expr = lql::Expr::BinaryOp {
+                    left: Box::new(expr),
+                    op: lql::ast::BinOp::Add,
+                    right: Box::new(lql::Expr::Literal(lql::ast::Literal::Integer(1))),
+                };
+            }
+            drop(expr);
+
+            // 2. Deep Expr (InList chain, 25,000 nodes)
+            let mut in_expr = lql::Expr::Literal(lql::ast::Literal::Integer(1));
+            for _ in 0..25_000 {
+                in_expr = lql::Expr::InList {
+                    expr: Box::new(lql::Expr::Column("x".to_string())),
+                    values: vec![in_expr],
+                    negated: false,
+                };
+            }
+            drop(in_expr);
+
+            // 3. Deep ExprNodeSpans (25,000 nodes)
+            let mut span_tree = lql::ast::ExprNodeSpans::default();
+            for i in 0..25_000 {
+                span_tree = lql::ast::ExprNodeSpans {
+                    span: lql::Span::new(0, i),
+                    name: None,
+                    alias: None,
+                    children: vec![span_tree],
+                };
+            }
+            drop(span_tree);
+
+            // 4. Deep RelationNode (25,000 nodes)
+            let mut relation = lql::RelationNode::Scan {
+                source: "events".to_string(),
+                columns: Vec::new(),
+                physical_columns: Vec::new(),
+                filtered: false,
+            };
+            for _ in 0..25_000 {
+                relation = lql::RelationNode::Limit {
+                    input: Box::new(relation),
+                    count: 10,
+                    columns: Vec::new(),
+                };
+            }
+            drop(relation);
+        })
+        .expect("spawn 2 MiB thread");
+    handle
+        .join()
+        .expect("2 MiB thread should drop deep trees cleanly");
+}
+
+#[test]
+fn adversarial_queries_return_structured_diagnostics_on_two_mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let nested_in = format!(
+                "from events | where {}1{}",
+                "level in (".repeat(2_500),
+                ")".repeat(2_500)
+            );
+            assert!(nested_in.len() > 17_500);
+            let err = lql::render_query(&nested_in, Target::DuckDB).unwrap_err();
+            assert_eq!(err.diagnostics[0].code, "LQL004");
+
+            let or_chain = format!(
+                "from events | where {}",
+                (0..4_000)
+                    .map(|_| "level = \"error\"")
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            );
+            assert!(or_chain.len() > 32_000);
+            let err = lql::render_query(&or_chain, Target::DuckDB).unwrap_err();
+            assert_eq!(err.diagnostics[0].code, "LQL004");
+
+            let pipe_chain = format!("from events{}", " | limit 10".repeat(4_000));
+            assert!(pipe_chain.len() > 44_000);
+            let err = lql::render_query(&pipe_chain, Target::DuckDB).unwrap_err();
+            assert!(!err.diagnostics.is_empty());
+
+            // Verify stdio protocol server rejects all three and stays alive for valid queries.
+            let requests = [
+                serde_json::json!({
+                    "id": 1,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": nested_in, "target": "duckdb" }
+                }),
+                serde_json::json!({
+                    "id": 2,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": or_chain, "target": "duckdb" }
+                }),
+                serde_json::json!({
+                    "id": 3,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": pipe_chain, "target": "duckdb" }
+                }),
+                serde_json::json!({
+                    "id": 4,
+                    "method": "compile",
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": { "query": "from events | where service = \"checkout\" | limit 5", "target": "duckdb" }
+                }),
+            ];
+            let stdin_payload = requests
+                .iter()
+                .map(|r| serde_json::to_string(r).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            let mut stdout = Vec::new();
+            lql::protocol::serve_stdio(std::io::Cursor::new(stdin_payload), &mut stdout)
+                .expect("serve_stdio should complete cleanly");
+            let responses: Vec<serde_json::Value> = String::from_utf8(stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(responses.len(), 4);
+            assert!(responses[0]["error"].is_object());
+            assert_eq!(responses[0]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert!(responses[1]["error"].is_object());
+            assert_eq!(responses[1]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert!(responses[2]["error"].is_object());
+            assert!(responses[3]["result"]["plan"]["sql"].is_string());
+            assert!(responses[3]["error"].is_null());
+        })
+        .expect("spawn 2 MiB thread");
+    handle.join().expect("2 MiB thread should not overflow");
+}
+
+#[test]
 fn canonical_loza_v1_scan_and_extend_then_where_omit_synthetic_ts() {
     let queries = [
         "from events | limit 5",
@@ -2656,6 +2806,93 @@ fn custom_schema_with_declared_ts_compiles_cleanly() {
     .unwrap();
     assert!(sql.contains("\"ts\""), "{sql}");
     assert!(!sql.contains("\"raw\""), "{sql}");
+}
+
+#[test]
+fn huge_float_literal_returns_diagnostic_across_all_dialects() {
+    let query = format!("from events | where duration_ms > {}.0", "9".repeat(400));
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let err = render_query(&query, target)
+            .expect_err("non-finite overflowing float literal must be rejected");
+        assert!(err.has_errors());
+        assert!(err.to_string().contains("non-finite"), "{target:?}: {err}");
+    }
+}
+
+#[test]
+fn i64_min_compiles_cleanly_and_out_of_range_integers_fail() {
+    let query = "from events | where duration_ms = -9223372036854775808";
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        let plan = render_query(query, target)
+            .unwrap_or_else(|e| panic!("i64::MIN should compile for {target:?}: {e}"));
+        assert_eq!(plan.parameters.len(), 1);
+        assert_eq!(plan.parameters[0].value, serde_json::json!(i64::MIN));
+        let inlined = lql::compiler::inline_parameters(&plan);
+        assert!(inlined.contains("-9223372036854775808"), "{inlined}");
+    }
+
+    for invalid in [
+        "from events | where duration_ms = 9223372036854775808",
+        "from events | where duration_ms = -9223372036854775809",
+        "from events | where duration_ms = --9223372036854775808",
+    ] {
+        for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+            assert!(
+                render_query(invalid, target).is_err(),
+                "{invalid} must fail for {target:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overflowing_durations_and_invalid_percentiles_are_rejected() {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
+        // u64 overflow in lexer
+        let err = render_query("from events | timeseries 999999999999999999999999s", target)
+            .expect_err("u64 overflowing duration must fail");
+        assert_eq!(err.diagnostics[0].code, "LQL104");
+
+        // > i64::MAX in IR/compiler
+        let err = render_query("from events | timeseries 9223372036854775808s", target)
+            .expect_err("duration > i64::MAX must fail");
+        assert_eq!(err.diagnostics[0].code, "LQL104");
+
+        // Non-numeric percentile argument
+        let err = render_query("from events | summarize p95(service)", target)
+            .expect_err("non-numeric p95 argument must fail");
+        assert!(err.has_errors());
+    }
+}
+
+#[test]
+fn dynamic_json_parameters_inline_as_quoted_strings() {
+    let query = "from events | where attrs.payload = $payload";
+    let params = serde_json::json!({
+        "payload": {
+            "type": "dynamic",
+            "value": {"user": "o'hare", "tags": ["a", "b"]}
+        }
+    });
+    for (target, expected_snippet) in [
+        (Target::DuckDB, r#"'{"tags":["a","b"],"user":"o''hare"}'"#),
+        (
+            Target::PostgreSQL,
+            r#"'{"tags":["a","b"],"user":"o''hare"}'"#,
+        ),
+        (
+            Target::ClickHouse,
+            r#"'{"tags":["a","b"],"user":"o\'hare"}'"#,
+        ),
+    ] {
+        let plan = render_query_with_parameters(query, target, &params)
+            .unwrap_or_else(|e| panic!("dynamic param should render for {target:?}: {e}"));
+        let inlined = lql::compiler::inline_parameters(&plan);
+        assert!(
+            inlined.contains(expected_snippet),
+            "{target:?}: expected {expected_snippet} in {inlined}"
+        );
+    }
 }
 
 #[test]

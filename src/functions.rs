@@ -59,6 +59,62 @@ impl Arity {
     }
 }
 
+/// Expected type constraint for a scalar function parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamType {
+    /// Any value type.
+    Any,
+    /// Boolean value (`bool`).
+    Bool,
+    /// Integer value (`int`).
+    Int,
+    /// Any numeric value (`int`, `float`, `decimal`).
+    Numeric,
+    /// String value (`string`).
+    String,
+    /// Timestamp value (`timestamp`).
+    Timestamp,
+    /// Duration value (`duration`).
+    Duration,
+    /// Array value (`array`).
+    Array,
+}
+
+impl ParamType {
+    /// Human-readable label used in type diagnostics.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Bool => "bool",
+            Self::Int => "int",
+            Self::Numeric => "numeric",
+            Self::String => "string",
+            Self::Timestamp => "timestamp",
+            Self::Duration => "duration",
+            Self::Array => "array",
+        }
+    }
+}
+
+/// Parameter type specification for a shared LQL scalar function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamRule {
+    /// Positional parameter types (for `Exact` or `Range` arity).
+    Positional(&'static [ParamType]),
+    /// Every argument must satisfy the same parameter type (for `AtLeast` arity).
+    Variadic(ParamType),
+}
+
+impl ParamRule {
+    /// Return the expected parameter type at zero-based argument position `index`.
+    pub fn expected_at(self, index: usize) -> ParamType {
+        match self {
+            Self::Positional(params) => params.get(index).copied().unwrap_or(ParamType::Any),
+            Self::Variadic(param) => param,
+        }
+    }
+}
+
 /// How the result type of a shared LQL scalar function is resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReturnType {
@@ -66,6 +122,21 @@ pub enum ReturnType {
     Fixed(ValueType),
     /// The type of argument `index` (zero based).
     Arg(usize),
+    /// The common compatible type across all arguments starting at `index`.
+    CommonFrom(usize),
+}
+
+/// How the nullability of a shared LQL scalar function result is resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullabilityRule {
+    /// Never produces `null` regardless of argument nullability.
+    NonNull,
+    /// Nullable when any argument is nullable.
+    AnyArg,
+    /// Nullable only when all arguments are nullable (e.g., `coalesce`).
+    AllArgs,
+    /// Nullable when any argument from `index` onward is nullable (e.g., `if`).
+    AnyArgFrom(usize),
 }
 
 /// One entry in the shared LQL scalar function catalog.
@@ -73,136 +144,189 @@ pub enum ReturnType {
 pub struct FunctionSignature {
     pub name: &'static str,
     pub arity: Arity,
+    pub params: ParamRule,
     pub returns: ReturnType,
+    pub nullability: NullabilityRule,
 }
 
 /// The single source of truth for LQL scalar functions. All built-in checks,
-/// arity validation and result-type inference derive from this catalog.
+/// arity validation, parameter checks, nullability and result-type inference
+/// derive from this catalog.
 pub static FUNCTION_CATALOG: &[FunctionSignature] = &[
     FunctionSignature {
         name: "ago",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Duration]),
         returns: ReturnType::Fixed(ValueType::Timestamp),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "bin",
         arity: Arity::Exact(2),
+        params: ParamRule::Positional(&[ParamType::Any, ParamType::Any]),
         returns: ReturnType::Arg(0),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "now",
         arity: Arity::Exact(0),
+        params: ParamRule::Positional(&[]),
         returns: ReturnType::Fixed(ValueType::Timestamp),
+        nullability: NullabilityRule::NonNull,
     },
     FunctionSignature {
         name: "coalesce",
         arity: Arity::AtLeast(1),
-        returns: ReturnType::Arg(0),
+        params: ParamRule::Variadic(ParamType::Any),
+        returns: ReturnType::CommonFrom(0),
+        nullability: NullabilityRule::AllArgs,
     },
     FunctionSignature {
         name: "if",
         arity: Arity::Exact(3),
-        returns: ReturnType::Arg(1),
+        params: ParamRule::Positional(&[ParamType::Bool, ParamType::Any, ParamType::Any]),
+        returns: ReturnType::CommonFrom(1),
+        nullability: NullabilityRule::AnyArgFrom(1),
     },
     FunctionSignature {
         name: "isempty",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::Bool),
+        nullability: NullabilityRule::NonNull,
     },
     FunctionSignature {
         name: "isnotempty",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::Bool),
+        nullability: NullabilityRule::NonNull,
     },
     FunctionSignature {
         name: "strlen",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::Int),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "tolower",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "toupper",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "trim",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::String]),
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "substring",
         arity: Arity::Exact(3),
+        params: ParamRule::Positional(&[ParamType::String, ParamType::Int, ParamType::Int]),
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "replace",
         arity: Arity::Exact(3),
+        params: ParamRule::Positional(&[ParamType::String, ParamType::String, ParamType::String]),
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "split",
         arity: Arity::Exact(2),
+        params: ParamRule::Positional(&[ParamType::String, ParamType::String]),
         returns: ReturnType::Fixed(ValueType::Array),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "array_length",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Array]),
         returns: ReturnType::Fixed(ValueType::Int),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "typeof",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: NullabilityRule::NonNull,
     },
     FunctionSignature {
         name: "to_string",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::String),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "to_int",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::Int),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "to_float",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Any]),
         returns: ReturnType::Fixed(ValueType::Float),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "abs",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Arg(0),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "round",
         arity: Arity::Range(1, 2),
+        params: ParamRule::Positional(&[ParamType::Numeric, ParamType::Int]),
         returns: ReturnType::Arg(0),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "floor",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Arg(0),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "ceil",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Arg(0),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "log",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Fixed(ValueType::Float),
+        nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {
         name: "sqrt",
         arity: Arity::Exact(1),
+        params: ParamRule::Positional(&[ParamType::Numeric]),
         returns: ReturnType::Fixed(ValueType::Float),
+        nullability: NullabilityRule::AnyArg,
     },
 ];
 
@@ -227,6 +351,7 @@ pub fn signature_metadata(signature: &FunctionSignature) -> FunctionMetadata {
     let return_type = match &signature.returns {
         ReturnType::Fixed(vt) => format!("{vt:?}").to_ascii_lowercase(),
         ReturnType::Arg(idx) => format!("arg({idx})"),
+        ReturnType::CommonFrom(idx) => format!("common({idx}..)"),
     };
     FunctionMetadata {
         name: signature.name.to_string(),
@@ -368,5 +493,88 @@ mod tests {
         }
         assert!(!is_builtin_function("definitely_not_a_builtin"));
         assert!(validate_function_arity("definitely_not_a_builtin", &[]).is_err());
+    }
+
+    #[test]
+    fn catalog_signatures_declare_expected_return_types_params_and_nullability() {
+        for signature in FUNCTION_CATALOG {
+            match (signature.arity, signature.params) {
+                (Arity::Exact(n), ParamRule::Positional(params)) => {
+                    assert_eq!(
+                        params.len(),
+                        n,
+                        "positional params length must match exact arity for {}",
+                        signature.name
+                    );
+                }
+                (Arity::Range(_, max), ParamRule::Positional(params)) => {
+                    assert_eq!(
+                        params.len(),
+                        max,
+                        "positional params length must match max arity for {}",
+                        signature.name
+                    );
+                }
+                (Arity::AtLeast(_), ParamRule::Variadic(_)) => {}
+                other => panic!(
+                    "unexpected arity/param rule combination for {}: {:?}",
+                    signature.name, other
+                ),
+            }
+        }
+
+        assert_eq!(
+            function_signature("split").unwrap().returns,
+            ReturnType::Fixed(ValueType::Array)
+        );
+        assert_eq!(
+            function_signature("array_length").unwrap().returns,
+            ReturnType::Fixed(ValueType::Int)
+        );
+        assert_eq!(
+            function_signature("log").unwrap().returns,
+            ReturnType::Fixed(ValueType::Float)
+        );
+        assert_eq!(
+            function_signature("sqrt").unwrap().returns,
+            ReturnType::Fixed(ValueType::Float)
+        );
+        assert_eq!(
+            function_signature("coalesce").unwrap().returns,
+            ReturnType::CommonFrom(0)
+        );
+        assert_eq!(
+            function_signature("if").unwrap().returns,
+            ReturnType::CommonFrom(1)
+        );
+
+        assert_eq!(
+            function_signature("isempty").unwrap().params,
+            ParamRule::Positional(&[ParamType::String])
+        );
+        assert_eq!(
+            function_signature("isnotempty").unwrap().params,
+            ParamRule::Positional(&[ParamType::String])
+        );
+        assert_eq!(
+            function_signature("array_length").unwrap().params,
+            ParamRule::Positional(&[ParamType::Array])
+        );
+
+        for name in ["now", "isempty", "isnotempty", "typeof"] {
+            assert_eq!(
+                function_signature(name).unwrap().nullability,
+                NullabilityRule::NonNull,
+                "{name} must be non-nullable"
+            );
+        }
+        assert_eq!(
+            function_signature("coalesce").unwrap().nullability,
+            NullabilityRule::AllArgs
+        );
+        assert_eq!(
+            function_signature("if").unwrap().nullability,
+            NullabilityRule::AnyArgFrom(1)
+        );
     }
 }

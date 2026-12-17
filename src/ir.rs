@@ -1,9 +1,18 @@
 use crate::ast::*;
 use crate::compiler::Target;
-use crate::error::{Diagnostic, DiagnosticBundle, Span};
+use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
 use crate::schema::{field_paths_overlap, FieldType, Schema};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+/// Internal defensive ceiling on pipeline stages analyzed even when
+/// `QueryPolicy::max_complexity` is `None` (e.g. programmatic ASTs).
+const MAX_ANALYSIS_STAGES: usize = 256;
+
+/// Internal defensive ceiling on expression nesting depth during semantic
+/// analysis, leaving headroom above [`crate::parser::DEFAULT_MAX_DEPTH`] for
+/// outer unary/comparison/alias wrappers while keeping 2 MiB stacks safe.
+const MAX_ANALYSIS_DEPTH: usize = crate::parser::DEFAULT_MAX_DEPTH + 32;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +35,37 @@ impl ValueType {
     pub fn is_numeric(&self) -> bool {
         matches!(self, Self::Int | Self::Float | Self::Decimal)
     }
+
+    pub fn is_ordered(&self) -> bool {
+        matches!(
+            self,
+            Self::Bool
+                | Self::Int
+                | Self::Float
+                | Self::Decimal
+                | Self::String
+                | Self::Timestamp
+                | Self::Duration
+        )
+    }
+
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Int => "int",
+            Self::Float => "float",
+            Self::Decimal => "decimal",
+            Self::String => "string",
+            Self::Timestamp => "timestamp",
+            Self::Duration => "duration",
+            Self::Json => "json",
+            Self::Array => "array",
+            Self::Object => "object",
+            Self::Dynamic => "dynamic",
+            Self::Unknown => "null",
+        }
+    }
+
     fn from_field(t: &FieldType) -> Self {
         match t {
             FieldType::String => Self::String,
@@ -145,33 +185,49 @@ impl RelationNode {
 
 impl Drop for RelationNode {
     fn drop(&mut self) {
-        let mut next = self.take_input();
-        while let Some(mut node) = next {
-            next = node.take_input();
+        fn empty_scan() -> RelationNode {
+            RelationNode::Scan {
+                source: String::new(),
+                columns: Vec::new(),
+                physical_columns: Vec::new(),
+                filtered: false,
+            }
         }
-    }
-}
 
-impl RelationNode {
-    fn take_input(&mut self) -> Option<Box<RelationNode>> {
-        match self {
-            Self::Scan { .. } => None,
-            Self::Filter { input, .. }
-            | Self::Extend { input, .. }
-            | Self::Project { input, .. }
-            | Self::Aggregate { input, .. }
-            | Self::Distinct { input, .. }
-            | Self::Sort { input, .. }
-            | Self::Limit { input, .. }
-            | Self::Offset { input, .. }
-            | Self::TimeSeries { input, .. } => {
-                let placeholder = RelationNode::Scan {
-                    source: String::new(),
-                    columns: Vec::new(),
-                    physical_columns: Vec::new(),
-                    filtered: false,
-                };
-                Some(std::mem::replace(input, Box::new(placeholder)))
+        fn take_input(node: &mut RelationNode) -> Option<RelationNode> {
+            let input = match node {
+                RelationNode::Scan { .. } => return None,
+                RelationNode::Filter { input, .. }
+                | RelationNode::Extend { input, .. }
+                | RelationNode::Project { input, .. }
+                | RelationNode::Aggregate { input, .. }
+                | RelationNode::Distinct { input, .. }
+                | RelationNode::Sort { input, .. }
+                | RelationNode::Limit { input, .. }
+                | RelationNode::Offset { input, .. }
+                | RelationNode::TimeSeries { input, .. } => input,
+            };
+            if matches!(
+                input.as_ref(),
+                RelationNode::Scan {
+                    source,
+                    columns,
+                    physical_columns,
+                    ..
+                } if source.is_empty() && columns.is_empty() && physical_columns.is_empty()
+            ) {
+                return None;
+            }
+            Some(std::mem::replace(input.as_mut(), empty_scan()))
+        }
+
+        let Some(first) = take_input(self) else {
+            return;
+        };
+        let mut stack = vec![first];
+        while let Some(mut node) = stack.pop() {
+            if let Some(child) = take_input(&mut node) {
+                stack.push(child);
             }
         }
     }
@@ -275,6 +331,7 @@ pub struct AnalysisOptions {
     pub target: Target,
     pub policy: QueryPolicy,
     pub language_version: String,
+    pub offset: Option<usize>,
 }
 
 impl AnalysisOptions {
@@ -284,6 +341,7 @@ impl AnalysisOptions {
             target: Target::DuckDB,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
     pub fn clickhouse() -> Self {
@@ -292,6 +350,7 @@ impl AnalysisOptions {
             target: Target::ClickHouse,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
     pub fn postgres() -> Self {
@@ -300,6 +359,7 @@ impl AnalysisOptions {
             target: Target::PostgreSQL,
             policy: QueryPolicy::default(),
             language_version: "0.1".to_string(),
+            offset: None,
         }
     }
 }
@@ -452,11 +512,27 @@ pub fn analyze(
     analyze_with_spans(pipeline, options, "", &[], None)
 }
 
+/// Analyze a pipeline with explicit defensive stage and expression depth limits.
+pub fn analyze_with_structural_limits(
+    pipeline: &Pipeline,
+    options: &AnalysisOptions,
+    max_stages: usize,
+    max_depth: usize,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    let mut ctx = AnalysisContext::from(options);
+    ctx.max_stages = max_stages;
+    ctx.max_depth = max_depth;
+    analyze_internal(pipeline, ctx, "", &[], None, None)
+}
+
 struct AnalysisContext<'a> {
     schema: &'a Schema,
     target: Target,
     policy: &'a QueryPolicy,
     language_version: &'a str,
+    offset: Option<usize>,
+    max_stages: usize,
+    max_depth: usize,
 }
 
 impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
@@ -466,6 +542,9 @@ impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
             target: options.target,
             policy: &options.policy,
             language_version: options.language_version.as_str(),
+            offset: options.offset,
+            max_stages: MAX_ANALYSIS_STAGES,
+            max_depth: MAX_ANALYSIS_DEPTH,
         }
     }
 }
@@ -513,6 +592,7 @@ pub(crate) fn analyze_with_node_spans_and_schema(
     target: Target,
     policy: &QueryPolicy,
     language_version: &str,
+    offset: Option<usize>,
     source: &str,
     token_spans: &[Span],
     node_spans: &NodeSpans,
@@ -525,6 +605,9 @@ pub(crate) fn analyze_with_node_spans_and_schema(
             target,
             policy,
             language_version,
+            offset,
+            max_stages: MAX_ANALYSIS_STAGES,
+            max_depth: MAX_ANALYSIS_DEPTH,
         },
         source,
         token_spans,
@@ -584,12 +667,24 @@ fn analyze_internal(
             ));
         }
     }
+    if pipeline.statements.len() > options.max_stages {
+        let span = node_spans
+            .and_then(|nodes| nodes.statements.get(options.max_stages))
+            .map_or_else(|| Span::empty(0), |statement| statement.span);
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL004",
+            format!(
+                "pipeline stage count exceeds the maximum limit of {}",
+                options.max_stages
+            ),
+            Some(span),
+        )));
+    }
     let max_ast_nodes = options
         .policy
         .max_ast_nodes
         .unwrap_or(DEFAULT_MAX_AST_NODES);
     check_ast_node_budget(pipeline, max_ast_nodes, node_spans)?;
-
     let mut source_spans = node_spans.map_or_else(
         || SourceSpanCursor::new(source, token_spans),
         |nodes| SourceSpanCursor::from_node_spans(source, token_spans, &nodes.statements),
@@ -678,11 +773,33 @@ fn analyze_internal(
                 options.policy,
                 options.schema,
                 policy_spans,
+                options.max_depth,
             )?;
         }
         root = match statement {
             Statement::Where(expr) => {
-                let typed = type_expr(expr, &columns, options.target, spans)?;
+                let typed = if is_synthetic {
+                    let scope_columns: Vec<TypedColumn> = columns
+                        .iter()
+                        .cloned()
+                        .map(|mut column| {
+                            if column.name == "collector" && column.field_type == ValueType::Object
+                            {
+                                column.field_type = ValueType::String;
+                            }
+                            column
+                        })
+                        .collect();
+                    type_expr(
+                        expr,
+                        &scope_columns,
+                        options.target,
+                        spans,
+                        options.max_depth,
+                    )?
+                } else {
+                    type_expr(expr, &columns, options.target, spans, options.max_depth)?
+                };
                 if typed.field_type != ValueType::Bool {
                     return Err(type_error_at("where predicate must be bool", typed.span));
                 }
@@ -713,7 +830,7 @@ fn analyze_internal(
                         name_span,
                     ));
                 }
-                let typed = type_expr(expr, &columns, options.target, spans)?;
+                let typed = type_expr(expr, &columns, options.target, spans, options.max_depth)?;
                 if has_existing {
                     if let Some(old_count) = column_counts.remove(name) {
                         if old_count > 1 {
@@ -740,7 +857,7 @@ fn analyze_internal(
             Statement::Project(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|expr| type_expr(expr, &columns, options.target, spans))
+                    .map(|expr| type_expr(expr, &columns, options.target, spans, options.max_depth))
                     .collect::<Result<Vec<_>, _>>()?;
                 let projected = projection_columns(&typed, &columns, "project");
                 columns = projected.clone();
@@ -755,7 +872,7 @@ fn analyze_internal(
             Statement::Distinct(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans))
+                    .map(|e| type_expr(e, &columns, options.target, spans, options.max_depth))
                     .collect::<Result<Vec<_>, _>>()?;
                 let output = projection_columns(&typed, &columns, "distinct");
                 columns = output.clone();
@@ -774,13 +891,15 @@ fn analyze_internal(
                         aggregation
                             .arg
                             .as_ref()
-                            .map(|expr| type_expr(expr, &columns, options.target, spans))
+                            .map(|expr| {
+                                type_expr(expr, &columns, options.target, spans, options.max_depth)
+                            })
                             .transpose()
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let groups = by
                     .iter()
-                    .map(|e| type_expr(e, &columns, options.target, spans))
+                    .map(|e| type_expr(e, &columns, options.target, spans, options.max_depth))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut output = groups
                     .iter()
@@ -856,7 +975,7 @@ fn analyze_internal(
                 order,
                 nulls,
             } => {
-                let typed = type_expr(field, &columns, options.target, spans)?;
+                let typed = type_expr(field, &columns, options.target, spans, options.max_depth)?;
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: vec![(typed, *order, *nulls)],
@@ -867,7 +986,7 @@ fn analyze_internal(
                 let typed = keys
                     .iter()
                     .map(|(field, order, nulls)| {
-                        type_expr(field, &columns, options.target, spans)
+                        type_expr(field, &columns, options.target, spans, options.max_depth)
                             .map(|typed| (typed, *order, *nulls))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -886,7 +1005,8 @@ fn analyze_internal(
                 let keys = by
                     .iter()
                     .map(|e| {
-                        type_expr(e, &columns, options.target, spans).map(|t| (t, *order, *nulls))
+                        type_expr(e, &columns, options.target, spans, options.max_depth)
+                            .map(|t| (t, *order, *nulls))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let sorted = RelationNode::Sort {
@@ -911,6 +1031,19 @@ fn analyze_internal(
                 columns: columns.clone(),
             },
             Statement::Timeseries { interval } => {
+                if interval.value > i64::MAX as u64 {
+                    let span = node_spans
+                        .and_then(|nodes| nodes.statements.get(statement_index))
+                        .map_or_else(|| Span::empty(0), |statement| statement.span);
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL104",
+                        format!(
+                            "duration value {} exceeds maximum supported 64-bit signed integer",
+                            interval.value
+                        ),
+                        Some(span),
+                    )));
+                }
                 let output = vec![
                     TypedColumn {
                         name: "timestamp".to_string(),
@@ -984,6 +1117,15 @@ fn analyze_internal(
             "no columns are allowed by policy for this source",
             Some(source_span),
         )));
+    }
+    if let Some(offset) = options.offset {
+        if offset > 0 {
+            root = RelationNode::Offset {
+                input: Box::new(root),
+                count: offset,
+                columns: columns.clone(),
+            };
+        }
     }
     if let Some(max_rows) = options.policy.max_result_rows {
         root = RelationNode::Limit {
@@ -1088,6 +1230,7 @@ fn validate_policy_fields(
     policy: &QueryPolicy,
     schema: &Schema,
     spans: &mut SourceSpanCursor<'_>,
+    max_depth: usize,
 ) -> Result<(), DiagnosticBundle> {
     let expressions: Vec<&Expr> = match statement {
         Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
@@ -1106,7 +1249,7 @@ fn validate_policy_fields(
         | Statement::Timeseries { .. } => Vec::new(),
     };
     for expression in expressions {
-        validate_policy_expr(expression, policy, schema, derived_fields, spans)?;
+        validate_policy_expr(expression, policy, schema, derived_fields, spans, max_depth)?;
     }
     Ok(())
 }
@@ -1117,9 +1260,13 @@ fn validate_policy_expr(
     schema: &Schema,
     derived_fields: &HashSet<String>,
     spans: &mut SourceSpanCursor<'_>,
+    max_depth: usize,
 ) -> Result<(), DiagnosticBundle> {
-    let mut stack = vec![expression];
-    while let Some(current) = stack.pop() {
+    let mut stack = vec![(expression, 0usize)];
+    while let Some((current, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(LqlError::RecursionLimitExceeded { max_depth }.bundle());
+        }
         let node = spans.expression();
         if let Expr::Column(name) = current {
             let span = node.map_or_else(
@@ -1162,38 +1309,39 @@ fn validate_policy_expr(
             }
             continue;
         }
+        let next_depth = depth + 1;
         match current {
             Expr::Alias { name, expr } => {
                 if node.is_none() {
                     let _ = spans.identifier(name);
                 }
-                stack.push(expr);
+                stack.push((expr, next_depth));
             }
-            Expr::UnaryOp { expr, .. } => stack.push(expr),
+            Expr::UnaryOp { expr, .. } => stack.push((expr, next_depth)),
             Expr::BinaryOp { left, right, .. } => {
-                stack.push(right);
-                stack.push(left);
+                stack.push((right, next_depth));
+                stack.push((left, next_depth));
             }
             Expr::Function { name, args } => {
                 if node.is_none() {
                     let _ = spans.identifier(name);
                 }
                 for argument in args.iter().rev() {
-                    stack.push(argument);
+                    stack.push((argument, next_depth));
                 }
             }
             Expr::InList { expr, values, .. } => {
                 for value in values.iter().rev() {
-                    stack.push(value);
+                    stack.push((value, next_depth));
                 }
-                stack.push(expr);
+                stack.push((expr, next_depth));
             }
             Expr::Between {
                 expr, low, high, ..
             } => {
-                stack.push(high);
-                stack.push(low);
-                stack.push(expr);
+                stack.push((high, next_depth));
+                stack.push((low, next_depth));
+                stack.push((expr, next_depth));
             }
             Expr::Wildcard => {
                 if has_field_restriction(policy, schema) {
@@ -1264,6 +1412,7 @@ struct ExprTypeInfo {
     nullable: bool,
     symbol: Option<String>,
     span: Span,
+    is_parameter: bool,
 }
 
 fn unwrap_alias(mut expr: &Expr) -> &Expr {
@@ -1273,13 +1422,96 @@ fn unwrap_alias(mut expr: &Expr) -> &Expr {
     expr
 }
 
+fn common_value_type(left: &ValueType, right: &ValueType) -> Option<ValueType> {
+    if left == &ValueType::Unknown || left == &ValueType::Dynamic {
+        return Some(right.clone());
+    }
+    if right == &ValueType::Unknown || right == &ValueType::Dynamic {
+        return Some(left.clone());
+    }
+    if left == right {
+        return Some(left.clone());
+    }
+    if matches!(
+        (left, right),
+        (ValueType::Timestamp, ValueType::String) | (ValueType::String, ValueType::Timestamp)
+    ) {
+        return Some(ValueType::Timestamp);
+    }
+    if left.is_numeric() && right.is_numeric() {
+        return Some(if left == &ValueType::Float || right == &ValueType::Float {
+            ValueType::Float
+        } else if left == &ValueType::Decimal || right == &ValueType::Decimal {
+            ValueType::Decimal
+        } else {
+            ValueType::Int
+        });
+    }
+    None
+}
+
+fn are_equality_compatible(left: &ExprTypeInfo, right: &ExprTypeInfo) -> bool {
+    left.is_parameter
+        || right.is_parameter
+        || common_value_type(&left.field_type, &right.field_type).is_some()
+}
+
+fn are_order_compatible(left: &ExprTypeInfo, right: &ExprTypeInfo) -> bool {
+    let left_dynamic =
+        left.is_parameter || matches!(left.field_type, ValueType::Dynamic | ValueType::Unknown);
+    let right_dynamic =
+        right.is_parameter || matches!(right.field_type, ValueType::Dynamic | ValueType::Unknown);
+    match (left_dynamic, right_dynamic) {
+        (true, true) => true,
+        (true, false) => right.field_type.is_ordered(),
+        (false, true) => left.field_type.is_ordered(),
+        (false, false) => {
+            left.field_type.is_ordered()
+                && right.field_type.is_ordered()
+                && common_value_type(&left.field_type, &right.field_type).is_some()
+        }
+    }
+}
+
+fn is_string_operand(expr: &ExprTypeInfo) -> bool {
+    expr.is_parameter || matches!(expr.field_type, ValueType::String | ValueType::Dynamic)
+}
+
+fn matches_param_type(arg: &ExprTypeInfo, expected: crate::functions::ParamType) -> bool {
+    if arg.is_parameter || matches!(arg.field_type, ValueType::Dynamic | ValueType::Unknown) {
+        return true;
+    }
+    match expected {
+        crate::functions::ParamType::Any => true,
+        crate::functions::ParamType::Bool => arg.field_type == ValueType::Bool,
+        crate::functions::ParamType::Int => arg.field_type == ValueType::Int,
+        crate::functions::ParamType::Numeric => arg.field_type.is_numeric(),
+        crate::functions::ParamType::String => arg.field_type == ValueType::String,
+        crate::functions::ParamType::Timestamp => {
+            matches!(arg.field_type, ValueType::Timestamp | ValueType::String)
+        }
+        crate::functions::ParamType::Duration => arg.field_type == ValueType::Duration,
+        crate::functions::ParamType::Array => arg.field_type == ValueType::Array,
+    }
+}
+
+fn resolve_common_expr_type(args: &[ExprTypeInfo]) -> Option<ValueType> {
+    let first = args.first()?;
+    let mut acc_type = first.field_type.clone();
+    for arg in &args[1..] {
+        acc_type = common_value_type(&acc_type, &arg.field_type)?;
+    }
+    Some(acc_type)
+}
+
 fn type_expr(
     expr: &Expr,
     columns: &[TypedColumn],
     target: Target,
     spans: &mut SourceSpanCursor<'_>,
+    max_depth: usize,
 ) -> Result<TypedExpr, DiagnosticBundle> {
-    let info = check_expr(expr, columns, target, spans)?;
+    let info = check_expr(expr, columns, target, spans, 0, max_depth)?;
     Ok(TypedExpr {
         expr: unwrap_alias(expr).clone(),
         field_type: info.field_type,
@@ -1296,31 +1528,18 @@ fn is_between_comparable(ty: &ValueType) -> bool {
     )
 }
 
-fn between_types_compatible(a: &ValueType, b: &ValueType) -> bool {
-    if matches!(a, ValueType::Dynamic | ValueType::Unknown)
-        || matches!(b, ValueType::Dynamic | ValueType::Unknown)
-    {
-        return true;
-    }
-    if a.is_numeric() && b.is_numeric() {
-        return true;
-    }
-    matches!(
-        (a, b),
-        (ValueType::String, ValueType::String)
-            | (ValueType::Timestamp, ValueType::Timestamp)
-            | (ValueType::Timestamp, ValueType::String)
-            | (ValueType::String, ValueType::Timestamp)
-            | (ValueType::Duration, ValueType::Duration)
-    )
-}
-
 fn check_expr(
     expr: &Expr,
     columns: &[TypedColumn],
     target: Target,
     spans: &mut SourceSpanCursor<'_>,
+    depth: usize,
+    max_depth: usize,
 ) -> Result<ExprTypeInfo, DiagnosticBundle> {
+    if depth > max_depth {
+        return Err(LqlError::RecursionLimitExceeded { max_depth }.bundle());
+    }
+    let next_depth = depth + 1;
     let structural = spans.structural();
     let node = spans.expression();
     let mut span = if structural {
@@ -1344,7 +1563,7 @@ fn check_expr(
     };
     match expr {
         Expr::Alias { name, expr } => {
-            let mut typed = check_expr(expr, columns, target, spans)?;
+            let mut typed = check_expr(expr, columns, target, spans, next_depth, max_depth)?;
             typed.span = span;
             typed.symbol = Some(name.clone());
             Ok(typed)
@@ -1362,6 +1581,7 @@ fn check_expr(
                     nullable: column.nullable,
                     symbol: Some(column.name.clone()),
                     span,
+                    is_parameter: false,
                 });
             }
             if let Some(root) = name.split('.').next() {
@@ -1371,6 +1591,7 @@ fn check_expr(
                         nullable: true,
                         symbol: Some(name.clone()),
                         span,
+                        is_parameter: false,
                     });
                 }
             }
@@ -1384,8 +1605,25 @@ fn check_expr(
             nullable: true,
             symbol: None,
             span,
+            is_parameter: true,
         }),
         Expr::Literal(lit) => {
+            match lit {
+                Literal::Float(n) if !n.is_finite() => {
+                    return Err(type_error_at("float literal must be finite", span));
+                }
+                Literal::Duration(d) if d.value > i64::MAX as u64 => {
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL104",
+                        format!(
+                            "duration value {} exceeds maximum supported 64-bit signed integer",
+                            d.value
+                        ),
+                        Some(span),
+                    )));
+                }
+                _ => {}
+            }
             let ty = match lit {
                 Literal::String(_) => ValueType::String,
                 Literal::Timestamp(_) => ValueType::Timestamp,
@@ -1401,6 +1639,7 @@ fn check_expr(
                 nullable: matches!(lit, Literal::Null),
                 symbol: None,
                 span,
+                is_parameter: false,
             })
         }
         Expr::Wildcard => Ok(ExprTypeInfo {
@@ -1408,12 +1647,13 @@ fn check_expr(
             nullable: true,
             symbol: Some("*".to_string()),
             span,
+            is_parameter: false,
         }),
         Expr::UnaryOp {
             op,
             expr: inner_expr,
         } => {
-            let inner = check_expr(inner_expr, columns, target, spans)?;
+            let inner = check_expr(inner_expr, columns, target, spans, next_depth, max_depth)?;
             if !spans.structural() {
                 let operator = spans.preceding_operator(
                     inner.span.start,
@@ -1443,6 +1683,7 @@ fn check_expr(
                 nullable: inner.nullable,
                 symbol: None,
                 span,
+                is_parameter: false,
             })
         }
         Expr::BinaryOp { left, op, right } => {
@@ -1454,6 +1695,9 @@ fn check_expr(
                 right: next_right,
             } = cur_left
             {
+                if depth + spine.len() > max_depth {
+                    return Err(LqlError::RecursionLimitExceeded { max_depth }.bundle());
+                }
                 let next_node = spans.expression();
                 let next_span = if structural {
                     next_node.map_or(Span::empty(0), |n| n.span)
@@ -1463,9 +1707,11 @@ fn check_expr(
                 spine.push((*next_op, next_right.as_ref(), next_span));
                 cur_left = next_left.as_ref();
             }
-            let mut acc = check_expr(cur_left, columns, target, spans)?;
-            for (bin_op, rhs, mut op_span) in spine.into_iter().rev() {
-                let r = check_expr(rhs, columns, target, spans)?;
+            let leaf_depth = depth + spine.len();
+            let mut acc = check_expr(cur_left, columns, target, spans, leaf_depth, max_depth)?;
+            for (offset, (bin_op, rhs, mut op_span)) in spine.into_iter().rev().enumerate() {
+                let rhs_depth = leaf_depth - offset;
+                let r = check_expr(rhs, columns, target, spans, rhs_depth, max_depth)?;
                 if !spans.structural() {
                     op_span = Span::new(acc.span.start, r.span.end);
                 }
@@ -1509,28 +1755,60 @@ fn check_expr(
                             op_span,
                         ));
                     }
-                    BinOp::And
-                    | BinOp::Or
-                    | BinOp::Eq
-                    | BinOp::Neq
-                    | BinOp::Gt
-                    | BinOp::Lt
-                    | BinOp::Gte
-                    | BinOp::Lte
-                    | BinOp::Like
+                    BinOp::And | BinOp::Or => ValueType::Bool,
+                    BinOp::Eq | BinOp::Neq => {
+                        if !are_equality_compatible(&acc, &r) {
+                            return Err(type_error_at(
+                                &format!(
+                                    "cannot compare {} and {} for equality",
+                                    acc.field_type.label(),
+                                    r.field_type.label()
+                                ),
+                                op_span,
+                            ));
+                        }
+                        ValueType::Bool
+                    }
+                    BinOp::Gt | BinOp::Lt | BinOp::Gte | BinOp::Lte => {
+                        if !are_order_compatible(&acc, &r) {
+                            return Err(type_error_at(
+                                &format!(
+                                    "ordered comparison requires compatible ordered operands, found {} and {}",
+                                    acc.field_type.label(),
+                                    r.field_type.label()
+                                ),
+                                op_span,
+                            ));
+                        }
+                        ValueType::Bool
+                    }
+                    BinOp::Like
                     | BinOp::NotLike
                     | BinOp::Contains
                     | BinOp::Has
                     | BinOp::StartsWith
                     | BinOp::EndsWith
                     | BinOp::Matches
-                    | BinOp::NotMatches => ValueType::Bool,
+                    | BinOp::NotMatches => {
+                        if !is_string_operand(&acc) || !is_string_operand(&r) {
+                            return Err(type_error_at(
+                                &format!(
+                                    "string matching requires string operands, found {} and {}",
+                                    acc.field_type.label(),
+                                    r.field_type.label()
+                                ),
+                                op_span,
+                            ));
+                        }
+                        ValueType::Bool
+                    }
                 };
                 acc = ExprTypeInfo {
                     field_type: result_type,
                     nullable: acc.nullable || r.nullable,
                     symbol: None,
                     span: op_span,
+                    is_parameter: false,
                 };
             }
             Ok(acc)
@@ -1540,19 +1818,37 @@ fn check_expr(
             values,
             ..
         } => {
-            let left = check_expr(value, columns, target, spans)?;
+            let left = check_expr(value, columns, target, spans, next_depth, max_depth)?;
             let mut end = left.span.end;
+            let mut any_item_nullable = false;
+            let mut typed_items = Vec::with_capacity(values.len());
             for item in values {
-                end = check_expr(item, columns, target, spans)?.span.end;
+                let typed_item = check_expr(item, columns, target, spans, next_depth, max_depth)?;
+                end = typed_item.span.end;
+                any_item_nullable |= typed_item.nullable;
+                typed_items.push(typed_item);
             }
             if !spans.structural() {
                 span = Span::new(left.span.start, end);
             }
+            for typed_item in &typed_items {
+                if !are_equality_compatible(&left, typed_item) {
+                    return Err(type_error_at(
+                        &format!(
+                            "in list element of type {} is not compatible with {}",
+                            typed_item.field_type.label(),
+                            left.field_type.label()
+                        ),
+                        span,
+                    ));
+                }
+            }
             Ok(ExprTypeInfo {
                 field_type: ValueType::Bool,
-                nullable: left.nullable,
+                nullable: left.nullable || any_item_nullable,
                 symbol: None,
                 span,
+                is_parameter: false,
             })
         }
         Expr::Between {
@@ -1561,21 +1857,26 @@ fn check_expr(
             high,
             ..
         } => {
-            let left = check_expr(value, columns, target, spans)?;
-            let low = check_expr(low, columns, target, spans)?;
-            let high = check_expr(high, columns, target, spans)?;
+            let left = check_expr(value, columns, target, spans, next_depth, max_depth)?;
+            let low = check_expr(low, columns, target, spans, next_depth, max_depth)?;
+            let high = check_expr(high, columns, target, spans, next_depth, max_depth)?;
             if !spans.structural() {
                 span = Span::new(left.span.start, high.span.end);
             }
             if !is_between_comparable(&left.field_type)
                 || !is_between_comparable(&low.field_type)
                 || !is_between_comparable(&high.field_type)
-                || !between_types_compatible(&left.field_type, &low.field_type)
-                || !between_types_compatible(&left.field_type, &high.field_type)
-                || !between_types_compatible(&low.field_type, &high.field_type)
+                || !are_order_compatible(&left, &low)
+                || !are_order_compatible(&left, &high)
+                || !are_order_compatible(&low, &high)
             {
                 return Err(type_error_at(
-                    "between operands must have compatible comparable types",
+                    &format!(
+                        "between operands must have compatible comparable types, found {}, {}, and {}",
+                        left.field_type.label(),
+                        low.field_type.label(),
+                        high.field_type.label()
+                    ),
                     span,
                 ));
             }
@@ -1584,6 +1885,7 @@ fn check_expr(
                 nullable: left.nullable || low.nullable || high.nullable,
                 symbol: None,
                 span,
+                is_parameter: false,
             })
         }
         Expr::Function { name, args } => {
@@ -1604,7 +1906,7 @@ fn check_expr(
             }
             let typed_args = args
                 .iter()
-                .map(|a| check_expr(a, columns, target, spans))
+                .map(|a| check_expr(a, columns, target, spans, next_depth, max_depth))
                 .collect::<Result<Vec<_>, _>>()?;
             if !spans.structural() {
                 if let Some(last_argument) = typed_args.last() {
@@ -1629,18 +1931,51 @@ fn check_expr(
             }
             let signature = crate::functions::function_signature(&lower)
                 .expect("is_builtin_function and the catalog must agree");
+            for (index, arg) in typed_args.iter().enumerate() {
+                let expected = signature.params.expected_at(index);
+                if !matches_param_type(arg, expected) {
+                    return Err(type_error_at(
+                        &format!(
+                            "{}() argument {} requires {}, found {}",
+                            signature.name,
+                            index + 1,
+                            expected.label(),
+                            arg.field_type.label()
+                        ),
+                        arg.span,
+                    ));
+                }
+            }
             let ty = match &signature.returns {
                 crate::functions::ReturnType::Fixed(value_type) => value_type.clone(),
                 crate::functions::ReturnType::Arg(index) => typed_args
                     .get(*index)
                     .map(|a| a.field_type.clone())
                     .unwrap_or(ValueType::Unknown),
+                crate::functions::ReturnType::CommonFrom(start) => {
+                    let branch_args = typed_args.get(*start..).unwrap_or(&[]);
+                    resolve_common_expr_type(branch_args).ok_or_else(|| {
+                        type_error_at(
+                            &format!("{}() requires compatible argument types", signature.name),
+                            span,
+                        )
+                    })?
+                }
+            };
+            let nullable = match signature.nullability {
+                crate::functions::NullabilityRule::NonNull => false,
+                crate::functions::NullabilityRule::AnyArg => typed_args.iter().any(|a| a.nullable),
+                crate::functions::NullabilityRule::AllArgs => typed_args.iter().all(|a| a.nullable),
+                crate::functions::NullabilityRule::AnyArgFrom(start) => typed_args
+                    .get(start..)
+                    .is_some_and(|slice| slice.iter().any(|a| a.nullable)),
             };
             Ok(ExprTypeInfo {
                 field_type: ty,
-                nullable: typed_args.iter().any(|a| a.nullable),
+                nullable,
                 symbol: None,
                 span,
+                is_parameter: false,
             })
         }
     }
@@ -1845,12 +2180,21 @@ fn aggregate_type(
             };
             Ok((ty, true))
         }
-        AggFunction::Sum | AggFunction::Min | AggFunction::Max => {
+        AggFunction::Sum => {
             let Some(arg) = arg else {
                 return Err(type_error("aggregate requires an argument"));
             };
             if !arg.field_type.is_numeric() {
                 return Err(type_error("numeric aggregate requires a numeric argument"));
+            }
+            Ok((arg.field_type.clone(), true))
+        }
+        AggFunction::Min | AggFunction::Max => {
+            let Some(arg) = arg else {
+                return Err(type_error("aggregate requires an argument"));
+            };
+            if !arg.field_type.is_ordered() {
+                return Err(type_error("min/max aggregate requires an ordered argument"));
             }
             Ok((arg.field_type.clone(), true))
         }
@@ -1860,7 +2204,33 @@ fn aggregate_type(
             };
             Ok((arg.field_type.clone(), true))
         }
-        _ => Ok((ValueType::Float, true)),
+        AggFunction::P50 | AggFunction::P95 | AggFunction::P99 => {
+            let Some(arg) = arg else {
+                return Err(type_error("aggregate requires an argument"));
+            };
+            if !arg.field_type.is_numeric() {
+                return Err(type_error(
+                    "percentile aggregate requires a numeric argument",
+                ));
+            }
+            Ok((ValueType::Float, true))
+        }
+        AggFunction::Percentile(p) => {
+            if !p.is_finite() || !(0.0..=100.0).contains(p) {
+                return Err(type_error(
+                    "percentile() must be a finite number between 0 and 100",
+                ));
+            }
+            let Some(arg) = arg else {
+                return Err(type_error("aggregate requires an argument"));
+            };
+            if !arg.field_type.is_numeric() {
+                return Err(type_error(
+                    "percentile aggregate requires a numeric argument",
+                ));
+            }
+            Ok((ValueType::Float, true))
+        }
     }
 }
 
@@ -2116,6 +2486,374 @@ mod policy_tests {
     }
 
     #[test]
+    fn percentile_aggregates_require_numeric_arg_and_valid_bounds() {
+        let options = AnalysisOptions::duckdb();
+        for query in [
+            "from events | summarize p50(service)",
+            "from events | summarize p95(service)",
+            "from events | summarize p99(service)",
+            "from events | summarize percentile(service, 50)",
+        ] {
+            let err = crate::analyze_source(query, &options)
+                .expect_err("non-numeric percentile argument must be rejected");
+            assert!(err.to_string().contains("numeric"), "{query}: {err}");
+        }
+
+        // Programmatic AST bypassing parser with invalid percentile values.
+        for bad_pct in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 100.1] {
+            let pipeline = Pipeline {
+                statements: vec![
+                    Statement::From(crate::ast::Source::Table("events".to_string())),
+                    Statement::Summarize {
+                        aggregations: vec![crate::ast::AggExpr {
+                            function: AggFunction::Percentile(bad_pct),
+                            arg: Some(Expr::Column("duration_ms".to_string())),
+                            alias: Some("bad_pct".to_string()),
+                        }],
+                        by: Vec::new(),
+                    },
+                ],
+            };
+            let err = analyze(&pipeline, &options)
+                .expect_err("out-of-range or non-finite percentile must be rejected");
+            assert!(err.to_string().contains("percentile"), "{bad_pct}: {err}");
+        }
+    }
+
+    #[test]
+    fn scalar_function_return_types_and_nullability_follow_catalog() {
+        let options = AnalysisOptions::duckdb();
+
+        let split = crate::analyze_source("from events | project split(message, \",\")", &options)
+            .expect("split on string");
+        assert_eq!(split.output_schema[0].field_type, ValueType::Array);
+        assert!(split.output_schema[0].nullable);
+
+        let arr_len = crate::analyze_source(
+            "from events | project array_length(split(message, \",\"))",
+            &options,
+        )
+        .expect("array_length on split result");
+        assert_eq!(arr_len.output_schema[0].field_type, ValueType::Int);
+        assert!(arr_len.output_schema[0].nullable);
+
+        let log_res =
+            crate::analyze_source("from events | project log(duration_ms)", &options).expect("log");
+        assert_eq!(log_res.output_schema[0].field_type, ValueType::Float);
+
+        let sqrt_res = crate::analyze_source("from events | project sqrt(duration_ms)", &options)
+            .expect("sqrt");
+        assert_eq!(sqrt_res.output_schema[0].field_type, ValueType::Float);
+
+        for query in [
+            "from events | project now()",
+            "from events | project isempty(message)",
+            "from events | project isnotempty(message)",
+            "from events | project typeof(message)",
+        ] {
+            let typed = crate::analyze_source(query, &options)
+                .unwrap_or_else(|err| panic!("{query} should succeed: {err}"));
+            assert!(
+                !typed.output_schema[0].nullable,
+                "{query} should be non-nullable"
+            );
+        }
+
+        let coalesce_non_null = crate::analyze_source(
+            "from events | project coalesce(null, \"fallback\")",
+            &options,
+        )
+        .expect("coalesce(null, string)");
+        assert_eq!(
+            coalesce_non_null.output_schema[0].field_type,
+            ValueType::String
+        );
+        assert!(!coalesce_non_null.output_schema[0].nullable);
+
+        let coalesce_nullable = crate::analyze_source(
+            "from events | project coalesce(message, environment)",
+            &options,
+        )
+        .expect("coalesce of two nullable strings");
+        assert_eq!(
+            coalesce_nullable.output_schema[0].field_type,
+            ValueType::String
+        );
+        assert!(coalesce_nullable.output_schema[0].nullable);
+
+        let coalesce_numeric =
+            crate::analyze_source("from events | project coalesce(1, 2.5)", &options)
+                .expect("coalesce numeric promotion");
+        assert_eq!(
+            coalesce_numeric.output_schema[0].field_type,
+            ValueType::Float
+        );
+        assert!(!coalesce_numeric.output_schema[0].nullable);
+
+        let if_non_null_branches = crate::analyze_source(
+            "from events | project if(level = \"error\", \"yes\", \"no\")",
+            &options,
+        )
+        .expect("if with nullable condition and non-null branches");
+        assert_eq!(
+            if_non_null_branches.output_schema[0].field_type,
+            ValueType::String
+        );
+        assert!(!if_non_null_branches.output_schema[0].nullable);
+
+        let if_nullable_branch =
+            crate::analyze_source("from events | project if(true, message, \"no\")", &options)
+                .expect("if with nullable branch");
+        assert_eq!(
+            if_nullable_branch.output_schema[0].field_type,
+            ValueType::String
+        );
+        assert!(if_nullable_branch.output_schema[0].nullable);
+
+        let if_null_literal =
+            crate::analyze_source("from events | project if(true, null, 42)", &options)
+                .expect("if with null literal and int");
+        assert_eq!(if_null_literal.output_schema[0].field_type, ValueType::Int);
+        assert!(if_null_literal.output_schema[0].nullable);
+    }
+
+    #[test]
+    fn scalar_function_rejects_mismatched_argument_types_with_lql103() {
+        let options = AnalysisOptions::duckdb();
+        for query in [
+            "from events | project isempty(1)",
+            "from events | project isnotempty(duration_ms)",
+            "from events | project strlen(duration_ms)",
+            "from events | project split(duration_ms, \",\")",
+            "from events | project array_length(attrs)",
+            "from events | project array_length(1)",
+            "from events | project abs(message)",
+            "from events | project round(duration_ms, 1.5)",
+            "from events | project log(message)",
+            "from events | project sqrt(message)",
+            "from events | project substring(message, \"1\", 2)",
+            "from events | project bin(duration_ms, 1h)",
+            "from events | project bin(timestamp, 1)",
+            "from events | project if(message, 1, 2)",
+            "from events | project coalesce(message, 1)",
+            "from events | project if(true, message, 1)",
+        ] {
+            let err = crate::analyze_source(query, &options)
+                .expect_err(&format!("{query} must fail type checking"));
+            assert_eq!(
+                err.diagnostics[0].code, "LQL103",
+                "{query} produced unexpected diagnostic: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn programmatic_ast_rejects_non_finite_float_and_overlong_duration() {
+        let options = AnalysisOptions::duckdb();
+        for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let pipeline = Pipeline {
+                statements: vec![
+                    Statement::From(crate::ast::Source::Table("events".to_string())),
+                    Statement::Where(Expr::BinaryOp {
+                        left: Box::new(Expr::Column("duration_ms".to_string())),
+                        op: BinOp::Gt,
+                        right: Box::new(Expr::Literal(Literal::Float(bad_float))),
+                    }),
+                ],
+            };
+            let err = analyze(&pipeline, &options)
+                .expect_err("non-finite programmatic float literal must be rejected");
+            assert!(err.to_string().contains("finite"), "{bad_float}: {err}");
+        }
+
+        let over_i64_max = (i64::MAX as u64) + 1;
+        let pipeline = Pipeline {
+            statements: vec![
+                Statement::From(crate::ast::Source::Table("events".to_string())),
+                Statement::Timeseries {
+                    interval: crate::ast::Duration {
+                        value: over_i64_max,
+                        unit: crate::ast::DurationUnit::Seconds,
+                    },
+                },
+            ],
+        };
+        let err = analyze(&pipeline, &options)
+            .expect_err("timeseries duration above i64::MAX must be rejected");
+        assert_eq!(err.diagnostics[0].code, "LQL104");
+    }
+
+    #[test]
+    fn comparison_in_list_and_between_enforce_operand_compatibility() {
+        let options = AnalysisOptions::duckdb();
+
+        for valid in [
+            "from events | where level = \"error\"",
+            "from events | where level = null",
+            "from events | where null = level",
+            "from events | where duration_ms = 100.5",
+            "from events | where duration_ms > 100",
+            "from events | where level in (\"warn\", \"error\", null)",
+            "from events | where duration_ms in (1, 2.5)",
+            "from events | where duration_ms between 100 and 200.5",
+            "from events | where level between \"a\" and \"z\"",
+            "from events | where timestamp between ago(2h) and ago(1h)",
+        ] {
+            crate::analyze_source(valid, &options)
+                .unwrap_or_else(|err| panic!("{valid} should succeed: {err}"));
+        }
+
+        for valid_unbound_param in [
+            "from events | where level = $lvl",
+            "from events | where duration_ms > $min_ms",
+            "from events | where message contains $needle",
+            "from events | project strlen($s)",
+        ] {
+            let pipeline = crate::parse(valid_unbound_param)
+                .unwrap_or_else(|err| panic!("{valid_unbound_param} should parse: {err}"));
+            crate::analyze_pipeline(&pipeline, &options)
+                .unwrap_or_else(|err| panic!("{valid_unbound_param} should succeed: {err}"));
+        }
+
+        for invalid in [
+            "from events | where level = 1",
+            "from events | where duration_ms = true",
+            "from events | where attrs = \"x\"",
+            "from events | where level > 1",
+            "from events | where attrs > attrs",
+            "from events | where duration_ms contains \"10\"",
+            "from events | where message matches 123",
+            "from events | where level in (\"error\", 1)",
+            "from events | where duration_ms between \"a\" and \"z\"",
+            "from events | where duration_ms between 100 and \"200\"",
+            "from events | where attrs between attrs and attrs",
+        ] {
+            let err = crate::analyze_source(invalid, &options)
+                .expect_err(&format!("{invalid} must fail type checking"));
+            assert_eq!(
+                err.diagnostics[0].code, "LQL103",
+                "{invalid} produced unexpected diagnostic: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregates_allow_ordered_min_max_and_require_numeric_percentiles() {
+        let min_ts = crate::analyze_source(
+            "from events | summarize first_ts = min(timestamp), last_ts = max(timestamp)",
+            &AnalysisOptions::duckdb(),
+        )
+        .expect("min/max on timestamp must succeed");
+        assert_eq!(min_ts.output_schema[0].field_type, ValueType::Timestamp);
+        assert_eq!(min_ts.output_schema[1].field_type, ValueType::Timestamp);
+
+        let min_str = crate::analyze_source(
+            "from events | summarize min(message), max(level)",
+            &AnalysisOptions::duckdb(),
+        )
+        .expect("min/max on string must succeed");
+        assert_eq!(min_str.output_schema[0].field_type, ValueType::String);
+        assert_eq!(min_str.output_schema[1].field_type, ValueType::String);
+
+        let min_bool_dur = crate::analyze_source(
+            "from events | summarize min(isempty(message)), max(timestamp - timestamp)",
+            &AnalysisOptions::duckdb(),
+        )
+        .expect("min/max on bool and duration must succeed");
+        assert_eq!(min_bool_dur.output_schema[0].field_type, ValueType::Bool);
+        assert_eq!(
+            min_bool_dur.output_schema[1].field_type,
+            ValueType::Duration
+        );
+
+        let p95_num = crate::analyze_source(
+            "from events | summarize p95(duration_ms)",
+            &AnalysisOptions::duckdb(),
+        )
+        .expect("p95 on numeric must succeed");
+        assert_eq!(p95_num.output_schema[0].field_type, ValueType::Float);
+
+        for invalid in [
+            "from events | summarize min(attrs)",
+            "from events | summarize max(attrs)",
+            "from events | summarize p50(message)",
+            "from events | summarize p95(message)",
+            "from events | summarize p99(message)",
+            "from events | summarize percentile(message, 90)",
+        ] {
+            let err = crate::analyze_source(invalid, &AnalysisOptions::duckdb())
+                .expect_err(&format!("{invalid} must fail type checking"));
+            assert_eq!(
+                err.diagnostics[0].code, "LQL103",
+                "{invalid} produced unexpected diagnostic: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_complexity_rejects_twenty_thousand_stage_pipeline_before_building_chain() {
+        let mut statements = Vec::with_capacity(20_001);
+        statements.push(Statement::From(Source::Events));
+        for _ in 0..20_000 {
+            statements.push(Statement::Limit(1));
+        }
+        let pipeline = Pipeline { statements };
+        let mut node_spans = NodeSpans {
+            statements: (0..20_001)
+                .map(|i| StatementNodeSpans {
+                    span: Span::new(i, i + 1),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let mut options = AnalysisOptions::duckdb();
+        options.policy.max_complexity = Some(10);
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let err = analyze_with_node_spans(&pipeline, &options, "", &[], &node_spans, None)
+                    .expect_err("20,000-stage pipeline must fail max_complexity");
+                assert_eq!(err.diagnostics[0].code, "LQL125");
+                assert!(err.diagnostics[0].message.contains("complexity"));
+                assert_eq!(err.diagnostics[0].primary_span, Some(Span::new(10, 11)));
+                // Also ensure node_spans drops cleanly on 2 MiB stack.
+                node_spans.statements.clear();
+            })
+            .expect("spawn 2 MiB worker thread");
+        handle.join().expect("2 MiB worker thread panicked");
+    }
+
+    #[test]
+    fn analyzer_enforces_defensive_stage_and_expr_depth_ceilings() {
+        let mut statements = Vec::with_capacity(501);
+        statements.push(Statement::From(Source::Events));
+        for _ in 0..500 {
+            statements.push(Statement::Limit(1));
+        }
+        let wide_pipeline = Pipeline { statements };
+        let options = AnalysisOptions::duckdb();
+        let stage_err = analyze(&wide_pipeline, &options)
+            .expect_err("programmatic 500-stage pipeline must hit defensive stage ceiling");
+        assert_eq!(stage_err.diagnostics[0].code, "LQL004");
+
+        let mut deep_expr = Expr::Literal(Literal::Bool(true));
+        for _ in 0..500 {
+            deep_expr = Expr::BinaryOp {
+                left: Box::new(deep_expr),
+                op: BinOp::Or,
+                right: Box::new(Expr::Literal(Literal::Bool(false))),
+            };
+        }
+        let deep_pipeline = Pipeline {
+            statements: vec![Statement::From(Source::Events), Statement::Where(deep_expr)],
+        };
+        let expr_err = analyze(&deep_pipeline, &options)
+            .expect_err("programmatic 500-deep Expr must hit defensive depth ceiling");
+        assert_eq!(expr_err.diagnostics[0].code, "LQL004");
+    }
+
+    #[test]
     fn document_schema_columns_do_not_inject_synthetic_ts_or_raw() {
         let document = serde_json::json!({
             "schema_version": "v1",
@@ -2209,9 +2947,15 @@ mod policy_tests {
     fn scan_projections_are_pruned_to_query_and_scope_columns() {
         let mut options = AnalysisOptions::duckdb();
         options.schema = Schema::loza_v1(Target::DuckDB);
-        let typed = crate::analyze_source(
-            "from events | where collector = \"acme\" and environment = \"prod\" | where level = \"error\" | project event_id, level",
+        let source = "from events | where collector = \"acme\" and environment = \"prod\" | where level = \"error\" | project event_id, level";
+        let parsed = crate::parse_with_node_spans(source).unwrap();
+        let typed = analyze_with_node_spans(
+            &parsed.pipeline,
             &options,
+            source,
+            &parsed.token_spans,
+            &parsed.node_spans,
+            Some(1),
         )
         .unwrap();
 

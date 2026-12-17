@@ -1,4 +1,4 @@
-use lql::compiler::{render_with_limits, RenderLimits};
+use lql::compiler::{render_with_limits, render_with_structural_limits, RenderLimits};
 use lql::error::DiagnosticBundle;
 use lql::ir;
 use lql::lexer::Lexer;
@@ -32,12 +32,14 @@ fn compile_with_relaxed_parser_limits(
         Target::ClickHouse => AnalysisOptions::clickhouse(),
         Target::PostgreSQL => AnalysisOptions::postgres(),
     };
-    let typed = ir::analyze(&pipeline, &options)?;
+    let typed = ir::analyze_with_structural_limits(&pipeline, &options, max_stages, max_depth)?;
     let optimized = optimize::optimize(&typed);
-    render_with_limits(
+    render_with_structural_limits(
         &optimized,
         target,
         RenderLimits::from_policy(&options.policy),
+        max_stages,
+        max_depth,
     )
 }
 

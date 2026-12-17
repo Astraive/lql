@@ -14,8 +14,8 @@ All scalar function names are matched case-insensitively during validation and S
 | `ago` | Exact(1) | `timestamp` | `NOW() - <d>` | `NOW() - <d>` | `NOW() - <d>` |
 | `bin` | Exact(2) | `timestamp` | `time_bucket(<interval>, <ts>)` | `toStartOfInterval(<ts>, <interval>)` | `date_bin(<interval>, <ts>, TIMESTAMP 'epoch')` |
 | `now` | Exact(0) | `timestamp` | `NOW()` | `NOW()` | `NOW()` |
-| `coalesce` | AtLeast(1) | `Arg(0)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` |
-| `if` | Exact(3) | `Arg(1)` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` |
+| `coalesce` | AtLeast(1) | `CommonFrom(0)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` | `COALESCE(a, ...)` |
+| `if` | Exact(3) | `CommonFrom(1)` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` | `CASE WHEN c THEN t ELSE f END` |
 | `isempty` | Exact(1) | `bool` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` |
 | `isnotempty` | Exact(1) | `bool` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` |
 | `strlen` | Exact(1) | `int` | `LENGTH(s)` | `LENGTH(s)` | `LENGTH(s)` |
@@ -44,6 +44,7 @@ All scalar function names are matched case-insensitively during validation and S
 - `Range(min, max)`: Accepts between `min` and `max` arguments inclusive.
 - `AtLeast(n)`: Requires at least `n` arguments.
 - `Arg(i)`: Result type is inferred from the 0-based argument at index `i`.
+- `CommonFrom(i)`: Result type is the common compatible type across all arguments starting at 0-based index `i`.
 - Calling an unlisted function produces diagnostic `LQL101`; passing an invalid argument count produces `LQL104`.
 
 ## 2. Aggregate Functions (`summarize`)
@@ -56,12 +57,12 @@ Aggregate functions are valid inside `summarize` stages (`src/parser.rs`, `src/i
 | `dcount` | `dcountif` | 1 | `dcount_<arg>` | `int` (non-null) | `COUNT(DISTINCT x)` | `COUNT(DISTINCT x)` | `COUNT(DISTINCT x)` |
 | `sum` | — | 1 (numeric) | `sum` | `<arg type>` (nullable) | `SUM(x)` | `SUM(x)` | `SUM(x)` |
 | `avg` | `average` | 1 (numeric) | `avg` | `float` (`decimal` on PG for `int`/`decimal`) | `AVG(x)` | `AVG(x)` | `AVG(x)` |
-| `min` | — | 1 (numeric) | `min` | `<arg type>` (nullable) | `MIN(x)` | `MIN(x)` | `MIN(x)` |
-| `max` | — | 1 (numeric) | `max` | `<arg type>` (nullable) | `MAX(x)` | `MAX(x)` | `MAX(x)` |
-| `p50` | `median` | 1 | `p50_<arg>` | `float` (nullable) | `quantile_cont(x, 0.5)` | `quantile(0.5)(x)` | `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)` |
-| `p95` | — | 1 | `p95_<arg>` | `float` (nullable) | `quantile_cont(x, 0.95)` | `quantile(0.95)(x)` | `percentile_cont(0.95) WITHIN GROUP (ORDER BY x)` |
-| `p99` | — | 1 | `p99_<arg>` | `float` (nullable) | `quantile_cont(x, 0.99)` | `quantile(0.99)(x)` | `percentile_cont(0.99) WITHIN GROUP (ORDER BY x)` |
-| `percentile` | `quantile` | 2 (`expr, 0..=100`) | `percentile_<p>_<arg>` | `float` (nullable) | `quantile_cont(x, p/100)` | `quantile(p/100)(x)` | `percentile_cont(p/100) WITHIN GROUP (ORDER BY x)` |
+| `min` | — | 1 (ordered) | `min` | `<arg type>` (nullable) | `MIN(x)` | `MIN(x)` | `MIN(x)` |
+| `max` | — | 1 (ordered) | `max` | `<arg type>` (nullable) | `MAX(x)` | `MAX(x)` | `MAX(x)` |
+| `p50` | `median` | 1 (numeric) | `p50_<arg>` | `float` (nullable) | `quantile_cont(x, 0.5)` | `quantile(0.5)(x)` | `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)` |
+| `p95` | — | 1 (numeric) | `p95_<arg>` | `float` (nullable) | `quantile_cont(x, 0.95)` | `quantile(0.95)(x)` | `percentile_cont(0.95) WITHIN GROUP (ORDER BY x)` |
+| `p99` | — | 1 (numeric) | `p99_<arg>` | `float` (nullable) | `quantile_cont(x, 0.99)` | `quantile(0.99)(x)` | `percentile_cont(0.99) WITHIN GROUP (ORDER BY x)` |
+| `percentile` | `quantile` | 2 (numeric `expr, 0..=100`) | `percentile_<p>_<arg>` | `float` (nullable) | `quantile_cont(x, p/100)` | `quantile(p/100)(x)` | `percentile_cont(p/100) WITHIN GROUP (ORDER BY x)` |
 | `first` | — | 1 | `first_<arg>` | `<arg type>` (nullable) | `FIRST(x)` | `any_respect_nulls(x)` | `(array_agg(x))[1]` |
 | `last` | — | 1 | `last_<arg>` | `<arg type>` (nullable) | `LAST(x)` | `anyLast_respect_nulls(x)` | `(array_agg(x))[array_length(array_agg(x), 1)]` |
 

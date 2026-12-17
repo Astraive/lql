@@ -225,10 +225,6 @@ impl LqlError {
 }
 
 pub fn line_column(source: &str, byte_offset: usize) -> (usize, usize) {
-    let mut offset = byte_offset.min(source.len());
-    while offset > 0 && !source.is_char_boundary(offset) {
-        offset -= 1;
-    }
     // Clamp to a valid UTF-8 char boundary before slicing: a caller-supplied
     // offset may land in the middle of a multi-byte character, which would
     // otherwise panic on `&source[..offset]`.

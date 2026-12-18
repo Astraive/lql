@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "lql-harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Three-engine semantic equivalence test suite and wide-event execution benchmark harness for LQL"
+
+[features]
+default = ["bundled-duckdb"]
+bundled-duckdb = ["duckdb/bundled"]
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+duckdb = { version = "=1.2.2" }
+getrandom = "0.3"
+lql = { path = ".." }
+postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+urlencoding = "2"
+
+[[bin]]
+name = "exec-bench"
+path = "src/bin/exec_bench.rs"

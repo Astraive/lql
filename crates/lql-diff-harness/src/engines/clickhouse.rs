@@ -85,8 +85,6 @@ impl EngineDriver for ClickHouseDriver {
                 http_path Nullable(String),
                 http_status Nullable(Int64),
                 status_code Nullable(Int64),
-                error_type Nullable(String),
-                error_stack Nullable(String),
                 incident_id Nullable(String),
                 request_id Nullable(String),
                 trace_id Nullable(String),
@@ -102,16 +100,6 @@ impl EngineDriver for ClickHouseDriver {
             let raw_json = serde_json::to_string(&row.raw)
                 .map_err(|e| format!("failed to serialize raw JSON: {}", e))?;
             let ts = row.timestamp.trim_end_matches('Z').replace('T', " ");
-            let error_type = row
-                .raw
-                .get("error")
-                .and_then(|e| e.get("type"))
-                .and_then(JsonValue::as_str);
-            let error_stack = row
-                .raw
-                .get("error")
-                .and_then(|e| e.get("stack"))
-                .and_then(JsonValue::as_str);
             let obj = json!({
                 "event_id": row.event_id,
                 "event_name": row.event_name,
@@ -127,8 +115,6 @@ impl EngineDriver for ClickHouseDriver {
                 "http_path": row.http_path,
                 "http_status": row.http_status,
                 "status_code": row.status_code,
-                "error_type": error_type,
-                "error_stack": error_stack,
                 "incident_id": row.incident_id,
                 "request_id": row.request_id,
                 "trace_id": row.trace_id,

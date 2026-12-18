@@ -20,6 +20,11 @@ TYPE_MAP = {
     "array": "array<dynamic>",
 }
 
+# Collector-only auxiliary DuckDB columns (e.g. `user_id` indexed for deletion
+# lookups in loza-collector.defaults.yaml) that are not canonical event fields
+# in event.schema.json and should not be exposed as LQL projection mappings.
+COLLECTOR_AUXILIARY_PROJECTIONS = frozenset({"user_id"})
+
 
 def _logical_type(schema: dict[str, Any]) -> str:
     types = schema.get("type")
@@ -142,7 +147,9 @@ def generate(loza_spec: Path, defaults_path: Path) -> dict[str, Any]:
         if not isinstance(logical_path, str):
             raise ValueError(f"Collector projection {physical_name!r} does not map to a canonical event field")
         if logical_path not in field_names:
-            continue
+            if physical_name in COLLECTOR_AUXILIARY_PROJECTIONS and logical_path == physical_name:
+                continue
+            raise ValueError(f"Collector projection {physical_name!r} does not map to a canonical event field")
         if logical_path in projections:
             previous = projections[logical_path]["column"]
             raise ValueError(

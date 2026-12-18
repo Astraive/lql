@@ -112,7 +112,7 @@ class LogicalTypeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "first_service.*second_service.*service"):
                 generate_loza_schema.generate(root, defaults)
 
-    def test_collector_internal_projection_is_ignored_while_unknown_projection_fails(self):
+    def test_collector_auxiliary_user_id_projection_is_skipped_and_unknown_rejected(self):
         import json
 
         with tempfile.TemporaryDirectory() as directory:
@@ -129,14 +129,15 @@ class LogicalTypeTests(unittest.TestCase):
                 encoding="utf-8",
             )
             generated = generate_loza_schema.generate(root, defaults)
-            field_names = [f["name"] for f in generated["sources"]["events"]["fields"]]
-            self.assertEqual(field_names, ["service"])
+            fields = {f["name"]: f for f in generated["sources"]["events"]["fields"]}
+            self.assertEqual(fields["service"]["physical"]["storage"], "projection")
+            self.assertNotIn("user_id", fields)
 
             defaults.write_text(
-                "duckdb:\n  schema:\n    service: service\n    bogus_col: not_a_canonical_field\n",
+                "duckdb:\n  schema:\n    bogus_col: nonexistent_field\n",
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ValueError, "bogus_col"):
+            with self.assertRaisesRegex(ValueError, "bogus_col.*canonical event field"):
                 generate_loza_schema.generate(root, defaults)
     def test_duckdb_must_be_a_mapping(self):
         with tempfile.TemporaryDirectory() as directory:

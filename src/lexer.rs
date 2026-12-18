@@ -1,5 +1,6 @@
 use crate::ast::{Duration, DurationUnit};
 use crate::error::{LqlError, Span};
+use crate::limits::{CompileBudget, CompileLimits};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -162,19 +163,66 @@ impl std::fmt::Display for Token {
 
 pub struct Lexer<'a> {
     input: &'a str,
-    bytes: &'a [u8],
     pos: usize,
+    limits: CompileLimits,
+    budget: CompileBudget,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(input: &'a str) -> Self {
+        Self::with_limits(input, CompileLimits::default())
+    }
+
+    pub fn with_limits(input: &'a str, limits: CompileLimits) -> Self {
+        let budget = limits.budget();
+        Self::with_limits_and_budget(input, limits, budget)
+    }
+
+    pub(crate) fn with_limits_and_budget(
+        input: &'a str,
+        limits: CompileLimits,
+        budget: CompileBudget,
+    ) -> Self {
         Self {
             input,
-            bytes: input.as_bytes(),
             pos: 0,
+            limits,
+            budget,
         }
     }
 
+    pub(crate) fn into_budget(self) -> CompileBudget {
+        self.budget
+    }
+
+    #[inline]
+    fn bytes(&self) -> &'a [u8] {
+        self.input.as_bytes()
+    }
+
+    #[inline]
+    fn peek_byte(&self) -> Option<u8> {
+        self.bytes().get(self.pos).copied()
+    }
+
+    #[inline]
+    fn peek_byte_at(&self, offset: usize) -> Option<u8> {
+        self.pos
+            .checked_add(offset)
+            .and_then(|idx| self.bytes().get(idx).copied())
+    }
+
+    #[inline]
+    fn peek_char(&self) -> Option<char> {
+        self.input.get(self.pos..)?.chars().next()
+    }
+
+    #[inline]
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek_char()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
     pub fn tokenize(&mut self) -> Result<Vec<Token>, LqlError> {
         self.tokenize_internal(false).map(|(tokens, _)| tokens)
     }
@@ -199,25 +247,30 @@ impl<'a> Lexer<'a> {
         &mut self,
         with_spans: bool,
     ) -> Result<(Vec<Token>, Option<Vec<Span>>), LqlError> {
+        self.limits.check_query_bytes(self.input)?;
         let mut tokens = Vec::new();
         let mut token_spans = with_spans.then(Vec::new);
-        while self.pos < self.bytes.len() {
+        let len = self.input.len();
+        while self.pos < len {
+            self.budget.check()?;
             self.skip_whitespace();
-            if self.pos >= self.bytes.len() {
+            if self.pos >= len {
                 break;
             }
             let token_start = self.pos;
             let token_count = tokens.len();
-            let b = self.bytes[self.pos];
-            match b {
+            let byte = self.bytes()[self.pos];
+            match byte {
                 b'$' => {
                     self.pos += 1;
                     let start = self.pos;
-                    while self.pos < self.bytes.len()
-                        && (self.bytes[self.pos].is_ascii_alphanumeric()
-                            || self.bytes[self.pos] == b'_')
-                    {
-                        self.pos += 1;
+                    while self.pos < len {
+                        let b = self.bytes()[self.pos];
+                        if b.is_ascii_alphanumeric() || b == b'_' {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
                     }
                     if start == self.pos {
                         return Err(LqlError::UnexpectedChar {
@@ -228,7 +281,7 @@ impl<'a> Lexer<'a> {
                     tokens.push(Token::Parameter(self.input[start..self.pos].to_string()));
                 }
                 b'|' => {
-                    if self.peek_byte(1) == Some(b'|') {
+                    if self.peek_byte_at(1) == Some(b'|') {
                         tokens.push(Token::Or);
                         self.pos += 2;
                     } else {
@@ -282,7 +335,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 }
                 b'=' => {
-                    if self.peek_byte(1) == Some(b'~') {
+                    if self.peek_byte_at(1) == Some(b'~') {
                         tokens.push(Token::Like);
                         self.pos += 2;
                     } else {
@@ -291,22 +344,22 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'!' => {
-                    if self.peek_byte(1) == Some(b'=') {
+                    if self.peek_byte_at(1) == Some(b'=') {
                         tokens.push(Token::Neq);
                         self.pos += 2;
-                    } else if self.peek_byte(1) == Some(b'~') {
+                    } else if self.peek_byte_at(1) == Some(b'~') {
                         // !~ not-like operator
                         tokens.push(Token::NotLike);
                         self.pos += 2;
                     } else {
                         return Err(LqlError::UnexpectedChar {
                             char: '!',
-                            pos: self.pos,
+                            pos: token_start,
                         });
                     }
                 }
                 b'>' => {
-                    if self.peek_byte(1) == Some(b'=') {
+                    if self.peek_byte_at(1) == Some(b'=') {
                         tokens.push(Token::Gte);
                         self.pos += 2;
                     } else {
@@ -315,7 +368,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'<' => {
-                    if self.peek_byte(1) == Some(b'=') {
+                    if self.peek_byte_at(1) == Some(b'=') {
                         tokens.push(Token::Lte);
                         self.pos += 2;
                     } else {
@@ -326,14 +379,19 @@ impl<'a> Lexer<'a> {
                 b'"' | b'\'' => {
                     tokens.push(Token::StringLit(self.read_string()?));
                 }
-                b'&' if self.peek_byte(1) == Some(b'&') => {
+                b'&' if self.peek_byte_at(1) == Some(b'&') => {
                     tokens.push(Token::And);
                     self.pos += 2;
                 }
                 b'#' => {
-                    // Line comment — skip to end
-                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    // Line comment — skip to end of line.
+                    // `b'\n'` cannot appear inside a multi-byte UTF-8 sequence, so
+                    // stopping at `b'\n'` or `len` always lands on a char boundary.
+                    while self.pos < len && self.bytes()[self.pos] != b'\n' {
                         self.pos += 1;
+                        if (self.pos - token_start).is_multiple_of(1024) {
+                            self.budget.check()?;
+                        }
                     }
                 }
                 b'0'..=b'9' => {
@@ -343,14 +401,19 @@ impl<'a> Lexer<'a> {
                     tokens.push(self.read_ident_or_keyword());
                 }
                 _ => {
-                    let ch = self.input[self.pos..].chars().next().unwrap();
+                    let ch = self.peek_char().unwrap_or('\u{FFFD}');
                     return Err(LqlError::UnexpectedChar {
                         char: ch,
-                        pos: self.pos,
+                        pos: token_start,
                     });
                 }
             }
             if tokens.len() != token_count {
+                if tokens.len() > self.limits.max_tokens {
+                    return Err(LqlError::TokenLimitExceeded {
+                        max_tokens: self.limits.max_tokens,
+                    });
+                }
                 if let Some(spans) = token_spans.as_mut() {
                     spans.push(Span::new(token_start, self.pos));
                 }
@@ -360,58 +423,54 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip_whitespace(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        let bytes = self.bytes();
+        while self.pos < bytes.len() && bytes[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
     }
 
-    fn peek_byte(&self, offset: usize) -> Option<u8> {
-        self.bytes.get(self.pos + offset).copied()
-    }
-
     fn read_string(&mut self) -> Result<String, LqlError> {
         let quote_start = self.pos;
-        let quote = self.bytes[self.pos];
+        let quote = self.bytes()[self.pos];
+        let quote_char = quote as char;
         self.pos += 1; // skip opening quote
-        let start = self.pos;
-        let mut result: Option<String> = None;
-        let mut segment_start = start;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        let mut result = String::new();
+        let mut chunk_start = self.pos;
+        let len = self.input.len();
+        while self.pos < len {
+            let b = self.bytes()[self.pos];
             if b == quote {
-                let out = match result {
-                    Some(mut buf) => {
-                        buf.push_str(&self.input[segment_start..self.pos]);
-                        buf
-                    }
-                    None => self.input[start..self.pos].to_string(),
-                };
+                result.push_str(&self.input[chunk_start..self.pos]);
                 self.pos += 1; // skip closing quote
-                return Ok(out);
+                return Ok(result);
             }
-            if b == b'\\' && self.pos + 1 < self.bytes.len() {
-                let buf = result.get_or_insert_with(String::new);
-                buf.push_str(&self.input[segment_start..self.pos]);
-                self.pos += 1;
-                let escaped = self.input[self.pos..].chars().next().unwrap();
-                match escaped {
-                    'n' => buf.push('\n'),
-                    't' => buf.push('\t'),
-                    '\\' => buf.push('\\'),
-                    c if c == quote as char => buf.push(c),
-                    c => {
-                        buf.push('\\');
-                        buf.push(c);
+            if b == b'\\' && self.pos + 1 < len {
+                result.push_str(&self.input[chunk_start..self.pos]);
+                self.pos += 1; // skip backslash
+                if let Some(escaped) = self.next_char() {
+                    match escaped {
+                        'n' => result.push('\n'),
+                        't' => result.push('\t'),
+                        '\\' => result.push('\\'),
+                        c if c == quote_char => result.push(c),
+                        c => {
+                            result.push('\\');
+                            result.push(c);
+                        }
                     }
                 }
-                self.pos += escaped.len_utf8();
-                segment_start = self.pos;
+                chunk_start = self.pos;
             } else {
+                // Advance past the current byte (or multi-byte UTF-8 sequence).
+                // Neither `quote` nor `b'\\'` can occur as a UTF-8 continuation byte.
                 self.pos += 1;
+                if (self.pos - chunk_start).is_multiple_of(1024) {
+                    self.budget.check()?;
+                }
             }
         }
         Err(LqlError::UnclosedString {
-            span: Span::new(quote_start, quote_start + 1),
+            span: Span::new(quote_start, quote_start + quote_char.len_utf8()),
         })
     }
 
@@ -440,25 +499,27 @@ impl<'a> Lexer<'a> {
         &mut self,
         minus_start_byte: usize,
     ) -> Result<Option<Token>, LqlError> {
+        let bytes = self.bytes();
+        let len = bytes.len();
         let mut peek = self.pos + 1;
-        while peek < self.bytes.len() && self.bytes[peek].is_ascii_whitespace() {
+        while peek < len && bytes[peek].is_ascii_whitespace() {
             peek += 1;
         }
-        if peek >= self.bytes.len() || !self.bytes[peek].is_ascii_digit() {
+        if peek >= len || !bytes[peek].is_ascii_digit() {
             return Ok(None);
         }
         let digits_start = peek;
-        while peek < self.bytes.len() && self.bytes[peek].is_ascii_digit() {
+        while peek < len && bytes[peek].is_ascii_digit() {
             peek += 1;
         }
         let digits_end = peek;
         // Let float literals and valid duration literals tokenize normally.
-        if digits_end < self.bytes.len() && self.bytes[digits_end] == b'.' {
+        if digits_end < len && bytes[digits_end] == b'.' {
             return Ok(None);
         }
-        if digits_end < self.bytes.len() && self.bytes[digits_end].is_ascii_alphabetic() {
+        if digits_end < len && bytes[digits_end].is_ascii_alphabetic() {
             let mut unit_end = digits_end;
-            while unit_end < self.bytes.len() && self.bytes[unit_end].is_ascii_alphabetic() {
+            while unit_end < len && bytes[unit_end].is_ascii_alphabetic() {
                 unit_end += 1;
             }
             let unit = &self.input[digits_end..unit_end];
@@ -486,23 +547,25 @@ impl<'a> Lexer<'a> {
 
     fn read_number(&mut self) -> Result<Token, LqlError> {
         let start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+        let len = self.input.len();
+        while self.pos < len && self.bytes()[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
         // Check for duration suffix (1h, 30m, 7d, etc.)
-        if self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
+        if self.pos < len && self.bytes()[self.pos].is_ascii_alphabetic() {
             let unit_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
+            while self.pos < len && self.bytes()[self.pos].is_ascii_alphabetic() {
                 self.pos += 1;
             }
             let num_text = &self.input[start..unit_start];
             let unit = &self.input[unit_start..self.pos];
             if let Some(duration_unit) = parse_duration_unit(unit) {
+                let end = self.pos;
                 let value = num_text
                     .parse::<u64>()
                     .map_err(|_| LqlError::InvalidDuration {
-                        input: self.input[start..self.pos].to_string(),
-                        span: Span::new(start, self.pos),
+                        input: self.input[start..end].to_string(),
+                        span: Span::new(start, end),
                     })?;
                 return Ok(Token::DurationLit(Duration {
                     value,
@@ -521,20 +584,21 @@ impl<'a> Lexer<'a> {
             });
         }
         // Check for float
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+        if self.peek_byte() == Some(b'.') {
             self.pos += 1;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            while self.pos < len && self.bytes()[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
-            let text = &self.input[start..self.pos];
+            let end = self.pos;
+            let text = &self.input[start..end];
             let value = text.parse::<f64>().map_err(|_| LqlError::InvalidNumber {
                 literal: text.to_string(),
-                span: Span::new(start, self.pos),
+                span: Span::new(start, end),
             })?;
             if !value.is_finite() {
                 return Err(LqlError::Compile {
                     message: format!("float literal '{text}' is out of range (non-finite)"),
-                    span: Some(Span::new(start, self.pos)),
+                    span: Some(Span::new(start, end)),
                 });
             }
             return Ok(Token::FloatLit(value));
@@ -550,10 +614,14 @@ impl<'a> Lexer<'a> {
 
     fn read_ident_or_keyword(&mut self) -> Token {
         let start = self.pos;
-        while self.pos < self.bytes.len()
-            && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_')
-        {
-            self.pos += 1;
+        let len = self.input.len();
+        while self.pos < len {
+            let b = self.bytes()[self.pos];
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
         let word = &self.input[start..self.pos];
         match_keyword(word).unwrap_or_else(|| Token::Ident(word.to_string()))
@@ -727,6 +795,63 @@ mod tests {
             spans,
             spanned.iter().map(|token| token.span).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn streaming_lexer_handles_multibyte_escapes_and_error_offsets() {
+        let input = "from events | where message = \"hé\\n💡\" # こんにちは\n| where @";
+        let err = Lexer::new(input).tokenize_spanned().unwrap_err();
+        let expected_pos = input.rfind('@').unwrap();
+        match err {
+            LqlError::UnexpectedChar { char: '@', pos } => assert_eq!(pos, expected_pos),
+            other => panic!("expected UnexpectedChar('@', {expected_pos}), got {other:?}"),
+        }
+
+        let valid = "from events | where message = \"hé\\n💡\" and duration_ms >= 15ms";
+        let spanned = Lexer::new(valid).tokenize_spanned().unwrap();
+        let lit = spanned
+            .iter()
+            .find(|t| matches!(t.token, Token::StringLit(_)))
+            .unwrap();
+        assert_eq!(lit.token, Token::StringLit("hé\n💡".into()));
+        assert_eq!(&valid[lit.span.start..lit.span.end], "\"hé\\n💡\"");
+    }
+
+    #[test]
+    fn lexer_enforces_query_bytes_token_count_and_timeout_limits() {
+        let byte_limits = CompileLimits {
+            max_query_bytes: 10,
+            ..CompileLimits::default()
+        };
+        let err = Lexer::with_limits("from events | limit 10", byte_limits)
+            .tokenize()
+            .unwrap_err();
+        assert!(matches!(err, LqlError::InputTooLarge { max_bytes: 10, .. }));
+        assert_eq!(err.code(), "LQL005");
+
+        let token_limits = CompileLimits {
+            max_tokens: 3,
+            ..CompileLimits::default()
+        };
+        let err = Lexer::with_limits("from events | limit 10", token_limits)
+            .tokenize()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            LqlError::TokenLimitExceeded { max_tokens: 3 }
+        ));
+        assert_eq!(err.code(), "LQL006");
+
+        let budget = CompileBudget::with_step_budget(5, 2);
+        let err = Lexer::with_limits_and_budget(
+            "from events | where level = \"error\" | limit 10",
+            CompileLimits::default(),
+            budget,
+        )
+        .tokenize()
+        .unwrap_err();
+        assert!(matches!(err, LqlError::CompileTimeout { max_time_ms: 5 }));
+        assert_eq!(err.code(), "LQL124");
     }
 
     #[test]

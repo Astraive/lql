@@ -342,6 +342,23 @@ mod tests {
     }
 
     #[test]
+    fn unexpected_token_span_uses_recorded_utf8_byte_range() {
+        let source = "from events | where message = \"café 💡\"\n| bogus_stage";
+        let start = source.find("bogus_stage").unwrap();
+        let end = start + "bogus_stage".len();
+        let err = LqlError::UnexpectedToken {
+            token: "bogus_stage".to_string(),
+            expected: "statement".to_string(),
+            span: Span::new(start, end),
+        };
+
+        assert_eq!(err.span(), Some(Span::new(start, end)));
+        let rendered = err.diagnostic().render(source);
+        assert!(rendered.contains("at 2:3:"), "rendered: {rendered}");
+        assert!(rendered.contains("\"bogus_stage\""), "rendered: {rendered}");
+    }
+
+    #[test]
     fn unexpected_token_uses_exact_byte_span_in_diagnostic() {
         let source = "from events\n| where level = \"café\" | bogus_stage";
         let start = source.find("bogus_stage").unwrap();

@@ -15,6 +15,7 @@ pub mod functions;
 pub mod ir;
 pub mod lexer;
 pub mod limits;
+pub mod manifest;
 pub mod optimize;
 pub mod parser;
 pub mod protocol;

@@ -161,6 +161,454 @@ impl std::fmt::Display for Token {
     }
 }
 
+/// Line comment prefix supported by the LQL lexer (`#` only; block comments are not supported).
+pub const LINE_COMMENT_PREFIX: &str = "#";
+
+/// Named parameter prefix supported by the LQL lexer (`$name`).
+pub const PARAMETER_PREFIX: &str = "$";
+
+/// Category for a symbolic operator in the LQL lexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolicOperatorCategory {
+    Comparison,
+    Logical,
+    Arithmetic,
+    Pipe,
+}
+
+/// Single source of truth for a symbolic operator, its category, and token constructor.
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolicOperatorSpec {
+    pub symbol: &'static str,
+    pub category: SymbolicOperatorCategory,
+    pub token: fn() -> Token,
+}
+
+/// All symbolic comparison, logical, arithmetic, and pipe operators recognized by the LQL lexer.
+pub const SYMBOLIC_OPERATOR_SPECS: &[SymbolicOperatorSpec] = &[
+    SymbolicOperatorSpec {
+        symbol: "=",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Eq,
+    },
+    SymbolicOperatorSpec {
+        symbol: "!=",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Neq,
+    },
+    SymbolicOperatorSpec {
+        symbol: "=~",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Like,
+    },
+    SymbolicOperatorSpec {
+        symbol: "!~",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::NotLike,
+    },
+    SymbolicOperatorSpec {
+        symbol: "<",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Lt,
+    },
+    SymbolicOperatorSpec {
+        symbol: "<=",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Lte,
+    },
+    SymbolicOperatorSpec {
+        symbol: ">",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Gt,
+    },
+    SymbolicOperatorSpec {
+        symbol: ">=",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Gte,
+    },
+    SymbolicOperatorSpec {
+        symbol: "&&",
+        category: SymbolicOperatorCategory::Logical,
+        token: || Token::And,
+    },
+    SymbolicOperatorSpec {
+        symbol: "||",
+        category: SymbolicOperatorCategory::Logical,
+        token: || Token::Or,
+    },
+    SymbolicOperatorSpec {
+        symbol: "+",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Plus,
+    },
+    SymbolicOperatorSpec {
+        symbol: "-",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Minus,
+    },
+    SymbolicOperatorSpec {
+        symbol: "*",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Star,
+    },
+    SymbolicOperatorSpec {
+        symbol: "/",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Slash,
+    },
+    SymbolicOperatorSpec {
+        symbol: "%",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Percent,
+    },
+    SymbolicOperatorSpec {
+        symbol: "|",
+        category: SymbolicOperatorCategory::Pipe,
+        token: || Token::Pipe,
+    },
+];
+
+/// Category for a reserved word in the LQL lexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordCategory {
+    Keyword,
+    Operator,
+    Aggregate,
+}
+
+/// Single source of truth for a reserved word, its aliases, category, and token constructor.
+#[derive(Debug, Clone, Copy)]
+pub struct WordSpec {
+    pub canonical: &'static str,
+    pub aliases: &'static [&'static str],
+    pub category: WordCategory,
+    pub token: fn() -> Token,
+}
+
+/// All reserved keywords, infix word operators, canonical aggregates, and their aliases.
+pub const WORD_SPECS: &[WordSpec] = &[
+    WordSpec {
+        canonical: "from",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::From,
+    },
+    WordSpec {
+        canonical: "where",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Where,
+    },
+    WordSpec {
+        canonical: "summarize",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Summarize,
+    },
+    WordSpec {
+        canonical: "by",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::By,
+    },
+    WordSpec {
+        canonical: "sort",
+        aliases: &["order"],
+        category: WordCategory::Keyword,
+        token: || Token::Sort,
+    },
+    WordSpec {
+        canonical: "limit",
+        aliases: &["take"],
+        category: WordCategory::Keyword,
+        token: || Token::Limit,
+    },
+    WordSpec {
+        canonical: "offset",
+        aliases: &["skip"],
+        category: WordCategory::Keyword,
+        token: || Token::Offset,
+    },
+    WordSpec {
+        canonical: "distinct",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Distinct,
+    },
+    WordSpec {
+        canonical: "project",
+        aliases: &["select"],
+        category: WordCategory::Keyword,
+        token: || Token::Project,
+    },
+    WordSpec {
+        canonical: "extend",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Extend,
+    },
+    WordSpec {
+        canonical: "top",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Top,
+    },
+    WordSpec {
+        canonical: "timeseries",
+        aliases: &["time_series"],
+        category: WordCategory::Keyword,
+        token: || Token::Timeseries,
+    },
+    WordSpec {
+        canonical: "as",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::As,
+    },
+    WordSpec {
+        canonical: "asc",
+        aliases: &["ascending"],
+        category: WordCategory::Keyword,
+        token: || Token::Asc,
+    },
+    WordSpec {
+        canonical: "desc",
+        aliases: &["descending"],
+        category: WordCategory::Keyword,
+        token: || Token::Desc,
+    },
+    WordSpec {
+        canonical: "nulls",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Nulls,
+    },
+    WordSpec {
+        canonical: "and",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::And,
+    },
+    WordSpec {
+        canonical: "or",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Or,
+    },
+    WordSpec {
+        canonical: "not",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Not,
+    },
+    WordSpec {
+        canonical: "in",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::In,
+    },
+    WordSpec {
+        canonical: "between",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Between,
+    },
+    WordSpec {
+        canonical: "ago",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Ago,
+    },
+    WordSpec {
+        canonical: "matches",
+        aliases: &["match"],
+        category: WordCategory::Operator,
+        token: || Token::Matches,
+    },
+    WordSpec {
+        canonical: "contains",
+        aliases: &["contain"],
+        category: WordCategory::Operator,
+        token: || Token::Contains,
+    },
+    WordSpec {
+        canonical: "has",
+        aliases: &[],
+        category: WordCategory::Operator,
+        token: || Token::Has,
+    },
+    WordSpec {
+        canonical: "startswith",
+        aliases: &["starts_with"],
+        category: WordCategory::Operator,
+        token: || Token::StartsWith,
+    },
+    WordSpec {
+        canonical: "endswith",
+        aliases: &["ends_with"],
+        category: WordCategory::Operator,
+        token: || Token::EndsWith,
+    },
+    WordSpec {
+        canonical: "count",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Count,
+    },
+    WordSpec {
+        canonical: "sum",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Sum,
+    },
+    WordSpec {
+        canonical: "avg",
+        aliases: &["average"],
+        category: WordCategory::Aggregate,
+        token: || Token::Avg,
+    },
+    WordSpec {
+        canonical: "min",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Min,
+    },
+    WordSpec {
+        canonical: "max",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Max,
+    },
+    WordSpec {
+        canonical: "p50",
+        aliases: &["median"],
+        category: WordCategory::Aggregate,
+        token: || Token::P50,
+    },
+    WordSpec {
+        canonical: "p95",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::P95,
+    },
+    WordSpec {
+        canonical: "p99",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::P99,
+    },
+    WordSpec {
+        canonical: "percentile",
+        aliases: &["quantile"],
+        category: WordCategory::Aggregate,
+        token: || Token::Percentile,
+    },
+    WordSpec {
+        canonical: "dcount",
+        aliases: &["dcountif"],
+        category: WordCategory::Aggregate,
+        token: || Token::DCount,
+    },
+    WordSpec {
+        canonical: "first",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::First,
+    },
+    WordSpec {
+        canonical: "last",
+        aliases: &[],
+        category: WordCategory::Aggregate,
+        token: || Token::Last,
+    },
+    WordSpec {
+        canonical: "true",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::BoolLit(true),
+    },
+    WordSpec {
+        canonical: "false",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::BoolLit(false),
+    },
+    WordSpec {
+        canonical: "null",
+        aliases: &["none"],
+        category: WordCategory::Keyword,
+        token: || Token::NullLit,
+    },
+];
+
+/// Single source of truth for supported duration literal suffixes.
+#[derive(Debug, Clone)]
+pub struct DurationUnitSpec {
+    pub canonical: &'static str,
+    pub aliases: &'static [&'static str],
+    pub unit: DurationUnit,
+}
+
+/// All supported duration literal units and suffix aliases.
+pub const DURATION_UNIT_SPECS: &[DurationUnitSpec] = &[
+    DurationUnitSpec {
+        canonical: "ms",
+        aliases: &[],
+        unit: DurationUnit::Milliseconds,
+    },
+    DurationUnitSpec {
+        canonical: "s",
+        aliases: &["sec", "secs", "second", "seconds"],
+        unit: DurationUnit::Seconds,
+    },
+    DurationUnitSpec {
+        canonical: "m",
+        aliases: &["min", "mins", "minute", "minutes"],
+        unit: DurationUnit::Minutes,
+    },
+    DurationUnitSpec {
+        canonical: "h",
+        aliases: &["hr", "hrs", "hour", "hours"],
+        unit: DurationUnit::Hours,
+    },
+    DurationUnitSpec {
+        canonical: "d",
+        aliases: &["day", "days"],
+        unit: DurationUnit::Days,
+    },
+    DurationUnitSpec {
+        canonical: "w",
+        aliases: &["week", "weeks"],
+        unit: DurationUnit::Weeks,
+    },
+];
+
+/// Resolve a case-insensitive duration unit suffix to its [`DurationUnit`].
+pub fn parse_duration_unit(unit: &str) -> Option<DurationUnit> {
+    DURATION_UNIT_SPECS.iter().find_map(|spec| {
+        if spec.canonical.eq_ignore_ascii_case(unit)
+            || spec
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(unit))
+        {
+            Some(spec.unit.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn lookup_word_token(lower: &str) -> Option<Token> {
+    WORD_SPECS.iter().find_map(|spec| {
+        if spec.canonical == lower || spec.aliases.contains(&lower) {
+            Some((spec.token)())
+        } else {
+            None
+        }
+    })
+}
+
 pub struct Lexer<'a> {
     input: &'a str,
     pos: usize,
@@ -203,13 +651,6 @@ impl<'a> Lexer<'a> {
     #[inline]
     fn peek_byte(&self) -> Option<u8> {
         self.bytes().get(self.pos).copied()
-    }
-
-    #[inline]
-    fn peek_byte_at(&self, offset: usize) -> Option<u8> {
-        self.pos
-            .checked_add(offset)
-            .and_then(|idx| self.bytes().get(idx).copied())
     }
 
     #[inline]
@@ -261,153 +702,80 @@ impl<'a> Lexer<'a> {
             let token_start = self.pos;
             let token_count = tokens.len();
             let byte = self.bytes()[self.pos];
-            match byte {
-                b'$' => {
+            if self.matches_str(LINE_COMMENT_PREFIX) {
+                // Line comment — skip to end of line.
+                // `b'\n'` cannot appear inside a multi-byte UTF-8 sequence, so
+                // stopping at `b'\n'` or `len` always lands on a char boundary.
+                while self.pos < len && self.bytes()[self.pos] != b'\n' {
                     self.pos += 1;
-                    let start = self.pos;
-                    while self.pos < len {
-                        let b = self.bytes()[self.pos];
-                        if b.is_ascii_alphanumeric() || b == b'_' {
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
+                    if (self.pos - token_start).is_multiple_of(1024) {
+                        self.budget.check()?;
                     }
-                    if start == self.pos {
-                        return Err(LqlError::UnexpectedChar {
-                            char: '$',
-                            pos: token_start,
-                        });
-                    }
-                    let name = self.input[start..self.pos].to_string();
-                    tokens.push(Token::Parameter(name));
                 }
-                b'|' => {
-                    if self.peek_byte_at(1) == Some(b'|') {
-                        tokens.push(Token::Or);
-                        self.pos += 2;
-                    } else {
-                        tokens.push(Token::Pipe);
+            } else if self.matches_str(PARAMETER_PREFIX) {
+                self.pos += PARAMETER_PREFIX.len();
+                let start = self.pos;
+                while self.pos < len {
+                    let b = self.bytes()[self.pos];
+                    if b.is_ascii_alphanumeric() || b == b'_' {
                         self.pos += 1;
-                    }
-                }
-                b'(' => {
-                    tokens.push(Token::LParen);
-                    self.pos += 1;
-                }
-                b')' => {
-                    tokens.push(Token::RParen);
-                    self.pos += 1;
-                }
-                b',' => {
-                    tokens.push(Token::Comma);
-                    self.pos += 1;
-                }
-                b'.' => {
-                    tokens.push(Token::Dot);
-                    self.pos += 1;
-                }
-                b'+' => {
-                    tokens.push(Token::Plus);
-                    self.pos += 1;
-                }
-                b'-' => {
-                    if Self::can_start_unary_minus(tokens.last()) {
-                        if let Some(neg_int) = self.try_read_unary_min_or_overflow(token_start)? {
-                            tokens.push(neg_int);
-                        } else {
-                            tokens.push(Token::Minus);
-                            self.pos += 1;
-                        }
                     } else {
-                        tokens.push(Token::Minus);
-                        self.pos += 1;
+                        break;
                     }
                 }
-                b'*' => {
-                    tokens.push(Token::Star);
-                    self.pos += 1;
-                }
-                b'/' => {
-                    tokens.push(Token::Slash);
-                    self.pos += 1;
-                }
-                b'%' => {
-                    tokens.push(Token::Percent);
-                    self.pos += 1;
-                }
-                b'=' => {
-                    if self.peek_byte_at(1) == Some(b'~') {
-                        tokens.push(Token::Like);
-                        self.pos += 2;
-                    } else {
-                        tokens.push(Token::Eq);
-                        self.pos += 1;
-                    }
-                }
-                b'!' => {
-                    if self.peek_byte_at(1) == Some(b'=') {
-                        tokens.push(Token::Neq);
-                        self.pos += 2;
-                    } else if self.peek_byte_at(1) == Some(b'~') {
-                        // !~ not-like operator
-                        tokens.push(Token::NotLike);
-                        self.pos += 2;
-                    } else {
-                        return Err(LqlError::UnexpectedChar {
-                            char: '!',
-                            pos: token_start,
-                        });
-                    }
-                }
-                b'>' => {
-                    if self.peek_byte_at(1) == Some(b'=') {
-                        tokens.push(Token::Gte);
-                        self.pos += 2;
-                    } else {
-                        tokens.push(Token::Gt);
-                        self.pos += 1;
-                    }
-                }
-                b'<' => {
-                    if self.peek_byte_at(1) == Some(b'=') {
-                        tokens.push(Token::Lte);
-                        self.pos += 2;
-                    } else {
-                        tokens.push(Token::Lt);
-                        self.pos += 1;
-                    }
-                }
-                b'"' | b'\'' => {
-                    tokens.push(Token::StringLit(self.read_string()?));
-                }
-                b'&' if self.peek_byte_at(1) == Some(b'&') => {
-                    tokens.push(Token::And);
-                    self.pos += 2;
-                }
-                b'#' => {
-                    // Line comment — skip to end of line.
-                    // `b'\n'` cannot appear inside a multi-byte UTF-8 sequence, so
-                    // stopping at `b'\n'` or `len` always lands on a char boundary.
-                    while self.pos < len && self.bytes()[self.pos] != b'\n' {
-                        self.pos += 1;
-                        if (self.pos - token_start).is_multiple_of(1024) {
-                            self.budget.check()?;
-                        }
-                    }
-                }
-                _ if byte.is_ascii_digit() => {
-                    tokens.push(self.read_number()?);
-                }
-                _ if byte.is_ascii_alphabetic() || byte == b'_' => {
-                    tokens.push(self.read_ident_or_keyword()?);
-                }
-                _ => {
-                    let ch = self.peek_char().unwrap_or('\u{FFFD}');
+                if start == self.pos {
+                    let ch = self.input[token_start..].chars().next().unwrap_or('$');
                     return Err(LqlError::UnexpectedChar {
                         char: ch,
                         pos: token_start,
                     });
+                }
+                let name = self.input[start..self.pos].to_string();
+                tokens.push(Token::Parameter(name));
+            } else if byte == b'-' && Self::can_start_unary_minus(tokens.last()) {
+                if let Some(neg_int) = self.try_read_unary_min_or_overflow(token_start)? {
+                    tokens.push(neg_int);
+                } else if let Some(spec) = self.match_symbolic_operator() {
+                    tokens.push((spec.token)());
+                    self.pos += spec.symbol.len();
+                }
+            } else if let Some(spec) = self.match_symbolic_operator() {
+                tokens.push((spec.token)());
+                self.pos += spec.symbol.len();
+            } else {
+                match byte {
+                    b'(' => {
+                        tokens.push(Token::LParen);
+                        self.pos += 1;
+                    }
+                    b')' => {
+                        tokens.push(Token::RParen);
+                        self.pos += 1;
+                    }
+                    b',' => {
+                        tokens.push(Token::Comma);
+                        self.pos += 1;
+                    }
+                    b'.' => {
+                        tokens.push(Token::Dot);
+                        self.pos += 1;
+                    }
+                    b'"' | b'\'' => {
+                        tokens.push(Token::StringLit(self.read_string()?));
+                    }
+                    _ if byte.is_ascii_digit() => {
+                        tokens.push(self.read_number()?);
+                    }
+                    _ if byte.is_ascii_alphabetic() || byte == b'_' => {
+                        tokens.push(self.read_ident_or_keyword()?);
+                    }
+                    _ => {
+                        let ch = self.peek_char().unwrap_or('\u{FFFD}');
+                        return Err(LqlError::UnexpectedChar {
+                            char: ch,
+                            pos: token_start,
+                        });
+                    }
                 }
             }
             if tokens.len() != token_count {
@@ -431,6 +799,17 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    #[inline]
+    fn matches_str(&self, expected: &str) -> bool {
+        self.input[self.pos..].starts_with(expected)
+    }
+
+    fn match_symbolic_operator(&self) -> Option<&'static SymbolicOperatorSpec> {
+        SYMBOLIC_OPERATOR_SPECS
+            .iter()
+            .filter(|spec| self.matches_str(spec.symbol))
+            .max_by_key(|spec| spec.symbol.len())
+    }
     fn read_string(&mut self) -> Result<String, LqlError> {
         let quote_start = self.pos;
         let quote = self.bytes()[self.pos];
@@ -493,45 +872,6 @@ impl<'a> Lexer<'a> {
         )
     }
 
-    fn parse_duration_unit(unit: &str) -> Option<DurationUnit> {
-        if unit.eq_ignore_ascii_case("ms") {
-            Some(DurationUnit::Milliseconds)
-        } else if unit.eq_ignore_ascii_case("s")
-            || unit.eq_ignore_ascii_case("sec")
-            || unit.eq_ignore_ascii_case("secs")
-            || unit.eq_ignore_ascii_case("second")
-            || unit.eq_ignore_ascii_case("seconds")
-        {
-            Some(DurationUnit::Seconds)
-        } else if unit.eq_ignore_ascii_case("m")
-            || unit.eq_ignore_ascii_case("min")
-            || unit.eq_ignore_ascii_case("mins")
-            || unit.eq_ignore_ascii_case("minute")
-            || unit.eq_ignore_ascii_case("minutes")
-        {
-            Some(DurationUnit::Minutes)
-        } else if unit.eq_ignore_ascii_case("h")
-            || unit.eq_ignore_ascii_case("hr")
-            || unit.eq_ignore_ascii_case("hrs")
-            || unit.eq_ignore_ascii_case("hour")
-            || unit.eq_ignore_ascii_case("hours")
-        {
-            Some(DurationUnit::Hours)
-        } else if unit.eq_ignore_ascii_case("d")
-            || unit.eq_ignore_ascii_case("day")
-            || unit.eq_ignore_ascii_case("days")
-        {
-            Some(DurationUnit::Days)
-        } else if unit.eq_ignore_ascii_case("w")
-            || unit.eq_ignore_ascii_case("week")
-            || unit.eq_ignore_ascii_case("weeks")
-        {
-            Some(DurationUnit::Weeks)
-        } else {
-            None
-        }
-    }
-
     /// When `-` is in unary position and followed by an integer literal, fold
     /// `-9223372036854775808` (`i64::MIN`) directly into `Token::IntegerLit(i64::MIN)`
     /// and reject literals below `i64::MIN`. Smaller negative integers, floats,
@@ -564,7 +904,7 @@ impl<'a> Lexer<'a> {
                 unit_end += 1;
             }
             let unit = &self.input[digits_end..unit_end];
-            if Self::parse_duration_unit(unit).is_some() {
+            if parse_duration_unit(unit).is_some() {
                 return Ok(None);
             }
         }
@@ -600,7 +940,7 @@ impl<'a> Lexer<'a> {
             }
             let num_text = &self.input[start..unit_start];
             let unit = &self.input[unit_start..self.pos];
-            if let Some(duration_unit) = Self::parse_duration_unit(unit) {
+            if let Some(duration_unit) = parse_duration_unit(unit) {
                 let end = self.pos;
                 let value = num_text
                     .parse::<u64>()
@@ -681,52 +1021,7 @@ fn match_keyword(word: &str) -> Option<Token> {
         *dst = src.to_ascii_lowercase();
     }
     let lower = std::str::from_utf8(&lower_buf[..word.len()]).ok()?;
-    let token = match lower {
-        "from" => Token::From,
-        "where" => Token::Where,
-        "summarize" => Token::Summarize,
-        "by" => Token::By,
-        "sort" | "order" => Token::Sort,
-        "limit" | "take" => Token::Limit,
-        "offset" | "skip" => Token::Offset,
-        "distinct" => Token::Distinct,
-        "project" | "select" => Token::Project,
-        "extend" => Token::Extend,
-        "top" => Token::Top,
-        "timeseries" | "time_series" => Token::Timeseries,
-        "as" => Token::As,
-        "asc" | "ascending" => Token::Asc,
-        "desc" | "descending" => Token::Desc,
-        "nulls" => Token::Nulls,
-        "and" => Token::And,
-        "or" => Token::Or,
-        "not" => Token::Not,
-        "in" => Token::In,
-        "between" => Token::Between,
-        "matches" | "match" => Token::Matches,
-        "contains" | "contain" => Token::Contains,
-        "has" => Token::Has,
-        "startswith" | "starts_with" => Token::StartsWith,
-        "endswith" | "ends_with" => Token::EndsWith,
-        "ago" => Token::Ago,
-        "count" => Token::Count,
-        "sum" => Token::Sum,
-        "avg" | "average" => Token::Avg,
-        "min" => Token::Min,
-        "max" => Token::Max,
-        "p50" | "median" => Token::P50,
-        "p95" => Token::P95,
-        "p99" => Token::P99,
-        "percentile" | "quantile" => Token::Percentile,
-        "dcount" | "dcountif" => Token::DCount,
-        "first" => Token::First,
-        "last" => Token::Last,
-        "true" => Token::BoolLit(true),
-        "false" => Token::BoolLit(false),
-        "null" | "none" => Token::NullLit,
-        _ => return None,
-    };
-    Some(token)
+    lookup_word_token(lower)
 }
 
 #[cfg(test)]

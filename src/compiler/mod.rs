@@ -1205,7 +1205,13 @@ fn render_expr_with_depth(
                 if is_timestamp_bin {
                     if let Some(duration) = args.get(1).and_then(extract_duration) {
                         let a0 = render_expr_with_depth(
-                            &args[0], &unknown, empty_span, ctx, alias, next_depth,
+                            &args[0],
+                            &unknown,
+                            empty_span,
+                            ctx,
+                            alias,
+                            input_columns,
+                            next_depth,
                         )?;
                         return render_clickhouse_timestamp_bin(a0, duration, ctx);
                     }

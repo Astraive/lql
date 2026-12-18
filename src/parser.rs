@@ -1642,6 +1642,51 @@ mod tests {
     }
 
     #[test]
+    fn unexpected_token_records_exact_utf8_byte_span() {
+        let input = "from events | where service = \"checkout\" | invalid_stage";
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens)
+            .parse_spanned()
+            .unwrap_err();
+        let expected = source_span(input, "invalid_stage");
+        assert_eq!(err.span(), Some(expected));
+        assert_eq!(&input[expected.start..expected.end], "invalid_stage");
+
+        let diagnostic = err.diagnostic();
+        assert_eq!(diagnostic.code, "LQL003");
+        assert_eq!(diagnostic.primary_span, Some(expected));
+        assert_eq!(
+            crate::error::line_column(input, expected.start),
+            (1, input[..expected.start].chars().count() + 1)
+        );
+    }
+
+    #[test]
+    fn unexpected_token_span_is_accurate_after_multibyte_utf8() {
+        let input = "# café 💡\nfrom events | where message = \"日本語\" | bad_keyword";
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens)
+            .parse_spanned()
+            .unwrap_err();
+        let expected = source_span(input, "bad_keyword");
+        assert_eq!(err.span(), Some(expected));
+        assert_eq!(&input[expected.start..expected.end], "bad_keyword");
+
+        let line2_prefix = "from events | where message = \"日本語\" | ";
+        let expected_col = line2_prefix.chars().count() + 1;
+        assert_eq!(
+            crate::error::line_column(input, expected.start),
+            (2, expected_col)
+        );
+        let rendered = err.diagnostic().render(input);
+        assert!(
+            rendered.contains(&format!("at 2:{expected_col}:")),
+            "rendered: {rendered}"
+        );
+        assert!(rendered.contains("\"bad_keyword\""), "rendered: {rendered}");
+    }
+
+    #[test]
     fn nested_in_lists_beyond_max_depth_return_recursion_limit() {
         let depth = 3_000;
         let input = format!(

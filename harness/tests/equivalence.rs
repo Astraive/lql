@@ -237,3 +237,200 @@ fn injected_wrong_predicate_or_aggregate_fails_with_clear_diff() {
     assert!(report.contains("clickhouse"), "{report}");
     assert!(report.contains("total_dur"), "{report}");
 }
+
+/// Verify that `attrs.<path>` distinguishes genuine empty strings from missing
+/// keys, explicit JSON nulls, and missing `attrs` objects identically across
+/// DuckDB, ClickHouse, and PostgreSQL for filtering and grouping.
+#[test]
+fn attrs_null_and_empty_string_parity_across_all_three_engines() {
+    use chrono::{TimeZone, Utc};
+    use lql_harness::dataset::WideEvent;
+    use serde_json::json;
+
+    let base_ts = Utc.with_ymd_and_hms(2026, 1, 15, 10, 0, 0).unwrap();
+    let make_event = |id: &str, raw_val: serde_json::Value| WideEvent {
+        event_id: id.to_string(),
+        timestamp: base_ts,
+        service: "checkout".to_string(),
+        event_name: "http.request".to_string(),
+        level: Some("info".to_string()),
+        outcome: Some("success".to_string()),
+        duration_ms: Some(10),
+        status_code: Some(200),
+        http_status: Some(200),
+        http_method: Some("GET".to_string()),
+        http_path: Some("/api/v1/checkout".to_string()),
+        host: Some("api.loza.internal".to_string()),
+        region: Some("us-east-1".to_string()),
+        request_id: Some(format!("req_{id}")),
+        trace_id: None,
+        span_id: None,
+        incident_id: None,
+        raw_json: raw_val.to_string(),
+    };
+
+    let events = vec![
+        // Present string values
+        make_event(
+            "evt_1_present",
+            json!({
+                "attrs": { "tag": "alpha", "http": { "host": "api.loza.dev" } }
+            }),
+        ),
+        // Genuine empty strings
+        make_event(
+            "evt_2_empty",
+            json!({
+                "attrs": { "tag": "", "http": { "host": "" } }
+            }),
+        ),
+        // Missing leaf keys inside attrs / nested object
+        make_event(
+            "evt_3_missing_key",
+            json!({
+                "attrs": { "http": {} }
+            }),
+        ),
+        // Explicit JSON null values
+        make_event(
+            "evt_4_json_null",
+            json!({
+                "attrs": { "tag": null, "http": { "host": null } }
+            }),
+        ),
+        // Missing attrs object altogether
+        make_event("evt_5_no_attrs", json!({})),
+    ];
+
+    let mut duck = DuckDbEngine::open_in_memory().expect("open in-memory DuckDB");
+    let mut ch = ClickHouseEngine::from_env().expect("connect to ClickHouse");
+    let mut pg = PostgresEngine::from_env().expect("connect to PostgreSQL");
+
+    duck.reset_and_load(&events)
+        .expect("load DuckDB attrs parity fixture");
+    ch.reset_and_load(&events)
+        .expect("load ClickHouse attrs parity fixture");
+    pg.reset_and_load(&events)
+        .expect("load PostgreSQL attrs parity fixture");
+
+    let queries: &[(&str, &str, Vec<Vec<CellValue>>)] = &[
+        (
+            "attrs_filter_empty_string",
+            r#"from events | where attrs.tag = "" | project event_id, tag = attrs.tag | sort event_id asc"#,
+            vec![vec![
+                CellValue::String("evt_2_empty".to_string()),
+                CellValue::String(String::new()),
+            ]],
+        ),
+        (
+            "attrs_filter_null",
+            r#"from events | where attrs.tag = null | project event_id, tag = attrs.tag | sort event_id asc"#,
+            vec![
+                vec![
+                    CellValue::String("evt_3_missing_key".to_string()),
+                    CellValue::Null,
+                ],
+                vec![
+                    CellValue::String("evt_4_json_null".to_string()),
+                    CellValue::Null,
+                ],
+                vec![
+                    CellValue::String("evt_5_no_attrs".to_string()),
+                    CellValue::Null,
+                ],
+            ],
+        ),
+        (
+            "attrs_filter_not_null",
+            r#"from events | where attrs.tag != null | project event_id, tag = attrs.tag | sort event_id asc"#,
+            vec![
+                vec![
+                    CellValue::String("evt_1_present".to_string()),
+                    CellValue::String("alpha".to_string()),
+                ],
+                vec![
+                    CellValue::String("evt_2_empty".to_string()),
+                    CellValue::String(String::new()),
+                ],
+            ],
+        ),
+        (
+            "attrs_group_by_flat_null_vs_empty",
+            r#"from events | summarize cnt = count() by attrs.tag | sort attrs.tag asc"#,
+            vec![
+                vec![CellValue::String(String::new()), CellValue::Int(1)],
+                vec![CellValue::String("alpha".to_string()), CellValue::Int(1)],
+                vec![CellValue::Null, CellValue::Int(3)],
+            ],
+        ),
+        (
+            "attrs_nested_filter_empty_string",
+            r#"from events | where attrs.http.host = "" | project event_id, host = attrs.http.host | sort event_id asc"#,
+            vec![vec![
+                CellValue::String("evt_2_empty".to_string()),
+                CellValue::String(String::new()),
+            ]],
+        ),
+        (
+            "attrs_nested_filter_null",
+            r#"from events | where attrs.http.host = null | project event_id, host = attrs.http.host | sort event_id asc"#,
+            vec![
+                vec![
+                    CellValue::String("evt_3_missing_key".to_string()),
+                    CellValue::Null,
+                ],
+                vec![
+                    CellValue::String("evt_4_json_null".to_string()),
+                    CellValue::Null,
+                ],
+                vec![
+                    CellValue::String("evt_5_no_attrs".to_string()),
+                    CellValue::Null,
+                ],
+            ],
+        ),
+        (
+            "attrs_group_by_nested_null_vs_empty",
+            r#"from events | summarize cnt = count() by attrs.http.host | sort attrs.http.host asc"#,
+            vec![
+                vec![CellValue::String(String::new()), CellValue::Int(1)],
+                vec![
+                    CellValue::String("api.loza.dev".to_string()),
+                    CellValue::Int(1),
+                ],
+                vec![CellValue::Null, CellValue::Int(3)],
+            ],
+        ),
+    ];
+
+    for (name, lql, expected_rows) in queries {
+        let plan_duck = lql::render_query(lql, Target::DuckDB)
+            .unwrap_or_else(|e| panic!("[{name}] DuckDB compile failed: {e}"));
+        let plan_ch = lql::render_query(lql, Target::ClickHouse)
+            .unwrap_or_else(|e| panic!("[{name}] ClickHouse compile failed: {e}"));
+        let plan_pg = lql::render_query(lql, Target::PostgreSQL)
+            .unwrap_or_else(|e| panic!("[{name}] PostgreSQL compile failed: {e}"));
+
+        let res_duck = duck
+            .execute(&plan_duck)
+            .unwrap_or_else(|e| panic!("[{name}] DuckDB execution failed: {e}"));
+        let res_ch = ch
+            .execute(&plan_ch)
+            .unwrap_or_else(|e| panic!("[{name}] ClickHouse execution failed: {e}"));
+        let res_pg = pg
+            .execute(&plan_pg)
+            .unwrap_or_else(|e| panic!("[{name}] PostgreSQL execution failed: {e}"));
+
+        let expected = lql_harness::compare::QueryResult::from_plan(
+            &plan_duck,
+            res_duck.columns.clone(),
+            expected_rows.clone(),
+        );
+        compare_results(name, lql, true, 1e-6, &expected, &res_duck)
+            .unwrap_or_else(|report| panic!("{report}\nDuckDB SQL: {}", plan_duck.sql));
+        compare_results(name, lql, true, 1e-6, &res_duck, &res_ch)
+            .unwrap_or_else(|report| panic!("{report}\nClickHouse SQL: {}", plan_ch.sql));
+        compare_results(name, lql, true, 1e-6, &res_duck, &res_pg)
+            .unwrap_or_else(|report| panic!("{report}\nPostgreSQL SQL: {}", plan_pg.sql));
+    }
+}

@@ -4,11 +4,15 @@ pub mod duckdb;
 use crate::ast::{AggFunction, BinOp, Expr, Literal, UnaryOp};
 use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
 use crate::escape::{quote_identifier, quote_string_literal};
-use crate::functions::{is_builtin_function, validate_function_arity};
-use crate::ir::{RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline, ValueType};
+use crate::functions::function_signature;
+use crate::ir::{
+    PhysicalColumn, RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline,
+    ValueType,
+};
 use crate::limits::CompileBudget;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 /// Defensive ceiling on the length of a `RelationNode` chain rendered to SQL.
 const MAX_RENDER_RELATION_DEPTH: usize = 512;
@@ -223,12 +227,17 @@ fn render_relation(
                 if columns.is_empty() {
                     SqlFragment::literal(format!("SELECT 1 FROM {}", table))
                 } else {
+                    let mut physical_by_logical: HashMap<&str, &PhysicalColumn> =
+                        HashMap::with_capacity(physical_columns.len());
+                    for mapping in physical_columns {
+                        physical_by_logical
+                            .entry(mapping.logical.as_str())
+                            .or_insert(mapping);
+                    }
                     let values = columns
                         .iter()
                         .map(|column| {
-                            let mapping = physical_columns
-                                .iter()
-                                .find(|mapping| mapping.logical == column.name);
+                            let mapping = physical_by_logical.get(column.name.as_str()).copied();
                             let mut item = match mapping {
                                 Some(mapping) if mapping.storage == "raw" => {
                                     let expression =
@@ -1421,22 +1430,29 @@ fn render_expr_with_depth(
             Ok(out)
         }
         Expr::Function { name, args } => {
-            let lower = name.to_ascii_lowercase();
-            if !is_builtin_function(&lower) {
+            let Some(signature) = function_signature(name) else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL101",
                     format!("unknown function '{}'", name),
                     Some(span),
                 )));
-            }
-            if let Err(error) = validate_function_arity(&lower, args) {
+            };
+            if !signature.arity.accepts(args.len()) {
+                let error = crate::error::LqlError::Compile {
+                    message: format!(
+                        "{}() requires a valid argument count; received {}",
+                        signature.name,
+                        args.len()
+                    ),
+                    span: None,
+                };
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL104",
                     error.to_string(),
                     Some(span),
                 )));
             }
-            if lower == "date_part" && ctx.target == Target::ClickHouse {
+            if signature.name == "date_part" && ctx.target == Target::ClickHouse {
                 let part = match &args[0] {
                     Expr::Literal(Literal::String(part)) => part.to_ascii_lowercase(),
                     _ => {
@@ -1494,7 +1510,7 @@ fn render_expr_with_depth(
                 .collect::<Result<Vec<_>, _>>()?;
             let mut vals = values.into_iter();
             let mut next_arg = || vals.next().unwrap_or_default();
-            Ok(match lower.as_str() {
+            Ok(match signature.name {
                 "if" => {
                     let mut out = SqlFragment::literal("CASE WHEN ");
                     out.push_fragment(next_arg());
@@ -2007,22 +2023,35 @@ pub fn compile_with_policy(
     schema: &crate::schema::Schema,
     policy: crate::ir::QueryPolicy,
 ) -> Result<String, crate::error::LqlError> {
-    let options = crate::ir::AnalysisOptions {
-        schema: schema.clone(),
+    let mut budget = CompileBudget::from_timeout_ms(policy.max_time_ms);
+    let typed = crate::ir::analyze_borrowed(
+        pipeline,
+        schema,
         target,
-        policy,
-        language_version: "0.1".to_string(),
-        offset: None,
-    };
-    let typed =
-        crate::ir::analyze(pipeline, &options).map_err(|d| crate::error::LqlError::Compile {
-            message: d.to_string(),
-            span: d.diagnostics.first().and_then(|d| d.primary_span),
-        })?;
-    let optimized = crate::optimize::optimize(&typed);
-    let plan = render(&optimized, target).map_err(|d| crate::error::LqlError::Compile {
+        &policy,
+        "0.1",
+        None,
+        "",
+        &[],
+        None,
+        None,
+        &mut budget,
+    )
+    .map_err(|d| crate::error::LqlError::Compile {
         message: d.to_string(),
         span: d.diagnostics.first().and_then(|d| d.primary_span),
+    })?;
+    let optimized = crate::optimize::optimize_with_budget(&typed, &mut budget).map_err(|d| {
+        crate::error::LqlError::Compile {
+            message: d.to_string(),
+            span: d.diagnostics.first().and_then(|d| d.primary_span),
+        }
+    })?;
+    let plan = render_with_budget(&optimized, target, &mut budget).map_err(|d| {
+        crate::error::LqlError::Compile {
+            message: d.to_string(),
+            span: d.diagnostics.first().and_then(|d| d.primary_span),
+        }
     })?;
     Ok(inline_parameters(&plan))
 }

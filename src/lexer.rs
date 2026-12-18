@@ -577,7 +577,6 @@ impl<'a> Lexer<'a> {
         self.pos += ch.len_utf8();
         Some(ch)
     }
-
     pub fn tokenize(&mut self) -> Result<Vec<Token>, LqlError> {
         self.tokenize_internal(false).map(|(tokens, _)| tokens)
     }
@@ -684,7 +683,7 @@ impl<'a> Lexer<'a> {
                         tokens.push(self.read_number()?);
                     }
                     _ if byte.is_ascii_alphabetic() || byte == b'_' => {
-                        tokens.push(self.read_ident_or_keyword()?);
+                        tokens.push(self.read_ident_or_keyword());
                     }
                     _ => {
                         let ch = self.peek_char().unwrap_or('\u{FFFD}');
@@ -910,7 +909,7 @@ impl<'a> Lexer<'a> {
             })
     }
 
-    fn read_ident_or_keyword(&mut self) -> Result<Token, LqlError> {
+    fn read_ident_or_keyword(&mut self) -> Token {
         let start = self.pos;
         let len = self.input.len();
         while self.pos < len {
@@ -922,10 +921,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let word = &self.input[start..self.pos];
-        if let Some(keyword) = match_keyword(word) {
-            return Ok(keyword);
-        }
-        Ok(Token::Ident(word.to_string()))
+        match_keyword(word).unwrap_or_else(|| Token::Ident(word.to_string()))
     }
 }
 

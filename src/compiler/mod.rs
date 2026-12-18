@@ -845,7 +845,7 @@ fn render_attrs_column(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("JSONExtractString({attrs_col}, {keys})")
+            format!("JSONExtract({attrs_col}, {keys}, 'Nullable(String)')")
         }
         Target::PostgreSQL => {
             let keys = segments
@@ -1994,19 +1994,21 @@ mod tests {
         let ch_typed = crate::ir::analyze(&pipeline, &ch_opts).unwrap();
         let ch_sql = render(&ch_typed, Target::ClickHouse).unwrap().sql;
         assert!(
-            ch_sql.contains("JSONExtractString(q.`attrs`, 'region')"),
+            ch_sql.contains("JSONExtract(q.`attrs`, 'region', 'Nullable(String)')"),
             "unexpected ClickHouse SQL: {ch_sql}"
         );
         assert!(
-            ch_sql.contains("JSONExtractString(q.`attrs`, 'http', 'host')"),
+            ch_sql.contains("JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
             "unexpected ClickHouse SQL: {ch_sql}"
         );
         assert!(
-            ch_sql.contains("JSONExtractString(q.`attrs`, 'http', 'host') AS `attrs.http.host`"),
+            ch_sql.contains(
+                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `attrs.http.host`"
+            ),
             "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
         );
         assert!(
-            ch_sql.contains("GROUP BY JSONExtractString(q.`attrs`, 'http', 'host')"),
+            ch_sql.contains("GROUP BY JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
             "expected unaliased GROUP BY expression in ClickHouse SQL: {ch_sql}"
         );
 

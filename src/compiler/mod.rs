@@ -9,6 +9,7 @@ use crate::ir::{
     PhysicalColumn, RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline,
     ValueType,
 };
+use crate::limits::CompileBudget;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -67,11 +68,22 @@ pub struct CompiledQuery {
 
 /// Render a typed pipeline. All source literals become ordered bind parameters.
 pub fn render(pipeline: &TypedPipeline, target: Target) -> Result<CompiledQuery, DiagnosticBundle> {
+    let mut unlimited = CompileBudget::unlimited();
+    render_with_budget(pipeline, target, &mut unlimited)
+}
+
+/// Render a typed pipeline while cooperatively checking a shared [`CompileBudget`].
+pub(crate) fn render_with_budget(
+    pipeline: &TypedPipeline,
+    target: Target,
+    budget: &mut CompileBudget,
+) -> Result<CompiledQuery, DiagnosticBundle> {
     let mut ctx = RenderContext {
         target,
         bindings: Vec::new(),
+        budget,
     };
-    let block = build_select_block(&pipeline.root)?;
+    let block = build_select_block(&pipeline.root, ctx.budget)?;
     let mut sql = String::with_capacity(256);
     write_select_block(&block, &mut sql, &mut ctx)?;
     Ok(CompiledQuery {
@@ -83,9 +95,10 @@ pub fn render(pipeline: &TypedPipeline, target: Target) -> Result<CompiledQuery,
     })
 }
 
-struct RenderContext {
+struct RenderContext<'a> {
     target: Target,
     bindings: Vec<BoundValue>,
+    budget: &'a mut CompileBudget,
 }
 
 enum FromSource<'a> {
@@ -208,10 +221,14 @@ impl<'a> SelectBlock<'a> {
     }
 }
 
-fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, DiagnosticBundle> {
+fn build_select_block<'a>(
+    root: &'a RelationNode,
+    budget: &mut CompileBudget,
+) -> Result<SelectBlock<'a>, DiagnosticBundle> {
     let mut chain = Vec::new();
     let mut current = root;
     loop {
+        budget.check().map_err(|error| error.bundle())?;
         if chain.len() >= MAX_RENDER_RELATION_DEPTH {
             return Err(LqlError::RecursionLimitExceeded {
                 max_depth: MAX_RENDER_RELATION_DEPTH,
@@ -267,6 +284,7 @@ fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, Diagnostic
     };
 
     for node in iter {
+        budget.check().map_err(|error| error.bundle())?;
         match node {
             RelationNode::Scan { .. } => unreachable!("Scan only appears at bottom of chain"),
             RelationNode::Filter {
@@ -377,8 +395,9 @@ fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, Diagnostic
 fn write_select_block(
     block: &SelectBlock<'_>,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
+    ctx.budget.check().map_err(|error| error.bundle())?;
     if ctx.target == Target::ClickHouse {
         if let Projection::TimeSeries { interval } = &block.projection {
             let ts_col = quote_identifier("timestamp", ctx.target);
@@ -583,7 +602,7 @@ fn write_select_block(
 fn write_from_and_where(
     block: &SelectBlock<'_>,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     // FROM clause
     out.push_str(" FROM ");
@@ -625,7 +644,7 @@ fn write_group_by(
     groups: &[TypedExpr],
     input_columns: &[TypedColumn],
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     if groups.is_empty() {
         return Ok(());
@@ -655,7 +674,7 @@ fn write_group_by(
 fn write_order_limit_offset(
     block: &SelectBlock<'_>,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     // ORDER BY clause
     if let Some(keys) = block.order_by {
@@ -685,7 +704,7 @@ fn write_order_limit_offset(
 fn write_timeseries_bucket(
     interval: &crate::ast::Duration,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     let ts_col = quote_identifier("timestamp", ctx.target);
     match ctx.target {
@@ -828,7 +847,7 @@ fn write_dedup_aggregate_block(
     columns: &[TypedColumn],
     dedup: &DedupAggregatePlan<'_>,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     let wrap_for_order = block.order_by.is_some();
     if wrap_for_order {
@@ -996,7 +1015,7 @@ fn write_dedup_aggregate_block(
 fn write_aggregate_expr(
     agg: &TypedAggregation,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
@@ -1111,7 +1130,7 @@ fn write_aggregate_expr(
 fn write_aggregate(
     agg: &TypedAggregation,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
@@ -1189,7 +1208,7 @@ struct ExprRenderEnv<'a> {
 fn write_expr(
     expr: &TypedExpr,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
@@ -1205,10 +1224,11 @@ fn write_expr_with_depth(
     field_type: &ValueType,
     span: Span,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     env: &ExprRenderEnv<'_>,
     depth: usize,
 ) -> Result<(), DiagnosticBundle> {
+    ctx.budget.check().map_err(|error| error.bundle())?;
     if depth > MAX_RENDER_EXPR_DEPTH {
         return Err(LqlError::RecursionLimitExceeded {
             max_depth: MAX_RENDER_EXPR_DEPTH,
@@ -1486,7 +1506,7 @@ fn write_function_expr(
     args: &[Expr],
     span: Span,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     env: &ExprRenderEnv<'_>,
     next_depth: usize,
 ) -> Result<(), DiagnosticBundle> {
@@ -1507,7 +1527,7 @@ fn write_function_expr(
     }
     let unknown = ValueType::Unknown;
     let empty_span = Span::empty(0);
-    let write_arg = |arg: &Expr, out: &mut String, ctx: &mut RenderContext| {
+    let write_arg = |arg: &Expr, out: &mut String, ctx: &mut RenderContext<'_>| {
         write_expr_with_depth(arg, &unknown, empty_span, out, ctx, env, next_depth)
     };
     match lower.as_str() {
@@ -1766,7 +1786,7 @@ fn write_projection_values(
     input_columns: &[TypedColumn],
     columns: &[TypedColumn],
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     let input_column_count = input_columns.len();
     let mut column_index = 0usize;
@@ -1791,14 +1811,14 @@ fn write_projection_values(
 fn write_typeof(
     arg: &Expr,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     env: &ExprRenderEnv<'_>,
     depth: usize,
 ) -> Result<(), DiagnosticBundle> {
     fn write_type_expr(
         arg: &Expr,
         out: &mut String,
-        ctx: &mut RenderContext,
+        ctx: &mut RenderContext<'_>,
         env: &ExprRenderEnv<'_>,
         depth: usize,
     ) -> Result<(), DiagnosticBundle> {
@@ -1933,7 +1953,7 @@ fn write_literal(
     lit: &Literal,
     ty: &ValueType,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     if let Literal::Duration(duration) = lit {
         return write_duration(duration, out, ctx);
@@ -1972,7 +1992,7 @@ fn write_literal(
 fn write_duration(
     duration: &crate::ast::Duration,
     out: &mut String,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     if duration.value > i64::MAX as u64 {
         return Err(DiagnosticBundle::one(Diagnostic::error(
@@ -2016,7 +2036,7 @@ fn write_duration(
     Ok(())
 }
 
-fn bind_into(out: &mut String, ctx: &mut RenderContext, ty: ValueType, value: Value) {
+fn bind_into(out: &mut String, ctx: &mut RenderContext<'_>, ty: ValueType, value: Value) {
     let output_index = ctx.bindings.len();
     match ctx.target {
         Target::DuckDB => out.push('?'),
@@ -2753,6 +2773,7 @@ mod tests {
         assert_eq!(bundle.diagnostics.len(), 1);
         assert_eq!(bundle.diagnostics[0].code, "LQL202");
     }
+
     #[test]
     fn loza_v1_scan_and_extend_do_not_inject_synthetic_ts_column() {
         for target in Target::ALL {

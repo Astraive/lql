@@ -567,26 +567,6 @@ pub fn analyze_with_spans(
     )
 }
 
-pub(crate) fn analyze_with_node_spans(
-    pipeline: &Pipeline,
-    options: &AnalysisOptions,
-    source: &str,
-    token_spans: &[Span],
-    node_spans: &NodeSpans,
-    synthetic_statement_index: Option<usize>,
-) -> Result<TypedPipeline, DiagnosticBundle> {
-    let mut budget = CompileBudget::from_timeout_ms(options.policy.max_time_ms);
-    analyze_with_node_spans_and_budget(
-        pipeline,
-        options,
-        source,
-        token_spans,
-        node_spans,
-        synthetic_statement_index,
-        &mut budget,
-    )
-}
-
 pub(crate) fn analyze_with_node_spans_and_budget(
     pipeline: &Pipeline,
     options: &AnalysisOptions,
@@ -2723,8 +2703,17 @@ mod policy_tests {
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
-                let err = analyze_with_node_spans(&pipeline, &options, "", &[], &node_spans, None)
-                    .expect_err("20,000-stage pipeline must fail max_complexity");
+                let mut budget = CompileBudget::unlimited();
+                let err = analyze_with_node_spans_and_budget(
+                    &pipeline,
+                    &options,
+                    "",
+                    &[],
+                    &node_spans,
+                    None,
+                    &mut budget,
+                )
+                .expect_err("20,000-stage pipeline must fail max_complexity");
                 assert_eq!(err.diagnostics[0].code, "LQL103");
                 assert!(err.diagnostics[0].message.contains("complexity"));
                 assert_eq!(err.diagnostics[0].primary_span, Some(Span::new(10, 11)));
@@ -2860,13 +2849,15 @@ mod policy_tests {
         options.schema = Schema::loza_v1(Target::DuckDB);
         let source = "from events | where collector = \"acme\" and environment = \"prod\" | where level = \"error\" | project event_id, level";
         let parsed = crate::parse_with_node_spans(source).unwrap();
-        let typed = analyze_with_node_spans(
+        let mut budget = CompileBudget::unlimited();
+        let typed = analyze_with_node_spans_and_budget(
             &parsed.pipeline,
             &options,
             source,
             &parsed.token_spans,
             &parsed.node_spans,
             Some(1),
+            &mut budget,
         )
         .unwrap();
 

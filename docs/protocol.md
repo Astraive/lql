@@ -135,7 +135,7 @@ Same parameters as `compile`: `query`, `target`, `parameters`, `scope`, `schema`
 
 ### `complete`
 
-Returns context-aware completion items for a query and cursor UTF-8 byte offset, delegating to `lql::complete`.
+Returns context-aware completion items for a query and cursor UTF-8 byte offset, delegating to `lql::complete_with_limits` under `CompileLimits::default()`.
 
 **Parameters (`CompleteParams`):**
 
@@ -144,7 +144,7 @@ Returns context-aware completion items for a query and cursor UTF-8 byte offset,
 - `target` (`string`, optional, default `"duckdb"`)
 - `schema` (`object | null`, optional, default `Schema::default_for(target)`)
 
-**Result:** Serialized `CompletionResult` (`{ "items": [ ... ] }`).
+**Result:** Serialized `CompletionResult` (`{ "items": [ ... ] }`), or `complete_failed` with `diagnostics` when shared compile limits are exceeded.
 
 ### `format`
 
@@ -191,6 +191,7 @@ Parses an LQL query and returns its serializable `Pipeline` AST via `lql::ast`.
 | `invalid_schema` | `schema` document failed `v1` validation |
 | `compile_failed` | Parse, analysis, policy, or render failure (`diagnostics` populated) |
 | `check_failed` | Parse or analysis failure (`diagnostics` populated) |
+| `complete_failed` | Completion limit or timeout failure (`diagnostics` populated) |
 | `format_failed` | Parse failure during canonical formatting (`diagnostics` populated) |
 | `explain_failed` | Parse, analysis, or policy failure during explain (`diagnostics` populated) |
 | `ast_failed` | Parse failure during AST generation (`diagnostics` populated) |

@@ -923,3 +923,26 @@ fn query_rejects_invalid_limit_flags() {
     assert_eq!(body["ok"], false);
     assert!(body["error"].as_str().unwrap().contains("--limit"));
 }
+
+#[test]
+fn cli_complete_rejects_oversized_stdin() {
+    let oversized = format!(
+        "from events | where message = \"{}\"",
+        "a".repeat(lql::limits::DEFAULT_MAX_QUERY_BYTES + 64)
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["complete", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(oversized.as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+}

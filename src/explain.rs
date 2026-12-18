@@ -1,7 +1,10 @@
-use crate::ast::{AggFunction, BinOp, Duration, DurationUnit, Expr, Literal, UnaryOp};
+use crate::ast::{
+    AggFunction, BinOp, Duration, DurationUnit, Expr, Literal, SpannedParsedPipeline, UnaryOp,
+};
 use crate::compiler::Target;
 use crate::error::DiagnosticBundle;
 use crate::ir::{AnalysisOptions, RelationNode, TypedColumn, TypedExpr, ValueType};
+use crate::limits::{CompileBudget, CompileLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -117,6 +120,16 @@ pub fn explain_query(
     explain_query_with_parameters(input, options, &Value::Null)
 }
 
+/// Produce a redacted logical [`ExplainPlan`] for `input` under `options` and
+/// explicit [`CompileLimits`].
+pub fn explain_query_with_limits(
+    input: &str,
+    options: &AnalysisOptions,
+    limits: &CompileLimits,
+) -> Result<ExplainPlan, DiagnosticBundle> {
+    explain_query_with_parameters_and_limits(input, options, &Value::Null, limits)
+}
+
 /// Produce a redacted logical [`ExplainPlan`] with optional typed parameter
 /// declarations. Raw parameter values are never included in the output.
 pub fn explain_query_with_parameters(
@@ -124,16 +137,58 @@ pub fn explain_query_with_parameters(
     options: &AnalysisOptions,
     parameters: &Value,
 ) -> Result<ExplainPlan, DiagnosticBundle> {
-    let parsed = crate::parse_with_node_spans(input)
-        .map_err(|error| crate::structured_error(input, error))?;
-    let param_types = extract_declared_parameter_types(parameters);
-    let typed = crate::ir::analyze_with_node_spans(
+    explain_query_with_parameters_and_limits(input, options, parameters, &CompileLimits::default())
+}
+
+/// Produce a redacted logical [`ExplainPlan`] with optional typed parameter
+/// declarations under explicit [`CompileLimits`], carrying a single cooperative
+/// timeout budget across lexing, parsing, analysis, and explain traversal.
+pub fn explain_query_with_parameters_and_limits(
+    input: &str,
+    options: &AnalysisOptions,
+    parameters: &Value,
+    limits: &CompileLimits,
+) -> Result<ExplainPlan, DiagnosticBundle> {
+    let effective_limits = limits.with_policy(&options.policy);
+    explain_query_with_parameters_and_budget(
+        input,
+        options,
+        parameters,
+        &effective_limits,
+        effective_limits.budget(),
+    )
+}
+
+pub(crate) fn explain_query_with_parameters_and_budget(
+    input: &str,
+    options: &AnalysisOptions,
+    parameters: &Value,
+    limits: &CompileLimits,
+    budget: CompileBudget,
+) -> Result<ExplainPlan, DiagnosticBundle> {
+    let effective_limits = limits.with_policy(&options.policy);
+    let (parsed, mut budget) =
+        crate::parse_with_node_spans_and_budget(input, &effective_limits, budget)
+            .map_err(|error| crate::structured_error(input, error))?;
+    explain_parsed_with_parameters_and_budget(&parsed, input, options, parameters, &mut budget)
+}
+
+pub(crate) fn explain_parsed_with_parameters_and_budget(
+    parsed: &SpannedParsedPipeline,
+    input: &str,
+    options: &AnalysisOptions,
+    parameters: &Value,
+    budget: &mut CompileBudget,
+) -> Result<ExplainPlan, DiagnosticBundle> {
+    let param_types = extract_declared_parameter_types(parameters, budget)?;
+    let typed = crate::ir::analyze_with_node_spans_and_budget(
         &parsed.pipeline,
         options,
         input,
         &parsed.token_spans,
         &parsed.node_spans,
         None,
+        budget,
     )?;
 
     let mut ctx = ExplainCollector {
@@ -142,6 +197,7 @@ pub fn explain_query_with_parameters(
         stages: Vec::new(),
         capabilities: BTreeMap::new(),
         parameters: Vec::new(),
+        budget,
     };
     ctx.record_capability(
         "parameterized_queries",
@@ -150,7 +206,7 @@ pub fn explain_query_with_parameters(
             Target::PostgreSQL => "numbered_placeholder($N)",
         },
     );
-    ctx.visit_node(&typed.root);
+    ctx.visit_node(&typed.root)?;
 
     Ok(ExplainPlan {
         target: options.target,
@@ -162,12 +218,16 @@ pub fn explain_query_with_parameters(
     })
 }
 
-fn extract_declared_parameter_types(parameters: &Value) -> HashMap<String, ValueType> {
+fn extract_declared_parameter_types(
+    parameters: &Value,
+    budget: &mut CompileBudget,
+) -> Result<HashMap<String, ValueType>, DiagnosticBundle> {
     let mut map = HashMap::new();
     let Some(obj) = parameters.as_object() else {
-        return map;
+        return Ok(map);
     };
     for (name, val) in obj {
+        budget.check().map_err(|error| error.bundle())?;
         let declared = val.get("type").and_then(Value::as_str).unwrap_or("dynamic");
         let vt = match declared {
             "string" => ValueType::String,
@@ -184,18 +244,19 @@ fn extract_declared_parameter_types(parameters: &Value) -> HashMap<String, Value
         };
         map.insert(name.clone(), vt);
     }
-    map
+    Ok(map)
 }
 
-struct ExplainCollector {
+struct ExplainCollector<'a> {
     target: Target,
     param_types: HashMap<String, ValueType>,
     stages: Vec<ExplainStage>,
     capabilities: BTreeMap<String, CapabilityDecision>,
     parameters: Vec<RedactedParameter>,
+    budget: &'a mut CompileBudget,
 }
 
-impl ExplainCollector {
+impl ExplainCollector<'_> {
     fn record_capability(&mut self, capability: &str, lowering: &str) {
         self.capabilities
             .entry(capability.to_string())
@@ -221,7 +282,8 @@ impl ExplainCollector {
         }
     }
 
-    fn visit_node(&mut self, node: &RelationNode) {
+    fn visit_node(&mut self, node: &RelationNode) -> Result<(), DiagnosticBundle> {
+        self.budget.check().map_err(|error| error.bundle())?;
         match node {
             RelationNode::Scan {
                 source, columns, ..
@@ -237,8 +299,8 @@ impl ExplainCollector {
                 predicate,
                 columns,
             } => {
-                self.visit_node(input);
-                let pred = self.redact_typed_expr(predicate);
+                self.visit_node(input)?;
+                let pred = self.redact_typed_expr(predicate)?;
                 self.stages.push(ExplainStage {
                     kind: "filter".to_string(),
                     summary: format!("filter {pred}"),
@@ -251,8 +313,8 @@ impl ExplainCollector {
                 expr,
                 columns,
             } => {
-                self.visit_node(input);
-                let rhs = self.redact_typed_expr(expr);
+                self.visit_node(input)?;
+                let rhs = self.redact_typed_expr(expr)?;
                 self.stages.push(ExplainStage {
                     kind: "extend".to_string(),
                     summary: format!("extend {name} = {rhs}"),
@@ -264,11 +326,11 @@ impl ExplainCollector {
                 expressions,
                 columns,
             } => {
-                self.visit_node(input);
-                let items: Vec<String> = expressions
-                    .iter()
-                    .map(|e| self.redact_typed_expr(e))
-                    .collect();
+                self.visit_node(input)?;
+                let mut items = Vec::with_capacity(expressions.len());
+                for e in expressions {
+                    items.push(self.redact_typed_expr(e)?);
+                }
                 self.stages.push(ExplainStage {
                     kind: "project".to_string(),
                     summary: format!("project {}", items.join(", ")),
@@ -280,11 +342,11 @@ impl ExplainCollector {
                 expressions,
                 columns,
             } => {
-                self.visit_node(input);
-                let items: Vec<String> = expressions
-                    .iter()
-                    .map(|e| self.redact_typed_expr(e))
-                    .collect();
+                self.visit_node(input)?;
+                let mut items = Vec::with_capacity(expressions.len());
+                for e in expressions {
+                    items.push(self.redact_typed_expr(e)?);
+                }
                 self.stages.push(ExplainStage {
                     kind: "distinct".to_string(),
                     summary: format!("distinct {}", items.join(", ")),
@@ -297,10 +359,14 @@ impl ExplainCollector {
                 groups,
                 columns,
             } => {
-                self.visit_node(input);
+                self.visit_node(input)?;
                 let mut agg_parts = Vec::new();
                 for agg in aggregations {
-                    let arg = agg.arg.as_ref().map(|e| self.redact_typed_expr(e));
+                    let arg = agg
+                        .arg
+                        .as_ref()
+                        .map(|e| self.redact_typed_expr(e))
+                        .transpose()?;
                     self.record_aggregate_capability(&agg.function);
                     let call = match &agg.function {
                         AggFunction::Count => format!("count({})", arg.unwrap_or_default()),
@@ -321,8 +387,10 @@ impl ExplainCollector {
                     };
                     agg_parts.push(format!("{} = {call}", agg.alias));
                 }
-                let group_parts: Vec<String> =
-                    groups.iter().map(|g| self.redact_typed_expr(g)).collect();
+                let mut group_parts = Vec::with_capacity(groups.len());
+                for g in groups {
+                    group_parts.push(self.redact_typed_expr(g)?);
+                }
                 let summary = if group_parts.is_empty() {
                     format!("aggregate {}", agg_parts.join(", "))
                 } else {
@@ -343,18 +411,16 @@ impl ExplainCollector {
                 keys,
                 columns,
             } => {
-                self.visit_node(input);
-                let parts: Vec<String> = keys
-                    .iter()
-                    .map(|(expr, order, nulls)| {
-                        format!(
-                            "{} {} {}",
-                            self.redact_typed_expr(expr),
-                            order.to_string().to_ascii_lowercase(),
-                            nulls.to_string().to_ascii_lowercase()
-                        )
-                    })
-                    .collect();
+                self.visit_node(input)?;
+                let mut parts = Vec::with_capacity(keys.len());
+                for (expr, order, nulls) in keys {
+                    parts.push(format!(
+                        "{} {} {}",
+                        self.redact_typed_expr(expr)?,
+                        order.to_string().to_ascii_lowercase(),
+                        nulls.to_string().to_ascii_lowercase()
+                    ));
+                }
                 self.stages.push(ExplainStage {
                     kind: "sort".to_string(),
                     summary: format!("sort {}", parts.join(", ")),
@@ -366,7 +432,7 @@ impl ExplainCollector {
                 count: _,
                 columns,
             } => {
-                self.visit_node(input);
+                self.visit_node(input)?;
                 let tag = self.record_param(None, ValueType::Int);
                 self.stages.push(ExplainStage {
                     kind: "limit".to_string(),
@@ -379,7 +445,7 @@ impl ExplainCollector {
                 count: _,
                 columns,
             } => {
-                self.visit_node(input);
+                self.visit_node(input)?;
                 let tag = self.record_param(None, ValueType::Int);
                 self.stages.push(ExplainStage {
                     kind: "offset".to_string(),
@@ -392,7 +458,7 @@ impl ExplainCollector {
                 interval,
                 columns,
             } => {
-                self.visit_node(input);
+                self.visit_node(input)?;
                 self.record_capability(
                     "timeseries",
                     match self.target {
@@ -410,6 +476,7 @@ impl ExplainCollector {
                 });
             }
         }
+        Ok(())
     }
 
     fn record_aggregate_capability(&mut self, func: &AggFunction) {
@@ -438,41 +505,46 @@ impl ExplainCollector {
         }
     }
 
-    fn redact_typed_expr(&mut self, typed: &TypedExpr) -> String {
+    fn redact_typed_expr(&mut self, typed: &TypedExpr) -> Result<String, DiagnosticBundle> {
         self.redact_expr(&typed.expr, &typed.field_type)
     }
 
-    fn redact_expr(&mut self, expr: &Expr, hint_type: &ValueType) -> String {
+    fn redact_expr(
+        &mut self,
+        expr: &Expr,
+        hint_type: &ValueType,
+    ) -> Result<String, DiagnosticBundle> {
+        self.budget.check().map_err(|error| error.bundle())?;
         match expr {
-            Expr::Column(name) => name.clone(),
-            Expr::Wildcard => "*".to_string(),
+            Expr::Column(name) => Ok(name.clone()),
+            Expr::Wildcard => Ok("*".to_string()),
             Expr::Parameter(name) => {
                 let vt = self
                     .param_types
                     .get(name)
                     .cloned()
                     .unwrap_or_else(|| hint_type.clone());
-                self.record_param(Some(name.clone()), vt)
+                Ok(self.record_param(Some(name.clone()), vt))
             }
             Expr::Literal(lit) => {
                 let vt = literal_value_type(lit);
-                self.record_param(None, vt)
+                Ok(self.record_param(None, vt))
             }
             Expr::Alias { name, expr } => {
-                let inner = self.redact_expr(expr, hint_type);
-                format!("{name} = {inner}")
+                let inner = self.redact_expr(expr, hint_type)?;
+                Ok(format!("{name} = {inner}"))
             }
             Expr::UnaryOp { op, expr } => {
-                let inner = self.redact_expr(expr, &ValueType::Unknown);
-                match op {
+                let inner = self.redact_expr(expr, &ValueType::Unknown)?;
+                Ok(match op {
                     UnaryOp::Not => format!("not ({inner})"),
                     UnaryOp::Neg => format!("-({inner})"),
-                }
+                })
             }
             Expr::BinaryOp { left, op, right } => {
                 self.record_binop_capability(*op);
-                let l = self.redact_expr(left, &ValueType::Unknown);
-                let r = self.redact_expr(right, &ValueType::Unknown);
+                let l = self.redact_expr(left, &ValueType::Unknown)?;
+                let r = self.redact_expr(right, &ValueType::Unknown)?;
                 let op_str = match op {
                     BinOp::Eq => "=",
                     BinOp::Neq => "!=",
@@ -496,23 +568,23 @@ impl ExplainCollector {
                     BinOp::Div => "/",
                     BinOp::Mod => "%",
                 };
-                format!("({l} {op_str} {r})")
+                Ok(format!("({l} {op_str} {r})"))
             }
             Expr::InList {
                 expr,
                 values,
                 negated,
             } => {
-                let lhs = self.redact_expr(expr, &ValueType::Unknown);
-                let items: Vec<String> = values
-                    .iter()
-                    .map(|v| self.redact_expr(v, &ValueType::Unknown))
-                    .collect();
-                format!(
+                let lhs = self.redact_expr(expr, &ValueType::Unknown)?;
+                let mut items = Vec::with_capacity(values.len());
+                for v in values {
+                    items.push(self.redact_expr(v, &ValueType::Unknown)?);
+                }
+                Ok(format!(
                     "({lhs} {}in ({}))",
                     if *negated { "not " } else { "" },
                     items.join(", ")
-                )
+                ))
             }
             Expr::Between {
                 expr,
@@ -520,22 +592,22 @@ impl ExplainCollector {
                 high,
                 negated,
             } => {
-                let lhs = self.redact_expr(expr, &ValueType::Unknown);
-                let lo = self.redact_expr(low, &ValueType::Unknown);
-                let hi = self.redact_expr(high, &ValueType::Unknown);
-                format!(
+                let lhs = self.redact_expr(expr, &ValueType::Unknown)?;
+                let lo = self.redact_expr(low, &ValueType::Unknown)?;
+                let hi = self.redact_expr(high, &ValueType::Unknown)?;
+                Ok(format!(
                     "({lhs} {}between {lo} and {hi})",
                     if *negated { "not " } else { "" }
-                )
+                ))
             }
             Expr::Function { name, args } => {
                 let lower = name.to_ascii_lowercase();
                 self.record_function_capability(&lower);
-                let rendered: Vec<String> = args
-                    .iter()
-                    .map(|a| self.redact_expr(a, &ValueType::Unknown))
-                    .collect();
-                format!("{lower}({})", rendered.join(", "))
+                let mut rendered = Vec::with_capacity(args.len());
+                for a in args {
+                    rendered.push(self.redact_expr(a, &ValueType::Unknown)?);
+                }
+                Ok(format!("{lower}({})", rendered.join(", ")))
             }
         }
     }
@@ -715,5 +787,81 @@ mod tests {
         assert_eq!(plan.parameters[1].name.as_deref(), Some("tok"));
         assert_eq!(plan.parameters[2].logical_type, ValueType::Int);
         assert_eq!(plan.parameters[2].name, None);
+    }
+
+    #[test]
+    fn explain_with_limits_enforces_query_bytes_and_policy_timeout() {
+        let query = r#"from events | where level = "error" | limit 10"#;
+        let limits = CompileLimits {
+            max_query_bytes: 16,
+            ..CompileLimits::default()
+        };
+        let err = explain_query_with_limits(query, &AnalysisOptions::duckdb(), &limits)
+            .expect_err("oversized query must fail explain with LQL005");
+        assert_eq!(err.diagnostics[0].code, "LQL005");
+
+        let mut options = AnalysisOptions::duckdb();
+        options.policy.max_time_ms = Some(0);
+        let err = explain_query(query, &options)
+            .expect_err("zero policy timeout must fail explain with LQL124");
+        assert_eq!(err.diagnostics[0].code, "LQL124");
+    }
+
+    #[test]
+    fn explain_carries_single_budget_through_lex_parse_analyze_and_explain() {
+        let query = r#"from events | where level = "error" and status_code = 500 | extend doubled = duration_ms * 2 | project service, doubled | limit 10"#;
+        let options = AnalysisOptions::duckdb();
+        let limits = CompileLimits::default();
+
+        // Find the smallest step budget that succeeds through lex + parse + analyze,
+        // then verify that explain traversal consumes the same carried budget and
+        // still times out with LQL124 until enough steps remain for ExplainCollector.
+        let mut analyze_pass_steps = None;
+        for steps in 1..2_000 {
+            let budget = CompileBudget::with_step_budget(5, steps);
+            if let Ok((parsed, mut budget)) =
+                crate::parse_with_node_spans_and_budget(query, &limits, budget)
+            {
+                if crate::ir::analyze_with_node_spans_and_budget(
+                    &parsed.pipeline,
+                    &options,
+                    query,
+                    &parsed.token_spans,
+                    &parsed.node_spans,
+                    None,
+                    &mut budget,
+                )
+                .is_ok()
+                {
+                    analyze_pass_steps = Some(steps);
+                    break;
+                }
+            }
+        }
+        let analyze_steps =
+            analyze_pass_steps.expect("query should pass parse + analyze within 2000 steps");
+
+        // With the exact budget that barely passes parse + analyze, full explain must
+        // fail in ExplainCollector with LQL124 using the same carried budget.
+        let err = explain_query_with_parameters_and_budget(
+            query,
+            &options,
+            &Value::Null,
+            &limits,
+            CompileBudget::with_step_budget(5, analyze_steps),
+        )
+        .expect_err("carried budget must expire inside ExplainCollector");
+        assert_eq!(err.diagnostics[0].code, "LQL124");
+
+        // With a generous budget, the same query succeeds.
+        let plan = explain_query_with_parameters_and_budget(
+            query,
+            &options,
+            &Value::Null,
+            &limits,
+            CompileBudget::with_step_budget(5, analyze_steps + 500),
+        )
+        .expect("sufficient budget should succeed");
+        assert_eq!(plan.stages.len(), 5);
     }
 }

@@ -279,3 +279,24 @@ fn wasm_exports_handle_adversarial_inputs_without_trapping() {
         }
     }
 }
+
+#[wasm_bindgen_test]
+fn wasm_complete_enforces_compile_limits() {
+    let oversized = format!(
+        "from events | where message = \"{}\"",
+        "a".repeat(lql::limits::DEFAULT_MAX_QUERY_BYTES + 64)
+    );
+    let err = lql::wasm::complete(
+        &oversized,
+        oversized.len(),
+        Some("duckdb".to_string()),
+        None,
+    )
+    .expect_err("oversized completion query must fail in wasm");
+    let raw = err
+        .as_string()
+        .expect("wasm::complete error should be a JSON diagnostic array string");
+    let diags: Vec<Value> = serde_json::from_str(&raw).expect("valid diagnostic JSON array");
+    assert!(!diags.is_empty());
+    assert_eq!(diags[0].get("code").and_then(Value::as_str), Some("LQL005"));
+}

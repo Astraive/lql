@@ -440,15 +440,25 @@ mod cli {
         );
         let position = position_arg.unwrap_or(input.len());
         let schema = lql::Schema::default_for(target);
-        let result = lql::complete(&input, position, target, &schema);
-        if json_output {
-            let mut value = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
-            value["ok"] = json!(true);
-            println!("{}", value);
-        } else {
-            for item in &result.items {
-                println!("{}", item.label);
+        match lql::complete_with_limits(
+            &input,
+            position,
+            target,
+            &schema,
+            &lql::CompileLimits::default(),
+        ) {
+            Ok(result) => {
+                if json_output {
+                    let mut value = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+                    value["ok"] = json!(true);
+                    println!("{}", value);
+                } else {
+                    for item in &result.items {
+                        println!("{}", item.label);
+                    }
+                }
             }
+            Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
         }
     }
 

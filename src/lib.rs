@@ -450,9 +450,28 @@ pub fn compile_with_options_and_limits(
     options: &CompileOptions,
     limits: &CompileLimits,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let typed = check_with_options_and_limits(input, options, limits)?;
-    let optimized = optimize::optimize(&typed);
-    compiler::render(&optimized, options.target)
+    let effective_limits = limits.with_policy(&options.policy);
+    compile_with_options_and_budget(input, options, &effective_limits, effective_limits.budget())
+}
+
+pub(crate) fn compile_with_options_and_budget(
+    input: &str,
+    options: &CompileOptions,
+    limits: &CompileLimits,
+    budget: CompileBudget,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    let effective_limits = limits.with_policy(&options.policy);
+    let (parsed, mut budget) = parse_with_node_spans_and_budget(input, &effective_limits, budget)
+        .map_err(|error| structured_error(input, error))?;
+    let typed = check_parsed_with_options_and_budget(
+        parsed,
+        input,
+        options,
+        &effective_limits,
+        &mut budget,
+    )?;
+    let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
+    compiler::render_with_budget(&optimized, options.target, &mut budget)
 }
 
 /// Parse and analyze source using structurally retained semantic spans.
@@ -634,24 +653,31 @@ pub fn render_query_with_compile_options_and_limits(
     optimization: OptimizationLevel,
     limits: &CompileLimits,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let typed = check_with_options_and_limits(
+    let options = CompileOptions {
+        target,
+        schema: SchemaSource::from(schema),
+        policy,
+        parameters: parameters.clone(),
+        scope: scope.clone(),
+        language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+        offset: None,
+    };
+    let effective_limits = limits.with_policy(&options.policy);
+    let (parsed, mut budget) =
+        parse_with_node_spans_and_budget(input, &effective_limits, effective_limits.budget())
+            .map_err(|error| structured_error(input, error))?;
+    let typed = check_parsed_with_options_and_budget(
+        parsed,
         input,
-        &CompileOptions {
-            target,
-            schema: SchemaSource::from(schema),
-            policy,
-            parameters: parameters.clone(),
-            scope: scope.clone(),
-            language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
-            offset: None,
-        },
-        limits,
+        &options,
+        &effective_limits,
+        &mut budget,
     )?;
     match optimization {
-        OptimizationLevel::Disabled => compiler::render(&typed, target),
+        OptimizationLevel::Disabled => compiler::render_with_budget(&typed, target, &mut budget),
         OptimizationLevel::Default => {
-            let optimized = optimize::optimize(&typed);
-            compiler::render(&optimized, target)
+            let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
+            compiler::render_with_budget(&optimized, target, &mut budget)
         }
     }
 }
@@ -1212,14 +1238,35 @@ pub fn format(input: &str) -> Result<FormatResult, DiagnosticBundle> {
 }
 
 /// Return deterministically sorted, context-aware completion suggestions at
-/// `position` (UTF-8 byte offset).
+/// `position` (UTF-8 byte offset) under [`CompileLimits::default()`].
 pub fn complete(input: &str, position: usize, target: Target, schema: &Schema) -> CompletionResult {
     complete::complete(input, position, target, schema)
+}
+
+/// Return deterministically sorted, context-aware completion suggestions at
+/// `position` (UTF-8 byte offset) under explicit [`CompileLimits`].
+pub fn complete_with_limits(
+    input: &str,
+    position: usize,
+    target: Target,
+    schema: &Schema,
+    limits: &CompileLimits,
+) -> Result<CompletionResult, DiagnosticBundle> {
+    complete::complete_with_limits(input, position, target, schema, limits)
 }
 
 /// Produce a redacted logical explain plan for a query.
 pub fn explain(input: &str, options: &AnalysisOptions) -> Result<ExplainPlan, DiagnosticBundle> {
     explain::explain_query(input, options)
+}
+
+/// Produce a redacted logical explain plan for a query under explicit [`CompileLimits`].
+pub fn explain_with_limits(
+    input: &str,
+    options: &AnalysisOptions,
+    limits: &CompileLimits,
+) -> Result<ExplainPlan, DiagnosticBundle> {
+    explain::explain_query_with_limits(input, options, limits)
 }
 
 /// Produce a redacted logical explain plan with optional typed parameter declarations.
@@ -1229,6 +1276,17 @@ pub fn explain_with_parameters(
     parameters: &serde_json::Value,
 ) -> Result<ExplainPlan, DiagnosticBundle> {
     explain::explain_query_with_parameters(input, options, parameters)
+}
+
+/// Produce a redacted logical explain plan with optional typed parameter declarations
+/// under explicit [`CompileLimits`].
+pub fn explain_with_parameters_and_limits(
+    input: &str,
+    options: &AnalysisOptions,
+    parameters: &serde_json::Value,
+    limits: &CompileLimits,
+) -> Result<ExplainPlan, DiagnosticBundle> {
+    explain::explain_query_with_parameters_and_limits(input, options, parameters, limits)
 }
 
 /// Return structured metadata for all built-in scalar functions, sorted by name.
@@ -1581,6 +1639,10 @@ pub mod wasm {
         schema_json: Option<String>,
     ) -> Result<String, JsValue> {
         run_json_guarded(AssertUnwindSafe(|| {
+            let limits = super::CompileLimits::default();
+            limits
+                .check_query_bytes(input)
+                .map_err(|error| super::structured_error(input, error))?;
             let target = parse_target_opt(target)?;
             let schema = match schema_json {
                 Some(raw) if !raw.trim().is_empty() => {
@@ -1597,7 +1659,7 @@ pub mod wasm {
                 }
                 _ => super::Schema::default_for(target),
             };
-            Ok(super::complete(input, position, target, &schema))
+            super::complete_with_limits(input, position, target, &schema, &limits)
         }))
     }
 
@@ -2284,5 +2346,56 @@ mod tests {
                 .sql
             );
         }
+    }
+
+    #[test]
+    fn compile_carries_single_budget_through_optimize_and_render() {
+        let query = r#"from events | where level = "error" and status_code = 500 | extend doubled = duration_ms * 2 | extend unused = duration_ms + 1 | project service, doubled | limit 10"#;
+        let options = CompileOptions::duckdb();
+        let limits = CompileLimits::default();
+
+        // Find the minimum step budget that passes lex -> parse -> bind -> analyze.
+        let mut check_pass_steps = None;
+        for steps in 1..2_000 {
+            let budget = CompileBudget::with_step_budget(5, steps);
+            if let Ok((parsed, mut budget)) =
+                parse_with_node_spans_and_budget(query, &limits, budget)
+            {
+                if check_parsed_with_options_and_budget(
+                    parsed,
+                    query,
+                    &options,
+                    &limits,
+                    &mut budget,
+                )
+                .is_ok()
+                {
+                    check_pass_steps = Some(steps);
+                    break;
+                }
+            }
+        }
+        let check_steps = check_pass_steps.expect("query should pass check within 2000 steps");
+
+        // With the exact budget that barely passes check, full compile must time out
+        // in optimize or SQL render with LQL124 using the same carried budget.
+        let err = compile_with_options_and_budget(
+            query,
+            &options,
+            &limits,
+            CompileBudget::with_step_budget(5, check_steps),
+        )
+        .expect_err("carried budget must expire during optimize or SQL render");
+        assert_eq!(err.diagnostics[0].code, "LQL124");
+
+        // With enough steps for optimize + render, compilation succeeds.
+        let compiled = compile_with_options_and_budget(
+            query,
+            &options,
+            &limits,
+            CompileBudget::with_step_budget(5, check_steps + 500),
+        )
+        .expect("sufficient budget should succeed");
+        assert!(compiled.sql.contains("SELECT"));
     }
 }

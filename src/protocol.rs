@@ -428,16 +428,23 @@ fn complete_rpc(id: Value, params: Value) -> RpcResponse {
         Ok(target) => target,
         Err(_) => return failure(id, "invalid_target", "unsupported target", None),
     };
+    let limits = CompileLimits::default();
+    if let Err(error) = limits.check_query_bytes(&params.query) {
+        let bundle = crate::structured_error(&params.query, error);
+        return failure(id, "complete_failed", "LQL completion failed", Some(bundle));
+    }
     let schema = match schema_for_completion(&params.query, &params.schema, target) {
         Ok(schema) => schema,
         Err(error) => return failure(id, "invalid_schema", &error, None),
     };
     let position = params.position.unwrap_or(params.query.len());
-    let result = crate::complete(&params.query, position, target, &schema);
-    success(
-        id,
-        serde_json::to_value(result).unwrap_or_else(|_| json!({"items": []})),
-    )
+    match crate::complete_with_limits(&params.query, position, target, &schema, &limits) {
+        Ok(result) => success(
+            id,
+            serde_json::to_value(result).unwrap_or_else(|_| json!({"items": []})),
+        ),
+        Err(bundle) => failure(id, "complete_failed", "LQL completion failed", Some(bundle)),
+    }
 }
 
 fn explain_rpc(id: Value, params: Value) -> RpcResponse {
@@ -454,7 +461,7 @@ fn explain_rpc(id: Value, params: Value) -> RpcResponse {
         Err(error) => return failure(id, "invalid_policy", &error, None),
     };
     let effective_limits = CompileLimits::default().with_policy(&policy);
-    let (parsed, _budget) = match crate::parse_with_node_spans_and_budget(
+    let (parsed, mut budget) = match crate::parse_with_node_spans_and_budget(
         &params.query,
         &effective_limits,
         effective_limits.budget(),
@@ -476,7 +483,13 @@ fn explain_rpc(id: Value, params: Value) -> RpcResponse {
         language_version: LANGUAGE_VERSION.to_string(),
         offset: None,
     };
-    match crate::explain_with_parameters(&params.query, &options, &params.parameters) {
+    match crate::explain::explain_parsed_with_parameters_and_budget(
+        &parsed,
+        &params.query,
+        &options,
+        &params.parameters,
+        &mut budget,
+    ) {
         Ok(plan) => success(id, json!({ "plan": plan })),
         Err(bundle) => failure(id, "explain_failed", "LQL explain failed", Some(bundle)),
     }
@@ -1282,5 +1295,55 @@ mod tests {
             "zero offset should not emit OFFSET: {sql}"
         );
         assert!(sql.contains("LIMIT "));
+    }
+
+    #[test]
+    fn stdio_complete_rejects_oversized_query_with_complete_failed() {
+        let oversized = format!(
+            "from events | where message = \"{}\"",
+            "a".repeat(crate::limits::DEFAULT_MAX_QUERY_BYTES + 64)
+        );
+        let res = rpc_call(
+            42,
+            "complete",
+            json!({
+                "query": oversized,
+                "target": "duckdb"
+            }),
+        );
+        assert_eq!(res["id"], 42);
+        assert_eq!(res["error"]["code"], "complete_failed");
+        assert_eq!(res["error"]["diagnostics"][0]["code"], "LQL005");
+    }
+
+    #[test]
+    fn stdio_explain_enforces_limits_and_single_pass_schema_resolution() {
+        let oversized = format!(
+            "from events | where message = \"{}\"",
+            "a".repeat(crate::limits::DEFAULT_MAX_QUERY_BYTES + 64)
+        );
+        let res = rpc_call(
+            43,
+            "explain",
+            json!({
+                "query": oversized,
+                "target": "duckdb"
+            }),
+        );
+        assert_eq!(res["id"], 43);
+        assert_eq!(res["error"]["code"], "explain_failed");
+        assert_eq!(res["error"]["diagnostics"][0]["code"], "LQL005");
+
+        let ok = rpc_call(
+            44,
+            "explain",
+            json!({
+                "query": "from events | where level = \"error\" | limit 5",
+                "target": "duckdb",
+                "policy": {"max_time_ms": 5000}
+            }),
+        );
+        assert!(ok["error"].is_null(), "explain should succeed: {ok}");
+        assert_eq!(ok["result"]["plan"]["stages"].as_array().unwrap().len(), 3);
     }
 }

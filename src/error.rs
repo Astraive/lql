@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use thiserror::Error;
 
+/// Default maximum byte length of a rendered source snippet in [`Diagnostic::render`].
+pub const DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES: usize = 160;
+
 /// A UTF-8 byte-offset span into the original query source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
@@ -175,6 +178,10 @@ pub enum DiagnosticCode {
     UnterminatedString,
     #[serde(rename = "LQL0006")]
     InvalidNumber,
+    #[serde(rename = "LQL0007", alias = "LQL005")]
+    InputTooLarge,
+    #[serde(rename = "LQL0008", alias = "LQL006")]
+    TokenLimitExceeded,
     #[serde(rename = "LQL1000", alias = "LQL100")]
     MissingSource,
     #[serde(rename = "LQL1001", alias = "LQL101")]
@@ -211,6 +218,8 @@ pub enum DiagnosticCode {
     WildcardDisallowed,
     #[serde(rename = "LQL1204")]
     ComplexityLimitExceeded,
+    #[serde(rename = "LQL1205", alias = "LQL124")]
+    CompileTimeout,
     #[serde(rename = "LQL2000", alias = "LQL200")]
     CompileError,
     #[serde(rename = "LQL2001", alias = "LQL201")]
@@ -221,6 +230,8 @@ pub enum DiagnosticCode {
     MissingRawSchemaExpression,
     #[serde(rename = "LQL2004")]
     InvalidBindIndex,
+    #[serde(rename = "LQL9000", alias = "LQL900")]
+    InternalError,
 }
 
 impl DiagnosticCode {
@@ -232,6 +243,8 @@ impl DiagnosticCode {
             Self::RecursionLimitExceeded => "LQL0004",
             Self::UnterminatedString => "LQL0005",
             Self::InvalidNumber => "LQL0006",
+            Self::InputTooLarge => "LQL0007",
+            Self::TokenLimitExceeded => "LQL0008",
             Self::MissingSource => "LQL1000",
             Self::UnknownFunction => "LQL1001",
             Self::UnknownField => "LQL1002",
@@ -250,11 +263,13 @@ impl DiagnosticCode {
             Self::ParameterLimitExceeded => "LQL1202",
             Self::WildcardDisallowed => "LQL1203",
             Self::ComplexityLimitExceeded => "LQL1204",
+            Self::CompileTimeout => "LQL1205",
             Self::CompileError => "LQL2000",
             Self::MissingAggregateArgument => "LQL2001",
             Self::UnsupportedFunction => "LQL2002",
             Self::MissingRawSchemaExpression => "LQL2003",
             Self::InvalidBindIndex => "LQL2004",
+            Self::InternalError => "LQL9000",
         }
     }
 
@@ -268,6 +283,8 @@ impl DiagnosticCode {
             Self::RecursionLimitExceeded => "LQL004",
             Self::UnterminatedString => "LQL002",
             Self::InvalidNumber => "LQL001",
+            Self::InputTooLarge => "LQL005",
+            Self::TokenLimitExceeded => "LQL006",
             Self::MissingSource => "LQL100",
             Self::UnknownFunction => "LQL101",
             Self::UnknownField => "LQL102",
@@ -286,11 +303,13 @@ impl DiagnosticCode {
             Self::ParameterLimitExceeded => "LQL122",
             Self::WildcardDisallowed => "LQL123",
             Self::ComplexityLimitExceeded => "LQL103",
+            Self::CompileTimeout => "LQL124",
             Self::CompileError => "LQL200",
             Self::MissingAggregateArgument => "LQL201",
             Self::UnsupportedFunction => "LQL101",
             Self::MissingRawSchemaExpression => "LQL200",
             Self::InvalidBindIndex => "LQL200",
+            Self::InternalError => "LQL900",
         }
     }
 
@@ -326,6 +345,8 @@ impl FromStr for DiagnosticCode {
             "LQL0004" | "LQL004" => Ok(Self::RecursionLimitExceeded),
             "LQL0005" => Ok(Self::UnterminatedString),
             "LQL0006" => Ok(Self::InvalidNumber),
+            "LQL0007" | "LQL005" => Ok(Self::InputTooLarge),
+            "LQL0008" | "LQL006" => Ok(Self::TokenLimitExceeded),
             "LQL1000" | "LQL100" => Ok(Self::MissingSource),
             "LQL1001" | "LQL101" => Ok(Self::UnknownFunction),
             "LQL1002" | "LQL102" => Ok(Self::UnknownField),
@@ -344,11 +365,13 @@ impl FromStr for DiagnosticCode {
             "LQL1202" | "LQL122" => Ok(Self::ParameterLimitExceeded),
             "LQL1203" | "LQL123" => Ok(Self::WildcardDisallowed),
             "LQL1204" => Ok(Self::ComplexityLimitExceeded),
+            "LQL1205" | "LQL124" => Ok(Self::CompileTimeout),
             "LQL2000" | "LQL200" => Ok(Self::CompileError),
             "LQL2001" | "LQL201" => Ok(Self::MissingAggregateArgument),
             "LQL2002" => Ok(Self::UnsupportedFunction),
             "LQL2003" => Ok(Self::MissingRawSchemaExpression),
             "LQL2004" => Ok(Self::InvalidBindIndex),
+            "LQL9000" | "LQL900" => Ok(Self::InternalError),
             _ => Err(format!("unknown diagnostic code '{s}'")),
         }
     }
@@ -530,10 +553,61 @@ impl Diagnostic {
     }
 
     pub fn render(&self, source: &str) -> String {
-        self.render_with_code_version(source, DiagnosticCodeVersion::V2)
+        self.render_with_code_version_and_max_snippet(
+            source,
+            DiagnosticCodeVersion::V2,
+            DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES,
+        )
     }
 
     pub fn render_with_code_version(&self, source: &str, version: DiagnosticCodeVersion) -> String {
+        self.render_with_code_version_and_max_snippet(
+            source,
+            version,
+            DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES,
+        )
+    }
+
+    /// Render this diagnostic using the snippet length cap from [`crate::limits::CompileLimits`].
+    pub fn render_with_limits(
+        &self,
+        source: &str,
+        limits: &crate::limits::CompileLimits,
+    ) -> String {
+        self.render_with_code_version_and_max_snippet(
+            source,
+            DiagnosticCodeVersion::V2,
+            limits.max_diagnostic_snippet_bytes,
+        )
+    }
+
+    pub fn render_with_code_version_and_limits(
+        &self,
+        source: &str,
+        version: DiagnosticCodeVersion,
+        limits: &crate::limits::CompileLimits,
+    ) -> String {
+        self.render_with_code_version_and_max_snippet(
+            source,
+            version,
+            limits.max_diagnostic_snippet_bytes,
+        )
+    }
+
+    pub fn render_with_max_snippet(&self, source: &str, max_snippet_bytes: usize) -> String {
+        self.render_with_code_version_and_max_snippet(
+            source,
+            DiagnosticCodeVersion::V2,
+            max_snippet_bytes,
+        )
+    }
+
+    pub fn render_with_code_version_and_max_snippet(
+        &self,
+        source: &str,
+        version: DiagnosticCodeVersion,
+        max_snippet_bytes: usize,
+    ) -> String {
         let index = LineIndex::new(source);
         let mut out = format!(
             "{}[{}]: {}",
@@ -567,12 +641,12 @@ impl Diagnostic {
         if primary.is_some() || !self.labels.is_empty() {
             out.push_str(&format!("\n{:>gutter$} |", ""));
             if let Some(span) = primary {
-                render_span_lines(&mut out, &index, span, None, gutter);
+                render_span_lines(&mut out, &index, span, None, gutter, max_snippet_bytes);
             }
             for label in &self.labels {
                 let clamped = label.span.clamp_to(source);
                 let msg = (!label.message.is_empty()).then_some(label.message.as_str());
-                render_span_lines(&mut out, &index, clamped, msg, gutter);
+                render_span_lines(&mut out, &index, clamped, msg, gutter, max_snippet_bytes);
             }
         }
 
@@ -593,6 +667,7 @@ fn render_span_lines(
     span: Span,
     label_message: Option<&str>,
     gutter: usize,
+    max_snippet_bytes: usize,
 ) {
     let (start_line, start_col) = index.line_column(span.start);
     let (end_line, end_col) = index.line_column(span.end);
@@ -600,9 +675,8 @@ fn render_span_lines(
     for line_num in start_line..=end_line {
         let line_text = index.line_text(line_num).unwrap_or("");
         let line_char_len = line_text.chars().count();
-        out.push_str(&format!("\n{:>gutter$} | {}", line_num, line_text));
 
-        let (caret_start_col, caret_len) = if start_line == end_line {
+        let (raw_caret_start_col, raw_caret_len) = if start_line == end_line {
             let len = end_col.saturating_sub(start_col).max(1);
             (start_col, len)
         } else if line_num == start_line {
@@ -616,6 +690,41 @@ fn render_span_lines(
         } else {
             (1, line_char_len.max(1))
         };
+
+        let (displayed_line, caret_start_col, caret_len) = if line_text.len() > max_snippet_bytes {
+            let line_start_byte = index.line_span(line_num).map_or(0, |s| s.start);
+            let mut window_start = if line_num == start_line {
+                span.start
+                    .saturating_sub(line_start_byte)
+                    .min(line_text.len())
+            } else {
+                0
+            };
+            while window_start > 0 && !line_text.is_char_boundary(window_start) {
+                window_start -= 1;
+            }
+            let tail = &line_text[window_start..];
+            let mut end = max_snippet_bytes.min(tail.len());
+            while end > 0 && !tail.is_char_boundary(end) {
+                end -= 1;
+            }
+            let snippet = &tail[..end];
+            let prefix = if window_start > 0 { "..." } else { "" };
+            let suffix = if window_start + end < line_text.len() {
+                "..."
+            } else {
+                ""
+            };
+            let displayed = format!("{prefix}{snippet}{suffix}");
+            let shown_chars = snippet.chars().count().max(1);
+            let start = prefix.len() + 1;
+            let len = raw_caret_len.min(shown_chars).max(1);
+            (displayed, start, len)
+        } else {
+            (line_text.to_string(), raw_caret_start_col, raw_caret_len)
+        };
+
+        out.push_str(&format!("\n{:>gutter$} | {}", line_num, displayed_line));
 
         let padding = " ".repeat(caret_start_col.saturating_sub(1));
         let carets = "^".repeat(caret_len);
@@ -668,12 +777,60 @@ impl DiagnosticBundle {
             .collect()
     }
     pub fn render(&self, source: &str) -> String {
-        self.render_with_code_version(source, DiagnosticCodeVersion::V2)
+        self.render_with_code_version_and_max_snippet(
+            source,
+            DiagnosticCodeVersion::V2,
+            DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES,
+        )
     }
     pub fn render_with_code_version(&self, source: &str, version: DiagnosticCodeVersion) -> String {
+        self.render_with_code_version_and_max_snippet(
+            source,
+            version,
+            DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES,
+        )
+    }
+    /// Render all diagnostics in this bundle using the snippet length cap from
+    /// [`crate::limits::CompileLimits`].
+    pub fn render_with_limits(
+        &self,
+        source: &str,
+        limits: &crate::limits::CompileLimits,
+    ) -> String {
+        self.render_with_code_version_and_max_snippet(
+            source,
+            DiagnosticCodeVersion::V2,
+            limits.max_diagnostic_snippet_bytes,
+        )
+    }
+    pub fn render_with_code_version_and_limits(
+        &self,
+        source: &str,
+        version: DiagnosticCodeVersion,
+        limits: &crate::limits::CompileLimits,
+    ) -> String {
+        self.render_with_code_version_and_max_snippet(
+            source,
+            version,
+            limits.max_diagnostic_snippet_bytes,
+        )
+    }
+    pub fn render_with_max_snippet(&self, source: &str, max_snippet_bytes: usize) -> String {
+        self.render_with_code_version_and_max_snippet(
+            source,
+            DiagnosticCodeVersion::V2,
+            max_snippet_bytes,
+        )
+    }
+    pub fn render_with_code_version_and_max_snippet(
+        &self,
+        source: &str,
+        version: DiagnosticCodeVersion,
+        max_snippet_bytes: usize,
+    ) -> String {
         self.diagnostics
             .iter()
-            .map(|d| d.render_with_code_version(source, version))
+            .map(|d| d.render_with_code_version_and_max_snippet(source, version, max_snippet_bytes))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -715,6 +872,12 @@ pub enum LqlError {
     },
     #[error("expression nesting depth exceeds the configured limit of {max_depth}")]
     RecursionLimitExceeded { max_depth: usize },
+    #[error("query size of {bytes} bytes exceeds the configured limit of {max_bytes} bytes")]
+    InputTooLarge { bytes: usize, max_bytes: usize },
+    #[error("token count exceeds the configured limit of {max_tokens}")]
+    TokenLimitExceeded { max_tokens: usize },
+    #[error("query compilation exceeded time limit of {max_time_ms}ms")]
+    CompileTimeout { max_time_ms: u64 },
     #[error("unknown function '{name}'")]
     UnknownFunction { name: String, span: Span },
     #[error("unknown field '{name}'")]
@@ -738,6 +901,9 @@ impl LqlError {
             Self::UnclosedString { .. } => DiagnosticCode::UnterminatedString,
             Self::UnexpectedToken { .. } => DiagnosticCode::UnexpectedToken,
             Self::RecursionLimitExceeded { .. } => DiagnosticCode::RecursionLimitExceeded,
+            Self::InputTooLarge { .. } => DiagnosticCode::InputTooLarge,
+            Self::TokenLimitExceeded { .. } => DiagnosticCode::TokenLimitExceeded,
+            Self::CompileTimeout { .. } => DiagnosticCode::CompileTimeout,
             Self::UnknownFunction { .. } => DiagnosticCode::UnknownFunction,
             Self::UnknownField { .. } => DiagnosticCode::UnknownField,
             Self::TypeMismatch { .. } => DiagnosticCode::TypeMismatch,
@@ -753,7 +919,10 @@ impl LqlError {
                 Some(Span::new(*pos, pos.saturating_add(char.len_utf8())))
             }
             Self::UnexpectedEof { span } | Self::Compile { span, .. } => *span,
-            Self::RecursionLimitExceeded { .. } => None,
+            Self::RecursionLimitExceeded { .. }
+            | Self::InputTooLarge { .. }
+            | Self::TokenLimitExceeded { .. }
+            | Self::CompileTimeout { .. } => None,
             Self::InvalidNumber { span, .. }
             | Self::UnclosedString { span }
             | Self::UnexpectedToken { span, .. }
@@ -903,6 +1072,8 @@ mod tests {
             (DiagnosticCode::RecursionLimitExceeded, "LQL0004"),
             (DiagnosticCode::UnterminatedString, "LQL0005"),
             (DiagnosticCode::InvalidNumber, "LQL0006"),
+            (DiagnosticCode::InputTooLarge, "LQL0007"),
+            (DiagnosticCode::TokenLimitExceeded, "LQL0008"),
             (DiagnosticCode::MissingSource, "LQL1000"),
             (DiagnosticCode::UnknownFunction, "LQL1001"),
             (DiagnosticCode::UnknownField, "LQL1002"),
@@ -912,8 +1083,10 @@ mod tests {
             (DiagnosticCode::DisallowedSource, "LQL1100"),
             (DiagnosticCode::SensitiveField, "LQL1200"),
             (DiagnosticCode::ComplexityLimitExceeded, "LQL1204"),
+            (DiagnosticCode::CompileTimeout, "LQL1205"),
             (DiagnosticCode::CompileError, "LQL2000"),
             (DiagnosticCode::MissingAggregateArgument, "LQL2001"),
+            (DiagnosticCode::InternalError, "LQL9000"),
         ];
         for (code, expected) in codes {
             assert_eq!(code.as_str(), expected);
@@ -925,6 +1098,53 @@ mod tests {
             assert_eq!(round_trip, code);
             assert_eq!(expected.parse::<DiagnosticCode>().unwrap(), code);
         }
+    }
+
+    #[test]
+    fn diagnostic_render_truncates_oversized_snippets_safely() {
+        let long_ascii = "a".repeat(DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES * 3);
+        let diag = Diagnostic::error(
+            DiagnosticCode::UnknownField,
+            "oversized token",
+            Some(Span::new(0, long_ascii.len())),
+        );
+        let rendered = diag.render(&long_ascii);
+        assert!(rendered.contains("..."));
+        assert!(rendered.len() < long_ascii.len());
+
+        // Multi-byte UTF-8 snippet truncation must never panic and must stay on a char boundary.
+        let multibyte = "é日💡".repeat(40);
+        let diag = Diagnostic::error(
+            DiagnosticCode::UnknownField,
+            "multibyte token",
+            Some(Span::new(0, multibyte.len())),
+        );
+        for cap in [0, 1, 2, 3, 4, 5, 10, 17] {
+            let rendered = diag.render_with_max_snippet(&multibyte, cap);
+            assert!(rendered.contains("..."));
+        }
+
+        // Short snippets are rendered verbatim without ellipsis.
+        let short = "from events";
+        let diag = Diagnostic::error(
+            DiagnosticCode::UnknownField,
+            "short",
+            Some(Span::new(5, 11)),
+        );
+        let rendered = diag.render(short);
+        assert!(rendered.contains("events"));
+        assert!(!rendered.contains("..."));
+
+        // CompileLimits::max_diagnostic_snippet_bytes governs render_with_limits.
+        let tight_limits = crate::limits::CompileLimits {
+            max_diagnostic_snippet_bytes: 3,
+            ..crate::limits::CompileLimits::default()
+        };
+        let rendered_diag = diag.render_with_limits(short, &tight_limits);
+        assert!(rendered_diag.contains("eve..."));
+        let bundle = DiagnosticBundle::one(diag);
+        let rendered_bundle = bundle.render_with_limits(short, &tight_limits);
+        assert_eq!(rendered_bundle, rendered_diag);
     }
 
     #[test]

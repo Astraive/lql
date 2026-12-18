@@ -510,6 +510,70 @@ fn check_json_returns_multiple_enriched_diagnostics_with_four_digit_codes() {
 }
 
 #[test]
+fn cli_offline_and_query_reject_oversized_stdin() {
+    let oversized = "a".repeat(lql::CompileLimits::default().max_query_bytes + 64);
+
+    // `lql compile --json` reading stdin
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["compile", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let _ = stdin.write_all(oversized.as_bytes());
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("exceeds maximum size"));
+
+    // `lql query --dsn ...` reading stdin
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["query", "--dsn", "loza://127.0.0.1:1/events"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let _ = stdin.write_all(oversized.as_bytes());
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exceeds maximum size"), "{stderr}");
+}
+
+#[test]
+fn cli_shell_rejects_oversized_stdin_line_and_keeps_running() {
+    let oversized = "x".repeat(lql::CompileLimits::default().max_query_bytes + 64);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["shell", "loza://127.0.0.1:1/events"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let _ = writeln!(stdin, "{oversized}");
+        let _ = writeln!(stdin, "\\q");
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exceeds maximum size"), "{stderr}");
+}
+
+#[test]
 fn cli_format_and_check_mode_work_in_text_and_json() {
     let unformatted = "FROM events | WHERE level = 'error' | TAKE 5";
     let expected = "from events\n| where level = \"error\"\n| limit 5";
@@ -946,4 +1010,27 @@ fn query_rejects_invalid_limit_flags() {
     let body: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
     assert_eq!(body["ok"], false);
     assert!(body["error"].as_str().unwrap().contains("--limit"));
+}
+
+#[test]
+fn cli_complete_rejects_oversized_stdin() {
+    let oversized = format!(
+        "from events | where message = \"{}\"",
+        "a".repeat(lql::limits::DEFAULT_MAX_QUERY_BYTES + 64)
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .args(["complete", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("LQL CLI should start");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(oversized.as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
 }

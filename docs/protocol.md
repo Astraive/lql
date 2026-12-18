@@ -152,7 +152,7 @@ Same parameters as `compile`: `query`, `target`, `parameters`, `scope`, `schema`
 
 ### `complete`
 
-Returns context-aware completion items for a query and cursor UTF-8 byte offset, delegating to `lql::complete`.
+Returns context-aware completion items for a query and cursor UTF-8 byte offset, delegating to `lql::complete_with_limits` under `CompileLimits::default()`.
 
 **Parameters (`CompleteParams`):**
 
@@ -161,7 +161,7 @@ Returns context-aware completion items for a query and cursor UTF-8 byte offset,
 - `target` (`string`, optional, default `"duckdb"`)
 - `schema` (`object | null`, optional, default `Schema::default_for(target)`)
 
-**Result:** Serialized `CompletionResult` (`{ "items": [ ... ] }`).
+**Result:** Serialized `CompletionResult` (`{ "items": [ ... ] }`), or `complete_failed` with `diagnostics` when shared compile limits are exceeded.
 
 ### `format`
 
@@ -198,7 +198,8 @@ Parses an LQL query and returns its serializable `Pipeline` AST via `lql::ast`.
 | Code | Meaning |
 | --- | --- |
 | `line_too_long` | Request line exceeded `MAX_LINE_BYTES` (8 MiB) |
-| `invalid_request` | Request line was not valid `RpcRequest` JSON |
+| `invalid_utf8` | Request line was not valid UTF-8 |
+| `invalid_request` | Request line was not valid `RpcRequest` JSON or `request.id` exceeded `MAX_ID_BYTES` (1024 bytes) |
 | `version_mismatch` | `protocol_version != 1` or `language_version != "0.1"` |
 | `method_not_found` | Unknown RPC `method` |
 | `invalid_params` | `params` failed deserialization for the requested method |
@@ -207,13 +208,14 @@ Parses an LQL query and returns its serializable `Pipeline` AST via `lql::ast`.
 | `invalid_schema` | `schema` document failed `v1` validation |
 | `compile_failed` | Parse, analysis, policy, or render failure (`diagnostics` populated) |
 | `check_failed` | Parse or analysis failure (`diagnostics` populated) |
+| `complete_failed` | Completion limit or timeout failure (`diagnostics` populated) |
 | `format_failed` | Parse failure during canonical formatting (`diagnostics` populated) |
 | `explain_failed` | Parse, analysis, or policy failure during explain (`diagnostics` populated) |
 | `ast_failed` | Parse failure during AST generation (`diagnostics` populated) |
 
 ## 4. WASM Exports
 
-When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), with `compile`, `check`, `compile_to_*`, `validate`, and `known_fields` serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`). All WASM exports emit backward-compatible `v1` (`LQLxxx`) `code` values by default alongside `canonical_code` (`LQLxxxx`) and `legacy_code` (`LQLxxx`); pass `{ diagnostic_codes: "v2" }` in `options` to `compile` or `check` to opt into 4-digit `LQLxxxx` `code` values:
+When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), with `compile`, `check`, `compile_to_*`, `validate`, and `known_fields` serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`). All WASM exports emit backward-compatible `v1` (`LQLxxx`) `code` values by default alongside `canonical_code` (`LQLxxxx`) and `legacy_code` (`LQLxxx`); pass `{ diagnostic_codes: "v2" }` in `options` to `compile` or `check` to opt into 4-digit `LQLxxxx` `code` values. All exported entry points enforce `CompileLimits` (including deterministic step-budget timeouts for `max_time_ms` on `wasm32`) and wrap execution in the shared `wasm_adapter::run_guarded_result` (`std::panic::catch_unwind` -> `LQL900` / `LQL9000`) boundary (note: under Rust's default `wasm32-unknown-unknown` `panic = "abort"`, an actual Rust panic traps in WebAssembly; `LQL900` recovery applies whenever compiled with unwind support):
 
 | Export | Signature | Success Return | Error Return (`JsValue`) |
 | --- | --- | --- | --- |

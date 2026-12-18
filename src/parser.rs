@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::error::{Diagnostic, DiagnosticCode, LqlError, Span};
 use crate::lexer::{SpannedToken, Token};
+use crate::limits::CompileBudget;
 
 /// Result of recovery parsing, containing all valid parsed stages alongside any diagnostics.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +35,8 @@ pub struct Parser {
     depth: usize,
     /// Maximum allowed expression nesting depth.
     max_depth: usize,
+    /// Cooperative compilation timeout budget.
+    budget: CompileBudget,
     /// Maximum allowed pipeline stages.
     max_stages: usize,
 }
@@ -60,6 +63,7 @@ impl Parser {
             pos: 0,
             depth: 0,
             max_depth,
+            budget: CompileBudget::unlimited(),
             max_stages: DEFAULT_MAX_STAGES,
         }
     }
@@ -69,6 +73,16 @@ impl Parser {
     pub fn with_source_len(mut self, source_len: usize) -> Self {
         self.source_len = Some(source_len);
         self
+    }
+
+    pub(crate) fn with_max_depth_and_budget(
+        tokens: Vec<Token>,
+        max_depth: usize,
+        budget: CompileBudget,
+    ) -> Self {
+        let mut parser = Self::with_max_depth(tokens, max_depth);
+        parser.budget = budget;
+        parser
     }
 
     /// Override the maximum number of pipeline stages allowed by this parser.
@@ -90,13 +104,25 @@ impl Parser {
 
     /// Create a spanned-token parser with a configurable nesting budget.
     pub fn from_spanned_tokens_with_max_depth(tokens: Vec<SpannedToken>, max_depth: usize) -> Self {
+        Self::from_spanned_tokens_with_budget(tokens, max_depth, CompileBudget::unlimited())
+    }
+
+    pub(crate) fn from_spanned_tokens_with_budget(
+        tokens: Vec<SpannedToken>,
+        max_depth: usize,
+        budget: CompileBudget,
+    ) -> Self {
         let (tokens, spans): (Vec<_>, Vec<_>) = tokens
             .into_iter()
             .map(|token| (token.token, token.span))
             .unzip();
-        let mut parser = Self::with_max_depth(tokens, max_depth);
+        let mut parser = Self::with_max_depth_and_budget(tokens, max_depth, budget);
         parser.token_spans = Some(spans);
         parser
+    }
+
+    pub(crate) fn into_budget(self) -> CompileBudget {
+        self.budget
     }
 
     /// Parse and retain the original token byte ranges alongside the AST.
@@ -304,6 +330,7 @@ impl Parser {
         statements.push(statement);
 
         while self.pos < self.tokens.len() {
+            self.budget.check()?;
             self.expect_token(&Token::Pipe)?;
             if statements.len() >= self.max_stages {
                 return Err(LqlError::RecursionLimitExceeded {
@@ -579,6 +606,7 @@ impl Parser {
         let mut aggs = Vec::new();
         aggs.push(self.parse_agg()?);
         while self.check(&Token::Comma) {
+            self.budget.check()?;
             self.advance();
             aggs.push(self.parse_agg()?);
         }
@@ -764,6 +792,7 @@ impl Parser {
         let mut exprs = Vec::new();
         exprs.push(self.parse_expr()?);
         while self.check(&Token::Comma) {
+            self.budget.check()?;
             self.advance();
             exprs.push(self.parse_expr()?);
         }
@@ -773,6 +802,7 @@ impl Parser {
     fn parse_project_list(&mut self) -> Result<Vec<Expr>, LqlError> {
         let mut exprs = Vec::new();
         loop {
+            self.budget.check()?;
             let alias = match (self.current().cloned(), self.tokens.get(self.pos + 1)) {
                 (Some(Token::Ident(name)), Some(Token::Eq)) => Some((name, self.pos)),
                 _ => None,
@@ -1077,6 +1107,7 @@ impl Parser {
     /// binary operator loops. Exceeding the budget returns a diagnostic instead
     /// of recursing or building unbounded `Box<Expr>` spines.
     fn parse_primary(&mut self) -> Result<Expr, LqlError> {
+        self.budget.check()?;
         self.with_depth(Self::parse_primary_inner)
     }
 

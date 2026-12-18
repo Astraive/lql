@@ -95,6 +95,81 @@ mod cli {
         }
     }
 
+    fn max_cli_input_bytes() -> usize {
+        lql::CompileLimits::default().max_query_bytes
+    }
+
+    /// Read at most `max_bytes` from `reader` using `Read::take`, rejecting
+    /// oversized inputs without unbounded heap growth.
+    fn read_bounded_stdin<R: Read>(reader: R, max_bytes: usize) -> Result<String, String> {
+        let mut buf = Vec::new();
+        let cap = (max_bytes as u64).saturating_add(1);
+        reader
+            .take(cap)
+            .read_to_end(&mut buf)
+            .map_err(|err| format!("failed to read stdin: {err}"))?;
+        if buf.len() > max_bytes {
+            return Err(format!(
+                "stdin input exceeds maximum size of {max_bytes} bytes"
+            ));
+        }
+        String::from_utf8(buf).map_err(|_| "stdin input is not valid UTF-8".to_string())
+    }
+
+    enum ShellLine {
+        Eof,
+        Line(String),
+        TooLong,
+        InvalidUtf8,
+    }
+
+    fn read_shell_line_bounded<R: BufRead>(
+        reader: &mut R,
+        max_bytes: usize,
+    ) -> io::Result<ShellLine> {
+        let mut buf = Vec::new();
+        let mut too_long = false;
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                return if too_long {
+                    Ok(ShellLine::TooLong)
+                } else if buf.is_empty() {
+                    Ok(ShellLine::Eof)
+                } else {
+                    match String::from_utf8(buf) {
+                        Ok(line) => Ok(ShellLine::Line(line)),
+                        Err(_) => Ok(ShellLine::InvalidUtf8),
+                    }
+                };
+            }
+            if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
+                let (chunk, _) = available.split_at(pos);
+                if !too_long && buf.len() + chunk.len() <= max_bytes {
+                    buf.extend_from_slice(chunk);
+                    reader.consume(pos + 1);
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                    return match String::from_utf8(buf) {
+                        Ok(line) => Ok(ShellLine::Line(line)),
+                        Err(_) => Ok(ShellLine::InvalidUtf8),
+                    };
+                }
+                reader.consume(pos + 1);
+                return Ok(ShellLine::TooLong);
+            }
+            let len = available.len();
+            if !too_long && buf.len() + len <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                too_long = true;
+                buf.clear();
+            }
+            reader.consume(len);
+        }
+    }
+
     fn collect_positional_query(
         command_args: &[String],
         value_flags: &[&str],
@@ -122,11 +197,8 @@ mod cli {
             i += 1;
         }
         let mut input = if query_parts.is_empty() {
-            let mut buf = String::new();
-            if let Err(err) = io::stdin().read_to_string(&mut buf) {
-                emit_message_error(json_output, &format!("failed to read stdin: {}", err));
-            }
-            buf
+            read_bounded_stdin(io::stdin(), max_cli_input_bytes())
+                .unwrap_or_else(|err| emit_message_error(json_output, &err))
         } else {
             query_parts.join(" ")
         };
@@ -148,11 +220,8 @@ mod cli {
         let (options, query_args) = parse_offline_args(command_args, default_target)
             .unwrap_or_else(|error| emit_message_error(json_output, &error));
         let mut input = if query_args.is_empty() {
-            let mut buf = String::new();
-            if let Err(err) = io::stdin().read_to_string(&mut buf) {
-                emit_message_error(json_output, &format!("failed to read stdin: {}", err));
-            }
-            buf
+            read_bounded_stdin(io::stdin(), max_cli_input_bytes())
+                .unwrap_or_else(|err| emit_message_error(json_output, &err))
         } else {
             query_args.join(" ")
         };
@@ -371,15 +440,25 @@ mod cli {
         );
         let position = position_arg.unwrap_or(input.len());
         let schema = lql::Schema::default_for(target);
-        let result = lql::complete(&input, position, target, &schema);
-        if json_output {
-            let mut value = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
-            value["ok"] = json!(true);
-            println!("{}", value);
-        } else {
-            for item in &result.items {
-                println!("{}", item.label);
+        match lql::complete_with_limits(
+            &input,
+            position,
+            target,
+            &schema,
+            &lql::CompileLimits::default(),
+        ) {
+            Ok(result) => {
+                if json_output {
+                    let mut value = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+                    value["ok"] = json!(true);
+                    println!("{}", value);
+                } else {
+                    for item in &result.items {
+                        println!("{}", item.label);
+                    }
+                }
             }
+            Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
         }
     }
 
@@ -519,13 +598,21 @@ mod cli {
     }
 
     fn query_source(args: &[String]) -> Result<String, String> {
+        query_source_from_reader(args, io::stdin(), max_cli_input_bytes())
+    }
+
+    fn query_source_from_reader<R: Read>(
+        args: &[String],
+        reader: R,
+        max_bytes: usize,
+    ) -> Result<String, String> {
         if let Some(value) = flag_value(args, "--query") {
+            if value.len() > max_bytes {
+                return Err(format!("query exceeds maximum size of {max_bytes} bytes"));
+            }
             return Ok(value);
         }
-        let mut source = String::new();
-        io::stdin()
-            .read_to_string(&mut source)
-            .map_err(|_| "failed to read query from stdin".to_string())?;
+        let source = read_bounded_stdin(reader, max_bytes)?;
         let source = source.trim().to_string();
         if source.is_empty() {
             Err("query source is required".into())
@@ -607,15 +694,28 @@ mod cli {
         let mut client = Client::new(config.clone())
             .unwrap_or_else(|error| emit_message_error(false, &error.to_string()));
         let mut timing = false;
+        let max_bytes = max_cli_input_bytes();
         let stdin = io::stdin();
-        let mut lines = stdin.lock().lines();
+        let mut reader = stdin.lock();
         let mut format = "table".to_string();
         let mut pending = String::new();
         loop {
             print!("lql> ");
             let _ = io::stdout().flush();
-            let Some(Ok(line)) = lines.next() else {
-                break;
+            let line = match read_shell_line_bounded(&mut reader, max_bytes) {
+                Ok(ShellLine::Eof) => break,
+                Ok(ShellLine::TooLong) => {
+                    pending.clear();
+                    eprintln!("error: query exceeds maximum size of {} bytes", max_bytes);
+                    continue;
+                }
+                Ok(ShellLine::InvalidUtf8) => {
+                    pending.clear();
+                    eprintln!("error: input line is not valid UTF-8");
+                    continue;
+                }
+                Ok(ShellLine::Line(line)) => line,
+                Err(_) => break,
             };
             let command = line.trim();
             if is_quit_command(command) {
@@ -679,6 +779,11 @@ mod cli {
                     }
                     _ => eprintln!("unknown shell command"),
                 }
+                continue;
+            }
+            if pending.len().saturating_add(line.len()).saturating_add(1) > max_bytes {
+                pending.clear();
+                eprintln!("error: query exceeds maximum size of {} bytes", max_bytes);
                 continue;
             }
             pending.push_str(&line);
@@ -876,7 +981,10 @@ mod cli {
             .map(serde_json::from_value)
             .collect::<Result<_, _>>()
             .ok()?;
-        Some(lql::DiagnosticBundle::new(parsed).render(source))
+        Some(
+            lql::DiagnosticBundle::new(parsed)
+                .render_with_limits(source, &lql::CompileLimits::default()),
+        )
     }
 
     fn render_query_error(error: &lql_client::QueryError, source: &str) -> Option<String> {
@@ -912,7 +1020,10 @@ mod cli {
                 json!({"ok": false, "diagnostics": bundle.diagnostics})
             );
         } else {
-            eprintln!("{}", bundle.render(source));
+            eprintln!(
+                "{}",
+                bundle.render_with_limits(source, &lql::CompileLimits::default())
+            );
         }
         std::process::exit(1);
     }
@@ -1155,6 +1266,58 @@ mod cli {
             for command in ["\\help", "\\timing", "\\connect dsn", "select 1;"] {
                 assert!(!is_quit_command(command), "{command} should not quit");
             }
+        }
+
+        #[test]
+        fn bounded_stdin_rejects_oversized_and_invalid_utf8_payloads() {
+            let exact = "a".repeat(16);
+            assert_eq!(
+                read_bounded_stdin(std::io::Cursor::new(exact.as_bytes()), 16).unwrap(),
+                exact
+            );
+
+            let oversized = "a".repeat(17);
+            let err =
+                read_bounded_stdin(std::io::Cursor::new(oversized.as_bytes()), 16).unwrap_err();
+            assert!(err.contains("exceeds maximum size of 16 bytes"));
+
+            let invalid = vec![0xff, 0xfe];
+            let err = read_bounded_stdin(std::io::Cursor::new(invalid), 16).unwrap_err();
+            assert!(err.contains("not valid UTF-8"));
+        }
+
+        #[test]
+        fn query_source_from_reader_enforces_size_limit() {
+            let oversized = "a".repeat(33);
+            let err = query_source_from_reader(&[], std::io::Cursor::new(oversized.as_bytes()), 32)
+                .unwrap_err();
+            assert!(err.contains("exceeds maximum size of 32 bytes"));
+
+            let err = query_source_from_reader(
+                &["--query".into(), oversized],
+                std::io::Cursor::new(&[][..]),
+                32,
+            )
+            .unwrap_err();
+            assert!(err.contains("exceeds maximum size of 32 bytes"));
+        }
+
+        #[test]
+        fn shell_line_bounded_drains_oversized_line_and_reads_next() {
+            let input = format!("{}\nfrom events;\n", "x".repeat(40));
+            let mut cursor = std::io::Cursor::new(input.as_bytes());
+            assert!(matches!(
+                read_shell_line_bounded(&mut cursor, 16).unwrap(),
+                ShellLine::TooLong
+            ));
+            match read_shell_line_bounded(&mut cursor, 16).unwrap() {
+                ShellLine::Line(line) => assert_eq!(line, "from events;"),
+                _ => panic!("expected next line after draining oversized line"),
+            }
+            assert!(matches!(
+                read_shell_line_bounded(&mut cursor, 16).unwrap(),
+                ShellLine::Eof
+            ));
         }
     }
 }

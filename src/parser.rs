@@ -1159,9 +1159,27 @@ impl Parser {
             };
         }
         let token = self.current().clone();
-        let span = self.token_span(self.pos);
+        let raw_span = self.token_span(self.pos);
+        let (token_display, span) = if token == Token::Eq
+            && self.pos > 0
+            && self.tokens.get(self.pos - 1) == Some(&Token::Eq)
+        {
+            if let Some(prev_span) = self
+                .token_spans
+                .as_ref()
+                .and_then(|spans| spans.get(self.pos - 1).copied())
+                .filter(|prev| prev.end == raw_span.start)
+            {
+                ("==".to_string(), Span::new(prev_span.start, raw_span.end))
+            } else {
+                (format!("{}", token), raw_span)
+            }
+        } else {
+            (format!("{}", token), raw_span)
+        };
+
         LqlError::UnexpectedToken {
-            token: format!("{}", token),
+            token: token_display,
             expected: expected.to_string(),
             span,
         }
@@ -1611,6 +1629,47 @@ mod tests {
         } else {
             assert!(largest.is_err());
         }
+    }
+
+    #[test]
+    fn unexpected_token_emits_full_utf8_byte_span_for_double_equals() {
+        let input = r#"from events | where service == "api""#;
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens)
+            .parse_spanned()
+            .unwrap_err();
+        let expected = source_span(input, "==");
+        assert_eq!(err.code(), "LQL003");
+        assert_eq!(err.span(), Some(expected));
+        assert_eq!(&input[expected.start..expected.end], "==");
+        assert!(err.to_string().contains("'=='"));
+    }
+
+    #[test]
+    fn unexpected_token_emits_utf8_byte_span_after_multibyte_chars() {
+        let input = r#"from events | where message = "héllo 🚀" and service != != "api""#;
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens)
+            .parse_spanned()
+            .unwrap_err();
+        let second_neq = input.rfind("!=").unwrap();
+        let expected = Span::new(second_neq, second_neq + 2);
+        assert_eq!(err.code(), "LQL003");
+        assert_eq!(err.span(), Some(expected));
+        assert_eq!(&input[expected.start..expected.end], "!=");
+    }
+
+    #[test]
+    fn unexpected_token_emits_multi_char_identifier_span() {
+        let input = "from events | where service bogus";
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens)
+            .parse_spanned()
+            .unwrap_err();
+        let expected = source_span(input, "bogus");
+        assert_eq!(err.code(), "LQL003");
+        assert_eq!(err.span(), Some(expected));
+        assert_eq!(&input[expected.start..expected.end], "bogus");
     }
 
     #[test]

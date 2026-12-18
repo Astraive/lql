@@ -2530,6 +2530,130 @@ fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_ta
 }
 
 #[test]
+fn ambiguous_duplicate_columns_are_rejected_after_project_and_distinct() {
+    let options = lql::AnalysisOptions::duckdb();
+
+    let project_err = lql::analyze_source(
+        "from events | project service, service | where service = \"api\"",
+        &options,
+    )
+    .expect_err("referencing duplicate projected column must fail");
+    assert_eq!(project_err.diagnostics[0].code, "LQL1007");
+    assert_eq!(project_err.diagnostics[0].code.legacy_code(), "LQL102");
+    assert!(
+        project_err.diagnostics[0]
+            .message
+            .contains("ambiguous field 'service'"),
+        "{project_err}"
+    );
+
+    let distinct_err = lql::analyze_source(
+        "from events | distinct service, service | sort service desc",
+        &options,
+    )
+    .expect_err("referencing duplicate distinct column must fail");
+    assert_eq!(distinct_err.diagnostics[0].code, "LQL1007");
+    assert_eq!(distinct_err.diagnostics[0].code.legacy_code(), "LQL102");
+    assert!(
+        distinct_err.diagnostics[0]
+            .message
+            .contains("ambiguous field 'service'"),
+        "{distinct_err}"
+    );
+
+    let extend_err = lql::analyze_source(
+        "from events | project service, service | extend tag = \"x\"",
+        &options,
+    )
+    .expect_err("extend must reject duplicate output columns without wildcard pass-through");
+    assert_eq!(extend_err.diagnostics[0].code, "LQL1008");
+    assert_eq!(extend_err.diagnostics[0].code.legacy_code(), "LQL103");
+    assert!(
+        extend_err.diagnostics[0]
+            .message
+            .contains("duplicate output column 'service'"),
+        "{extend_err}"
+    );
+}
+
+#[test]
+fn utf8_byte_spans_and_unexpected_char_offsets_are_exact() {
+    let valid = "from events # café 🚀\n | where message = \"héllo\\n🌍\" | limit 5";
+    let spanned = lql::lexer::Lexer::new(valid)
+        .tokenize_spanned()
+        .expect("valid UTF-8 query should tokenize");
+    for token in &spanned {
+        assert!(valid.is_char_boundary(token.span.start));
+        assert!(valid.is_char_boundary(token.span.end));
+    }
+    let lit = spanned
+        .iter()
+        .find(|t| matches!(t.token, lql::lexer::Token::StringLit(_)))
+        .expect("string literal token");
+    assert_eq!(&valid[lit.span.start..lit.span.end], "\"héllo\\n🌍\"");
+    assert_eq!(
+        lit.token,
+        lql::lexer::Token::StringLit("héllo\n🌍".to_string())
+    );
+
+    let invalid = "from events # café\n | where 🚀 = 1";
+    let expected_pos = invalid.find('🚀').unwrap();
+    let err = lql::lexer::Lexer::new(invalid)
+        .tokenize()
+        .expect_err("invalid UTF-8 character must error");
+    match err {
+        lql::LqlError::UnexpectedChar { char, pos } => {
+            assert_eq!(char, '🚀');
+            assert_eq!(pos, expected_pos);
+        }
+        other => panic!("expected UnexpectedChar, got {other:?}"),
+    }
+}
+
+#[test]
+fn deep_pipeline_and_nested_expressions_compile_across_targets() {
+    let mut query = String::from("from events");
+    for i in 0..60 {
+        query.push_str(&format!(
+            r#" | where (level = "error" or status_code >= {}) and tolower(service) != "svc_{}""#,
+            400 + (i % 100),
+            i
+        ));
+    }
+    query.push_str(
+        " | extend adjusted = round(abs(duration_ms - 100), 2) | sort adjusted desc | limit 25",
+    );
+
+    for target in lql::Target::ALL {
+        let plan = lql::render_query(&query, target)
+            .unwrap_or_else(|err| panic!("deep pipeline failed for {target:?}: {err}"));
+        assert!(plan.sql.contains("ORDER BY"), "{target:?}: {}", plan.sql);
+        assert!(plan.sql.contains("LIMIT"), "{target:?}: {}", plan.sql);
+        assert!(!plan.parameters.is_empty());
+    }
+}
+
+#[test]
+fn relation_node_json_roundtrip_preserves_columns_array() {
+    let options = lql::AnalysisOptions::duckdb();
+    let typed = lql::analyze_source(
+        "from events | where level = \"error\" | sort duration_ms desc | limit 10",
+        &options,
+    )
+    .expect("analyze pipeline");
+
+    let json = serde_json::to_value(&typed).expect("serialize TypedPipeline");
+    let columns = json["root"]["Limit"]["columns"]
+        .as_array()
+        .expect("RelationNode::Limit.columns should serialize as a JSON array");
+    assert_eq!(columns.len(), typed.output_schema.len());
+
+    let roundtrip: lql::TypedPipeline =
+        serde_json::from_value(json).expect("deserialize TypedPipeline");
+    assert_eq!(roundtrip, typed);
+}
+
+#[test]
 fn iterative_drop_handles_twenty_thousand_deep_trees_on_two_mib_stack() {
     let handle = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)

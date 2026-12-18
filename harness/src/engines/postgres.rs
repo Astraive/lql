@@ -8,23 +8,49 @@ use postgres::{Client, NoTls};
 use serde_json::Value as JsonValue;
 use std::error::Error;
 use std::io::Write;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_isolated_schema_name() -> String {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("lql_harness_{}_{}_{}", std::process::id(), ts_ms, seq)
+}
 
 pub struct PostgresEngine {
     client: Client,
+    schema_name: String,
 }
 
 impl PostgresEngine {
     pub fn connect(url: &str) -> Result<Self, String> {
-        let client =
+        let mut client =
             Client::connect(url, NoTls).map_err(|e| format!("postgres connect ({url}): {e}"))?;
-        Ok(Self { client })
+        let schema_name = next_isolated_schema_name();
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{schema_name}\"; SET search_path TO \"{schema_name}\";"
+            ))
+            .map_err(|e| format!("postgres create isolated schema ({schema_name}): {e}"))?;
+        Ok(Self {
+            client,
+            schema_name,
+        })
     }
 
     pub fn from_env() -> Result<Self, String> {
         let url = std::env::var("LQL_TEST_POSTGRES_URL")
             .unwrap_or_else(|_| "postgres://lql:lql@127.0.0.1:5432/lql".to_string());
         Self::connect(&url)
+    }
+
+    pub fn schema_name(&self) -> &str {
+        &self.schema_name
     }
 
     fn backend_memory_bytes(&mut self) -> u64 {
@@ -357,10 +383,12 @@ impl Engine for PostgresEngine {
     }
 
     fn reset_and_load(&mut self, events: &[WideEvent]) -> Result<(), String> {
+        let schema = self.schema_name.clone();
         self.client
-            .batch_execute(
-                "DROP TABLE IF EXISTS loza_events;
-                 CREATE TABLE loza_events (
+            .batch_execute(&format!(
+                "SET search_path TO \"{schema}\";
+                 DROP TABLE IF EXISTS \"{schema}\".loza_events;
+                 CREATE TABLE \"{schema}\".loza_events (
                      event_id TEXT NOT NULL,
                      timestamp TIMESTAMP NOT NULL,
                      ts BIGINT NOT NULL,
@@ -380,19 +408,19 @@ impl Engine for PostgresEngine {
                      span_id TEXT,
                      incident_id TEXT,
                      raw TEXT NOT NULL
-                 );",
-            )
+                 );"
+            ))
             .map_err(|e| format!("postgres create table: {e}"))?;
 
         let mut writer = self
             .client
-            .copy_in(
-                "COPY loza_events (
+            .copy_in(&format!(
+                "COPY \"{schema}\".loza_events (
                     event_id, timestamp, ts, service, event_name, level, outcome,
                     duration_ms, status_code, http_status, http_method, http_path,
                     host, region, request_id, trace_id, span_id, incident_id, raw
-                 ) FROM STDIN WITH (FORMAT csv, NULL '\\N')",
-            )
+                 ) FROM STDIN WITH (FORMAT csv, NULL '\\N')"
+            ))
             .map_err(|e| format!("postgres copy_in start: {e}"))?;
 
         let mut line = String::with_capacity(1024);
@@ -444,7 +472,7 @@ impl Engine for PostgresEngine {
             .finish()
             .map_err(|e| format!("postgres copy_in finish: {e}"))?;
         self.client
-            .batch_execute("ANALYZE loza_events;")
+            .batch_execute(&format!("ANALYZE \"{schema}\".loza_events;"))
             .map_err(|e| format!("postgres analyze: {e}"))?;
         Ok(())
     }
@@ -528,5 +556,14 @@ impl Engine for PostgresEngine {
             memory_bytes,
             row_count: res.rows.len(),
         })
+    }
+}
+
+impl Drop for PostgresEngine {
+    fn drop(&mut self) {
+        let _ = self.client.batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{}\" CASCADE;",
+            self.schema_name
+        ));
     }
 }

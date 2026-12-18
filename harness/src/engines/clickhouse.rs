@@ -6,12 +6,23 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static QUERY_SEQ: AtomicU64 = AtomicU64::new(1);
+static DB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_isolated_database_name() -> String {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = DB_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("lql_harness_{}_{}_{}", std::process::id(), ts_ms, seq)
+}
 
 pub struct ClickHouseEngine {
     base_url: String,
+    database_name: String,
     client: Client,
 }
 
@@ -43,10 +54,17 @@ impl ClickHouseEngine {
         if !resp.status().is_success() {
             return Err(format!("clickhouse ping returned status {}", resp.status()));
         }
-        Ok(Self {
+        let database_name = next_isolated_database_name();
+        let engine = Self {
             base_url: trimmed,
+            database_name,
             client,
-        })
+        };
+        engine.exec_server_ddl(&format!(
+            "CREATE DATABASE IF NOT EXISTS `{}`",
+            engine.database_name
+        ))?;
+        Ok(engine)
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -55,7 +73,11 @@ impl ClickHouseEngine {
         Self::connect(&url)
     }
 
-    fn exec_ddl(&self, sql: &str) -> Result<String, String> {
+    pub fn database_name(&self) -> &str {
+        &self.database_name
+    }
+
+    fn exec_server_ddl(&self, sql: &str) -> Result<String, String> {
         let resp = self
             .client
             .post(format!("{}/", self.base_url))
@@ -70,8 +92,31 @@ impl ClickHouseEngine {
         Ok(body)
     }
 
+    fn exec_db_ddl(&self, sql: &str) -> Result<String, String> {
+        let resp = self
+            .client
+            .post(format!(
+                "{}/?database={}",
+                self.base_url,
+                urlencoding::encode(&self.database_name)
+            ))
+            .body(sql.to_string())
+            .send()
+            .map_err(|e| format!("clickhouse post failed: {e}"))?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("clickhouse error ({status}): {body}\nSQL: {sql}"));
+        }
+        Ok(body)
+    }
+
     fn build_param_url(&self, params: &[BoundValue], extra: &[(&str, &str)]) -> String {
-        let mut qs = Vec::with_capacity(params.len() + extra.len());
+        let mut qs = Vec::with_capacity(1 + params.len() + extra.len());
+        qs.push(format!(
+            "database={}",
+            urlencoding::encode(&self.database_name)
+        ));
         for (k, v) in extra {
             qs.push(format!("{k}={}", urlencoding::encode(v)));
         }
@@ -215,14 +260,15 @@ impl Engine for ClickHouseEngine {
     }
 
     fn version(&mut self) -> Result<String, String> {
-        let out = self.exec_ddl("SELECT version()")?;
+        let out = self.exec_server_ddl("SELECT version()")?;
         Ok(out.trim().to_string())
     }
 
     fn reset_and_load(&mut self, events: &[WideEvent]) -> Result<(), String> {
-        self.exec_ddl("DROP TABLE IF EXISTS loza_events")?;
-        self.exec_ddl(
-            "CREATE TABLE loza_events (
+        let db = &self.database_name;
+        self.exec_db_ddl(&format!("DROP TABLE IF EXISTS `{db}`.loza_events"))?;
+        self.exec_db_ddl(&format!(
+            "CREATE TABLE `{db}`.loza_events (
                 event_id String,
                 timestamp DateTime64(3, 'UTC'),
                 ts Int64,
@@ -243,14 +289,16 @@ impl Engine for ClickHouseEngine {
                 incident_id Nullable(String),
                 raw String
             ) ENGINE = MergeTree()
-            ORDER BY (timestamp, event_id)",
-        )?;
+            ORDER BY (timestamp, event_id)"
+        ))?;
 
         const BATCH_SIZE: usize = 5_000;
+        let insert_query = format!("INSERT INTO `{db}`.loza_events FORMAT JSONEachRow");
         let insert_url = format!(
-            "{}/?query={}",
+            "{}/?database={}&query={}",
             self.base_url,
-            urlencoding::encode("INSERT INTO loza_events FORMAT JSONEachRow")
+            urlencoding::encode(db),
+            urlencoding::encode(&insert_query)
         );
 
         for chunk in events.chunks(BATCH_SIZE) {
@@ -384,7 +432,7 @@ impl Engine for ClickHouseEngine {
         let parsed: ChJsonCompact =
             serde_json::from_str(&body).map_err(|e| format!("clickhouse decode: {e}"))?;
 
-        let _ = self.exec_ddl("SYSTEM FLUSH LOGS");
+        let _ = self.exec_server_ddl("SYSTEM FLUSH LOGS");
         let mem_url = format!("{}/?param_qid={}", self.base_url, urlencoding::encode(&qid));
         let memory_bytes = self
             .client
@@ -401,5 +449,14 @@ impl Engine for ClickHouseEngine {
             memory_bytes,
             row_count: parsed.data.len(),
         })
+    }
+}
+
+impl Drop for ClickHouseEngine {
+    fn drop(&mut self) {
+        let _ = self.exec_server_ddl(&format!(
+            "DROP DATABASE IF EXISTS `{}` SYNC",
+            self.database_name
+        ));
     }
 }

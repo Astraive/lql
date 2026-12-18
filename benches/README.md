@@ -42,6 +42,8 @@ Optional environment variables override the default endpoints:
 - `LQL_TEST_POSTGRES_URL` (default: `postgres://lql:lql@127.0.0.1:5432/lql`)
 - `LQL_TEST_CLICKHOUSE_URL` (default: `http://127.0.0.1:8123`)
 
+Each PostgreSQL and ClickHouse harness instance creates an isolated, harness-owned namespace (`lql_harness_*` schema in PostgreSQL; `lql_harness_*` database in ClickHouse) and drops it on teardown, so pre-existing `loza_events` tables in `public` or `default` are never modified.
+
 ## 3. Running Three-Engine Semantic Equivalence Tests
 
 With bundled DuckDB (zero system library setup; first build compiles DuckDB C++ sources):

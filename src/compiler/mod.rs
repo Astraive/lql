@@ -4,7 +4,7 @@ pub mod duckdb;
 use crate::ast::{AggFunction, BinOp, Expr, Literal, NullsOrder, Order, UnaryOp};
 use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
 use crate::escape::{quote_identifier, quote_string_literal};
-use crate::functions::{is_builtin_function, validate_function_arity};
+use crate::functions::function_signature;
 use crate::ir::{
     PhysicalColumn, RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline,
     ValueType,
@@ -1510,15 +1510,22 @@ fn write_function_expr(
     env: &ExprRenderEnv<'_>,
     next_depth: usize,
 ) -> Result<(), DiagnosticBundle> {
-    let lower = name.to_ascii_lowercase();
-    if !is_builtin_function(&lower) {
+    let Some(signature) = function_signature(name) else {
         return Err(DiagnosticBundle::one(Diagnostic::error(
             "LQL101",
             format!("unknown function '{}'", name),
             Some(span),
         )));
-    }
-    if let Err(error) = validate_function_arity(&lower, args) {
+    };
+    if !signature.arity.accepts(args.len()) {
+        let error = crate::error::LqlError::Compile {
+            message: format!(
+                "{}() requires a valid argument count; received {}",
+                signature.name,
+                args.len()
+            ),
+            span: None,
+        };
         return Err(DiagnosticBundle::one(Diagnostic::error(
             "LQL104",
             error.to_string(),
@@ -1530,7 +1537,7 @@ fn write_function_expr(
     let write_arg = |arg: &Expr, out: &mut String, ctx: &mut RenderContext<'_>| {
         write_expr_with_depth(arg, &unknown, empty_span, out, ctx, env, next_depth)
     };
-    match lower.as_str() {
+    match signature.name {
         "if" => {
             out.push_str("CASE WHEN ");
             write_arg(&args[0], out, ctx)?;
@@ -2079,23 +2086,38 @@ pub fn compile_with_policy(
     schema: &crate::schema::Schema,
     policy: crate::ir::QueryPolicy,
 ) -> Result<String, crate::error::LqlError> {
-    let options = crate::ir::AnalysisOptions {
-        schema: schema.clone(),
+    let mut budget = CompileBudget::from_timeout_ms(policy.max_time_ms);
+    let typed = crate::ir::analyze_borrowed(
+        pipeline,
+        schema,
         target,
-        policy,
-        language_version: "0.1".to_string(),
-        offset: None,
-    };
-    let typed =
-        crate::ir::analyze(pipeline, &options).map_err(|d| crate::error::LqlError::Compile {
-            message: d.to_string(),
-            span: d.diagnostics.first().and_then(|d| d.primary_span),
-        })?;
-    let optimized = crate::optimizer::optimize(typed);
-    let optimized = crate::optimize::optimize(&optimized);
-    let plan = render(&optimized, target).map_err(|d| crate::error::LqlError::Compile {
+        &policy,
+        "0.1",
+        None,
+        "",
+        &[],
+        None,
+        None,
+        true,
+        &mut budget,
+    )
+    .map_err(|d| crate::error::LqlError::Compile {
         message: d.to_string(),
         span: d.diagnostics.first().and_then(|d| d.primary_span),
+    })?;
+    let optimized = crate::optimizer::optimize(typed);
+    let optimized =
+        crate::optimize::optimize_with_budget(&optimized, &mut budget).map_err(|d| {
+            crate::error::LqlError::Compile {
+                message: d.to_string(),
+                span: d.diagnostics.first().and_then(|d| d.primary_span),
+            }
+        })?;
+    let plan = render_with_budget(&optimized, target, &mut budget).map_err(|d| {
+        crate::error::LqlError::Compile {
+            message: d.to_string(),
+            span: d.diagnostics.first().and_then(|d| d.primary_span),
+        }
     })?;
     Ok(inline_parameters(&plan))
 }

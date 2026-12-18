@@ -1074,8 +1074,9 @@ fn render_expr_with_depth(
                 "trim" => SqlFragment::wrap("TRIM(", next_arg(), ")"),
                 "substring" => {
                     let prefix = match ctx.target {
-                        Target::DuckDB | Target::PostgreSQL => "SUBSTRING(",
+                        Target::DuckDB => "SUBSTRING(",
                         Target::ClickHouse => "substring(",
+                        Target::PostgreSQL => "SUBSTR(",
                     };
                     let mut out = SqlFragment::literal(prefix);
                     out.push_fragment(next_arg());

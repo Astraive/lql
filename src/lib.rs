@@ -1573,6 +1573,54 @@ mod tests {
     }
 
     #[test]
+    fn wasm_adapters_return_structured_diagnostics_with_utf8_spans() {
+        let semantic_query = "from events | summarize count() by servce";
+        let semantic_start = semantic_query.find("servce").unwrap();
+        let semantic_end = semantic_start + "servce".len();
+
+        for diagnostics in [
+            wasm_compile_value(semantic_query, &serde_json::json!({ "target": "duckdb" }))
+                .expect_err("unknown field should fail for duckdb"),
+            wasm_compile_value(
+                semantic_query,
+                &serde_json::json!({ "target": "clickhouse" }),
+            )
+            .expect_err("unknown field should fail for clickhouse"),
+            wasm_check_value(semantic_query, &serde_json::Value::Null)
+                .expect_err("unknown field should fail for check"),
+        ] {
+            assert!(!diagnostics.is_empty());
+            assert_eq!(diagnostics[0].code, "LQL102");
+            assert_eq!(diagnostics[0].severity, Severity::Error);
+            assert_eq!(
+                diagnostics[0].primary_span,
+                Some(Span::new(semantic_start, semantic_end))
+            );
+        }
+
+        let syntax_query = "from events | where message = \"café\" | bogus_stage";
+        let syntax_start = syntax_query.find("bogus_stage").unwrap();
+        let syntax_end = syntax_start + "bogus_stage".len();
+
+        for diagnostics in [
+            wasm_compile_value(syntax_query, &serde_json::json!({ "target": "duckdb" }))
+                .expect_err("syntax error should fail for duckdb"),
+            wasm_compile_value(syntax_query, &serde_json::json!({ "target": "clickhouse" }))
+                .expect_err("syntax error should fail for clickhouse"),
+            wasm_check_value(syntax_query, &serde_json::Value::Null)
+                .expect_err("syntax error should fail for check"),
+        ] {
+            assert!(!diagnostics.is_empty());
+            assert_eq!(diagnostics[0].code, "LQL003");
+            assert_eq!(
+                diagnostics[0].primary_span,
+                Some(Span::new(syntax_start, syntax_end))
+            );
+            assert_eq!(&syntax_query[syntax_start..syntax_end], "bogus_stage");
+        }
+    }
+
+    #[test]
     fn parse_diagnostics_reports_exact_byte_span_for_unexpected_token() {
         let input = "from events | where service = \"café\"\n| limit invalid_limit";
         let bundle = parse_diagnostics(input).unwrap_err();

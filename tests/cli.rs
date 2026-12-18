@@ -217,6 +217,11 @@ fn manifest_json_outputs_complete_compiler_metadata() {
     assert_eq!(body["aggregates"].as_array().unwrap().len(), 12);
     assert_eq!(body["aliases"].as_array().unwrap().len(), 16);
     assert_eq!(body["canonical_fields"].as_array().unwrap().len(), 85);
+    assert!(body["keywords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k == "ago"));
     assert!(body["duration_units"]
         .as_array()
         .unwrap()

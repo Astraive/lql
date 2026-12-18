@@ -166,17 +166,106 @@ pub const LINE_COMMENT_PREFIX: &str = "#";
 /// Named parameter prefix supported by the LQL lexer (`$name`).
 pub const PARAMETER_PREFIX: &str = "$";
 
-/// Symbolic comparison operators recognized by the LQL lexer.
-pub const COMPARISON_OPERATORS: &[&str] = &["=", "!=", "=~", "!~", "<", "<=", ">", ">="];
+/// Category for a symbolic operator in the LQL lexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolicOperatorCategory {
+    Comparison,
+    Logical,
+    Arithmetic,
+    Pipe,
+}
 
-/// Symbolic logical operators recognized by the LQL lexer.
-pub const LOGICAL_OPERATORS: &[&str] = &["&&", "||"];
+/// Single source of truth for a symbolic operator, its category, and token constructor.
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolicOperatorSpec {
+    pub symbol: &'static str,
+    pub category: SymbolicOperatorCategory,
+    pub token: fn() -> Token,
+}
 
-/// Symbolic arithmetic operators recognized by the LQL lexer.
-pub const ARITHMETIC_OPERATORS: &[&str] = &["+", "-", "*", "/", "%"];
-
-/// Pipeline stage separator operator recognized by the LQL lexer.
-pub const PIPE_OPERATOR: &str = "|";
+/// All symbolic comparison, logical, arithmetic, and pipe operators recognized by the LQL lexer.
+pub const SYMBOLIC_OPERATOR_SPECS: &[SymbolicOperatorSpec] = &[
+    SymbolicOperatorSpec {
+        symbol: "=",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Eq,
+    },
+    SymbolicOperatorSpec {
+        symbol: "!=",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Neq,
+    },
+    SymbolicOperatorSpec {
+        symbol: "=~",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Like,
+    },
+    SymbolicOperatorSpec {
+        symbol: "!~",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::NotLike,
+    },
+    SymbolicOperatorSpec {
+        symbol: "<",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Lt,
+    },
+    SymbolicOperatorSpec {
+        symbol: "<=",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Lte,
+    },
+    SymbolicOperatorSpec {
+        symbol: ">",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Gt,
+    },
+    SymbolicOperatorSpec {
+        symbol: ">=",
+        category: SymbolicOperatorCategory::Comparison,
+        token: || Token::Gte,
+    },
+    SymbolicOperatorSpec {
+        symbol: "&&",
+        category: SymbolicOperatorCategory::Logical,
+        token: || Token::And,
+    },
+    SymbolicOperatorSpec {
+        symbol: "||",
+        category: SymbolicOperatorCategory::Logical,
+        token: || Token::Or,
+    },
+    SymbolicOperatorSpec {
+        symbol: "+",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Plus,
+    },
+    SymbolicOperatorSpec {
+        symbol: "-",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Minus,
+    },
+    SymbolicOperatorSpec {
+        symbol: "*",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Star,
+    },
+    SymbolicOperatorSpec {
+        symbol: "/",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Slash,
+    },
+    SymbolicOperatorSpec {
+        symbol: "%",
+        category: SymbolicOperatorCategory::Arithmetic,
+        token: || Token::Percent,
+    },
+    SymbolicOperatorSpec {
+        symbol: "|",
+        category: SymbolicOperatorCategory::Pipe,
+        token: || Token::Pipe,
+    },
+];
 
 /// Category for a reserved word in the LQL lexer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +411,12 @@ pub const WORD_SPECS: &[WordSpec] = &[
         aliases: &[],
         category: WordCategory::Keyword,
         token: || Token::Between,
+    },
+    WordSpec {
+        canonical: "ago",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Ago,
     },
     WordSpec {
         canonical: "matches",
@@ -500,9 +595,6 @@ pub fn parse_duration_unit(unit: &str) -> Option<DurationUnit> {
 }
 
 fn lookup_word_token(lower: &str) -> Option<Token> {
-    if lower == "ago" {
-        return Some(Token::Ago);
-    }
     WORD_SPECS.iter().find_map(|spec| {
         if spec.canonical == lower || spec.aliases.contains(&lower) {
             Some((spec.token)())
@@ -570,145 +662,70 @@ impl Lexer {
             let token_start = self.byte_pos();
             let token_count = tokens.len();
             let ch = self.input[self.pos];
-            match ch {
-                '$' => {
+            if self.matches_str(LINE_COMMENT_PREFIX) {
+                // Line comment — skip to end
+                while self.pos < self.input.len() && self.input[self.pos] != '\n' {
                     self.pos += 1;
-                    let start = self.pos;
-                    while self.pos < self.input.len()
-                        && (self.input[self.pos].is_ascii_alphanumeric()
-                            || self.input[self.pos] == '_')
-                    {
+                }
+            } else if self.matches_str(PARAMETER_PREFIX) {
+                self.pos += PARAMETER_PREFIX.chars().count();
+                let start = self.pos;
+                while self.pos < self.input.len()
+                    && (self.input[self.pos].is_ascii_alphanumeric() || self.input[self.pos] == '_')
+                {
+                    self.pos += 1;
+                }
+                if start == self.pos {
+                    return Err(LqlError::UnexpectedChar {
+                        char: ch,
+                        pos: token_start,
+                    });
+                }
+                let name: String = self.input[start..self.pos].iter().collect();
+                tokens.push(Token::Parameter(name));
+            } else if ch == '-' && Self::can_start_unary_minus(tokens.last()) {
+                if let Some(neg_int) = self.try_read_unary_min_or_overflow(token_start)? {
+                    tokens.push(neg_int);
+                } else if let Some(spec) = self.match_symbolic_operator() {
+                    tokens.push((spec.token)());
+                    self.pos += spec.symbol.chars().count();
+                }
+            } else if let Some(spec) = self.match_symbolic_operator() {
+                tokens.push((spec.token)());
+                self.pos += spec.symbol.chars().count();
+            } else {
+                match ch {
+                    '(' => {
+                        tokens.push(Token::LParen);
                         self.pos += 1;
                     }
-                    if start == self.pos {
-                        return Err(LqlError::UnexpectedChar {
-                            char: '$',
-                            pos: token_start,
-                        });
-                    }
-                    let name: String = self.input[start..self.pos].iter().collect();
-                    tokens.push(Token::Parameter(name));
-                }
-                '|' => {
-                    if self.peek_ahead(1) == Some('|') {
-                        tokens.push(Token::Or);
-                        self.pos += 2;
-                    } else {
-                        tokens.push(Token::Pipe);
+                    ')' => {
+                        tokens.push(Token::RParen);
                         self.pos += 1;
                     }
-                }
-                '(' => {
-                    tokens.push(Token::LParen);
-                    self.pos += 1;
-                }
-                ')' => {
-                    tokens.push(Token::RParen);
-                    self.pos += 1;
-                }
-                ',' => {
-                    tokens.push(Token::Comma);
-                    self.pos += 1;
-                }
-                '.' => {
-                    tokens.push(Token::Dot);
-                    self.pos += 1;
-                }
-                '+' => {
-                    tokens.push(Token::Plus);
-                    self.pos += 1;
-                }
-                '-' => {
-                    if Self::can_start_unary_minus(tokens.last()) {
-                        if let Some(neg_int) = self.try_read_unary_min_or_overflow(token_start)? {
-                            tokens.push(neg_int);
-                        } else {
-                            tokens.push(Token::Minus);
-                            self.pos += 1;
-                        }
-                    } else {
-                        tokens.push(Token::Minus);
+                    ',' => {
+                        tokens.push(Token::Comma);
                         self.pos += 1;
                     }
-                }
-                '*' => {
-                    tokens.push(Token::Star);
-                    self.pos += 1;
-                }
-                '/' => {
-                    tokens.push(Token::Slash);
-                    self.pos += 1;
-                }
-                '%' => {
-                    tokens.push(Token::Percent);
-                    self.pos += 1;
-                }
-                '=' => {
-                    if self.peek_ahead(1) == Some('~') {
-                        tokens.push(Token::Like);
-                        self.pos += 2;
-                    } else {
-                        tokens.push(Token::Eq);
+                    '.' => {
+                        tokens.push(Token::Dot);
                         self.pos += 1;
                     }
-                }
-                '!' => {
-                    if self.peek_ahead(1) == Some('=') {
-                        tokens.push(Token::Neq);
-                        self.pos += 2;
-                    } else if self.peek_ahead(1) == Some('~') {
-                        // !~ not-like operator
-                        tokens.push(Token::NotLike);
-                        self.pos += 2;
-                    } else {
+                    '"' | '\'' => {
+                        tokens.push(Token::StringLit(self.read_string()?));
+                    }
+                    _ if ch.is_ascii_digit() => {
+                        tokens.push(self.read_number()?);
+                    }
+                    _ if ch.is_ascii_alphabetic() || ch == '_' => {
+                        tokens.push(self.read_ident_or_keyword()?);
+                    }
+                    _ => {
                         return Err(LqlError::UnexpectedChar {
                             char: ch,
                             pos: self.byte_pos(),
                         });
                     }
-                }
-                '>' => {
-                    if self.peek_ahead(1) == Some('=') {
-                        tokens.push(Token::Gte);
-                        self.pos += 2;
-                    } else {
-                        tokens.push(Token::Gt);
-                        self.pos += 1;
-                    }
-                }
-                '<' => {
-                    if self.peek_ahead(1) == Some('=') {
-                        tokens.push(Token::Lte);
-                        self.pos += 2;
-                    } else {
-                        tokens.push(Token::Lt);
-                        self.pos += 1;
-                    }
-                }
-                '"' | '\'' => {
-                    tokens.push(Token::StringLit(self.read_string()?));
-                }
-                '&' if self.peek_ahead(1) == Some('&') => {
-                    tokens.push(Token::And);
-                    self.pos += 2;
-                }
-                '#' => {
-                    // Line comment — skip to end
-                    while self.pos < self.input.len() && self.input[self.pos] != '\n' {
-                        self.pos += 1;
-                    }
-                }
-                _ if ch.is_ascii_digit() => {
-                    tokens.push(self.read_number()?);
-                }
-                _ if ch.is_ascii_alphabetic() || ch == '_' => {
-                    tokens.push(self.read_ident_or_keyword()?);
-                }
-                _ => {
-                    return Err(LqlError::UnexpectedChar {
-                        char: ch,
-                        pos: self.byte_pos(),
-                    });
                 }
             }
             if tokens.len() != token_count {
@@ -728,6 +745,20 @@ impl Lexer {
 
     fn peek_ahead(&self, offset: usize) -> Option<char> {
         self.input.get(self.pos + offset).copied()
+    }
+
+    fn matches_str(&self, expected: &str) -> bool {
+        expected
+            .chars()
+            .enumerate()
+            .all(|(offset, ch)| self.peek_ahead(offset) == Some(ch))
+    }
+
+    fn match_symbolic_operator(&self) -> Option<&'static SymbolicOperatorSpec> {
+        SYMBOLIC_OPERATOR_SPECS
+            .iter()
+            .filter(|spec| self.matches_str(spec.symbol))
+            .max_by_key(|spec| spec.symbol.len())
     }
 
     fn read_string(&mut self) -> Result<String, LqlError> {

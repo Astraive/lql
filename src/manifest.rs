@@ -1,8 +1,8 @@
 use crate::functions::{Arity, ReturnType, FUNCTION_CATALOG};
 use crate::ir::ValueType;
 use crate::lexer::{
-    WordCategory, ARITHMETIC_OPERATORS, COMPARISON_OPERATORS, DURATION_UNIT_SPECS,
-    LINE_COMMENT_PREFIX, LOGICAL_OPERATORS, PARAMETER_PREFIX, PIPE_OPERATOR, WORD_SPECS,
+    SymbolicOperatorCategory, WordCategory, DURATION_UNIT_SPECS, LINE_COMMENT_PREFIX,
+    PARAMETER_PREFIX, SYMBOLIC_OPERATOR_SPECS, WORD_SPECS,
 };
 use crate::schema::LOZA_V1_SCHEMA_JSON;
 use serde::{Deserialize, Serialize};
@@ -236,6 +236,31 @@ pub fn language_manifest() -> LanguageManifest {
         })
         .collect();
 
+    let comparison_operators: Vec<String> = SYMBOLIC_OPERATOR_SPECS
+        .iter()
+        .filter(|spec| spec.category == SymbolicOperatorCategory::Comparison)
+        .map(|spec| spec.symbol.to_string())
+        .collect();
+
+    let logical_operators: Vec<String> = SYMBOLIC_OPERATOR_SPECS
+        .iter()
+        .filter(|spec| spec.category == SymbolicOperatorCategory::Logical)
+        .map(|spec| spec.symbol.to_string())
+        .collect();
+
+    let arithmetic_operators: Vec<String> = SYMBOLIC_OPERATOR_SPECS
+        .iter()
+        .filter(|spec| spec.category == SymbolicOperatorCategory::Arithmetic)
+        .map(|spec| spec.symbol.to_string())
+        .collect();
+
+    let pipe_operator = SYMBOLIC_OPERATOR_SPECS
+        .iter()
+        .find(|spec| spec.category == SymbolicOperatorCategory::Pipe)
+        .expect("pipe operator spec")
+        .symbol
+        .to_string();
+
     LanguageManifest {
         schema_version: "1".to_string(),
         lql_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -251,19 +276,10 @@ pub fn language_manifest() -> LanguageManifest {
         aggregates,
         operators: OperatorManifest {
             infix: infix_operators,
-            comparison: COMPARISON_OPERATORS
-                .iter()
-                .map(|op| (*op).to_string())
-                .collect(),
-            logical: LOGICAL_OPERATORS
-                .iter()
-                .map(|op| (*op).to_string())
-                .collect(),
-            arithmetic: ARITHMETIC_OPERATORS
-                .iter()
-                .map(|op| (*op).to_string())
-                .collect(),
-            pipe: PIPE_OPERATOR.to_string(),
+            comparison: comparison_operators,
+            logical: logical_operators,
+            arithmetic: arithmetic_operators,
+            pipe: pipe_operator,
         },
         aliases,
         duration_units,
@@ -287,6 +303,10 @@ mod tests {
         assert_eq!(manifest.comments.line, "#");
         assert!(manifest.comments.block.is_none());
         assert_eq!(manifest.parameters.prefix, "$");
+        assert!(
+            manifest.keywords.contains(&"ago".to_string()),
+            "reserved word 'ago' must be present in manifest keywords"
+        );
 
         // Verify all 25 functions match FUNCTION_CATALOG
         let fn_names: Vec<&str> = manifest.functions.iter().map(|f| f.name.as_str()).collect();
@@ -359,5 +379,32 @@ mod tests {
         let json = serde_json::to_string_pretty(&manifest).expect("serialize manifest");
         let parsed: LanguageManifest = serde_json::from_str(&json).expect("deserialize manifest");
         assert_eq!(manifest, parsed);
+    }
+
+    #[test]
+    fn manifest_words_and_symbolic_operators_match_lexer_tables() {
+        use crate::lexer::Lexer;
+
+        for spec in WORD_SPECS {
+            let expected = (spec.token)();
+            let tokens = Lexer::new(spec.canonical)
+                .tokenize()
+                .expect("canonical word must tokenize");
+            assert_eq!(tokens, vec![expected.clone()], "word {}", spec.canonical);
+            for alias in spec.aliases {
+                let alias_tokens = Lexer::new(alias)
+                    .tokenize()
+                    .expect("alias word must tokenize");
+                assert_eq!(alias_tokens, vec![expected.clone()], "alias {alias}");
+            }
+        }
+
+        for spec in SYMBOLIC_OPERATOR_SPECS {
+            let expected = (spec.token)();
+            let tokens = Lexer::new(spec.symbol)
+                .tokenize()
+                .expect("symbolic operator must tokenize");
+            assert_eq!(tokens, vec![expected], "operator {}", spec.symbol);
+        }
     }
 }

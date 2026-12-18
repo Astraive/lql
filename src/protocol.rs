@@ -132,9 +132,11 @@ fn build_compile_options(params: CompileParams) -> Result<(String, CompileOption
 struct IncomingRpcRequest<'a> {
     #[serde(borrow)]
     id: &'a RawValue,
-    method: &'a str,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
     protocol_version: u32,
-    language_version: &'a str,
+    #[serde(borrow)]
+    language_version: Cow<'a, str>,
     #[serde(default, borrow)]
     params: Option<&'a RawValue>,
 }
@@ -336,7 +338,8 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> io::Result
 
 fn handle_and_write<W: Write>(writer: &mut W, request: IncomingRpcRequest<'_>) -> io::Result<()> {
     let id = ResponseId::Raw(request.id);
-    if request.protocol_version != PROTOCOL_VERSION || request.language_version != LANGUAGE_VERSION
+    if request.protocol_version != PROTOCOL_VERSION
+        || request.language_version.as_ref() != LANGUAGE_VERSION
     {
         return write_error(
             writer,
@@ -348,7 +351,7 @@ fn handle_and_write<W: Write>(writer: &mut W, request: IncomingRpcRequest<'_>) -
             ),
         );
     }
-    match request.method {
+    match request.method.as_ref() {
         "handshake" => write_success(
             writer,
             id,
@@ -1492,5 +1495,65 @@ mod tests {
             "zero offset should not emit OFFSET: {sql}"
         );
         assert!(sql.contains("LIMIT "));
+    }
+
+    #[test]
+    fn stdio_accepts_escaped_json_method_and_language_version() {
+        let plain =
+            r#"{"id":1,"method":"handshake","protocol_version":1,"language_version":"0.1"}"#;
+        let parsed_plain: IncomingRpcRequest<'_> = serde_json::from_str(plain).unwrap();
+        assert!(matches!(parsed_plain.method, Cow::Borrowed("handshake")));
+        assert!(matches!(
+            parsed_plain.language_version,
+            Cow::Borrowed("0.1")
+        ));
+
+        let escaped = r#"{"id":2,"method":"\u0068andshake","protocol_version":1,"language_version":"0\u002e1"}"#;
+        let parsed_escaped: IncomingRpcRequest<'_> = serde_json::from_str(escaped).unwrap();
+        assert!(matches!(parsed_escaped.method, Cow::Owned(ref m) if m == "handshake"));
+        assert!(matches!(parsed_escaped.language_version, Cow::Owned(ref v) if v == "0.1"));
+
+        let escaped_compile = concat!(
+            r#"{"id":3,"method":"\u0063ompile","protocol_version":1,"language_version":"0\u002e1","#,
+            r#""params":{"query":"from events | limit 1","target":"duckdb"}}"#
+        );
+        let escaped_version_mismatch = r#"{"id":4,"method":"\u0068andshake","protocol_version":1,"language_version":"0\u002e2"}"#;
+        let escaped_unknown_method = r#"{"id":5,"method":"un\u006bnown","protocol_version":1,"language_version":"0\u002e1"}"#;
+
+        let input = format!(
+            "{escaped}\n{escaped_compile}\n{escaped_version_mismatch}\n{escaped_unknown_method}\n"
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+
+        assert_eq!(lines[0]["id"], 2);
+        assert!(
+            lines[0]["error"].is_null(),
+            "handshake response: {}",
+            lines[0]
+        );
+        assert_eq!(lines[0]["result"]["protocol_version"], PROTOCOL_VERSION);
+        assert_eq!(lines[0]["result"]["language_version"], LANGUAGE_VERSION);
+
+        assert_eq!(lines[1]["id"], 3);
+        assert!(
+            lines[1]["error"].is_null(),
+            "compile response: {}",
+            lines[1]
+        );
+        assert!(lines[1]["result"]["plan"]["sql"].as_str().is_some());
+
+        assert_eq!(lines[2]["id"], 4);
+        assert_eq!(lines[2]["error"]["code"], "version_mismatch");
+
+        assert_eq!(lines[3]["id"], 5);
+        assert_eq!(lines[3]["error"]["code"], "method_not_found");
     }
 }

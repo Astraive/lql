@@ -1469,13 +1469,30 @@ fn semantic_corpus_v01_keeps_target_contracts() {
 /// Both scope predicates must be bound as parameters, in order, applied
 /// directly to the source scan (not appended after aggregation/projection).
 fn assert_source_scope(plan: &lql::CompiledQuery) {
+    let direct_scan = plan
+        .sql
+        .contains(r#"FROM "events" AS q WHERE ((q."collector" = ?) AND (q."environment" = ?))"#);
+    let physical_scan = plan
+        .sql
+        .contains(r#"FROM "events") AS q WHERE ((q."collector" = ?) AND (q."environment" = ?))"#);
     assert!(
-        plan.sql.contains(
-            r#"FROM "events") AS q WHERE ((q."collector" = ?) AND (q."environment" = ?))"#
-        ),
+        direct_scan || physical_scan,
         "scope predicate must filter the source scan directly: {}",
         plan.sql
     );
+    let scope_pos = plan
+        .sql
+        .find(r#"((q."collector" = ?) AND (q."environment" = ?))"#)
+        .expect("scope predicate present");
+    for clause in ["GROUP BY", "ORDER BY", "LIMIT"] {
+        if let Some(clause_pos) = plan.sql.find(clause) {
+            assert!(
+                scope_pos < clause_pos,
+                "scope predicate must run before {clause}: {}",
+                plan.sql
+            );
+        }
+    }
     let values: Vec<_> = plan.parameters.iter().map(|p| p.value.clone()).collect();
     assert_eq!(
         &values[..2],
@@ -1544,9 +1561,14 @@ fn scoped_query_with_single_scope_field_filters_at_source() {
     )
     .unwrap();
 
+    let direct_scan = plan
+        .sql
+        .contains(r#"FROM "events" AS q WHERE (q."collector" = ?)"#);
+    let physical_scan = plan
+        .sql
+        .contains(r#"FROM "events") AS q WHERE (q."collector" = ?)"#);
     assert!(
-        plan.sql
-            .contains(r#"FROM "events") AS q WHERE (q."collector" = ?)"#),
+        direct_scan || physical_scan,
         "single scope predicate must filter the source: {}",
         plan.sql
     );

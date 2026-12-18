@@ -1,7 +1,7 @@
 //! Loza Query Language (LQL)
 //!
 //! Public compilation follows one explicit sequence:
-//! `parse` -> `analyze` -> `optimize` -> `compiler::render`.
+//! `parse` -> `analyze` -> `optimizer::optimize` -> `optimize::optimize` -> `compiler::render`.
 
 pub mod ast;
 pub mod catalog;
@@ -17,6 +17,7 @@ pub mod lexer;
 pub mod limits;
 pub mod manifest;
 pub mod optimize;
+pub mod optimizer;
 pub mod parser;
 pub mod protocol;
 pub mod schema;
@@ -401,6 +402,17 @@ pub(crate) fn check_parsed_with_options_and_budget(
     limits: &CompileLimits,
     budget: &mut CompileBudget,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
+    check_parsed_with_options_and_budget_inner(parsed, input, options, limits, budget, false)
+}
+
+fn check_parsed_with_options_and_budget_inner(
+    parsed: ast::SpannedParsedPipeline,
+    input: &str,
+    options: &CompileOptions,
+    limits: &CompileLimits,
+    budget: &mut CompileBudget,
+    coalesce_adjacent_filters: bool,
+) -> Result<TypedPipeline, DiagnosticBundle> {
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
     let schema = resolve_schema(&pipeline, &node_spans, &options.schema, options.target)?;
@@ -430,6 +442,7 @@ pub(crate) fn check_parsed_with_options_and_budget(
         &parsed.token_spans,
         &node_spans,
         synthetic_statement_index,
+        coalesce_adjacent_filters,
         budget,
     )
 }
@@ -464,14 +477,17 @@ pub(crate) fn compile_with_options_and_budget(
     let effective_limits = limits.with_policy(&options.policy);
     let (parsed, mut budget) = parse_with_node_spans_and_budget(input, &effective_limits, budget)
         .map_err(|error| structured_error(input, error))?;
-    let typed = check_parsed_with_options_and_budget(
+    let typed = check_parsed_with_options_and_budget_inner(
         parsed,
         input,
         options,
         &effective_limits,
         &mut budget,
+        true,
     )?;
-    let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
+    budget.check().map_err(|error| error.bundle())?;
+    let optimized = optimizer::optimize(typed);
+    let optimized = optimize::optimize_with_budget(&optimized, &mut budget)?;
     compiler::render_with_budget(&optimized, options.target, &mut budget)
 }
 
@@ -700,7 +716,9 @@ pub fn render_query_with_compile_options_and_limits(
     match optimization {
         OptimizationLevel::Disabled => compiler::render_with_budget(&typed, target, &mut budget),
         OptimizationLevel::Default => {
-            let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
+            budget.check().map_err(|error| error.bundle())?;
+            let optimized = optimizer::optimize(typed);
+            let optimized = optimize::optimize_with_budget(&optimized, &mut budget)?;
             compiler::render_with_budget(&optimized, target, &mut budget)
         }
     }

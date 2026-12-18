@@ -565,6 +565,7 @@ pub fn analyze_with_spans(
         token_spans,
         None,
         synthetic_statement_index,
+        false,
         &mut budget,
     )
 }
@@ -585,6 +586,7 @@ pub(crate) fn analyze_with_node_spans_and_budget(
         token_spans,
         Some(node_spans),
         synthetic_statement_index,
+        false,
         budget,
     )
 }
@@ -601,6 +603,7 @@ pub(crate) fn analyze_with_node_spans_and_schema(
     token_spans: &[Span],
     node_spans: &NodeSpans,
     synthetic_statement_index: Option<usize>,
+    coalesce_adjacent_filters: bool,
     budget: &mut CompileBudget,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     analyze_internal(
@@ -616,10 +619,12 @@ pub(crate) fn analyze_with_node_spans_and_schema(
         token_spans,
         Some(node_spans),
         synthetic_statement_index,
+        coalesce_adjacent_filters,
         budget,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_internal(
     pipeline: &Pipeline,
     options: AnalysisContext<'_>,
@@ -627,6 +632,7 @@ fn analyze_internal(
     token_spans: &[Span],
     node_spans: Option<&NodeSpans>,
     synthetic_statement_index: Option<usize>,
+    coalesce_adjacent_filters: bool,
     budget: &mut CompileBudget,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     analyze_borrowed(
@@ -640,6 +646,7 @@ fn analyze_internal(
         token_spans,
         node_spans,
         synthetic_statement_index,
+        coalesce_adjacent_filters,
         budget,
     )
 }
@@ -656,6 +663,7 @@ pub(crate) fn analyze_borrowed(
     token_spans: &[Span],
     node_spans: Option<&NodeSpans>,
     synthetic_statement_index: Option<usize>,
+    coalesce_adjacent_filters: bool,
     budget: &mut CompileBudget,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     budget.check().map_err(|error| error.bundle())?;
@@ -822,10 +830,33 @@ pub(crate) fn analyze_borrowed(
                 if typed.field_type != ValueType::Bool {
                     return Err(type_error_at("where predicate must be bool", typed.span));
                 }
-                RelationNode::Filter {
-                    input: Box::new(root),
-                    predicate: typed,
-                    columns: columns.clone(),
+                if coalesce_adjacent_filters {
+                    if let RelationNode::Filter { predicate, .. } = &mut root {
+                        let prev = std::mem::replace(
+                            predicate,
+                            TypedExpr {
+                                expr: Expr::Wildcard,
+                                field_type: ValueType::Unknown,
+                                nullable: true,
+                                symbol: None,
+                                span: Span::empty(0),
+                            },
+                        );
+                        *predicate = crate::optimizer::combine_and(prev, typed);
+                        root
+                    } else {
+                        RelationNode::Filter {
+                            input: Box::new(root),
+                            predicate: typed,
+                            columns: columns.clone(),
+                        }
+                    }
+                } else {
+                    RelationNode::Filter {
+                        input: Box::new(root),
+                        predicate: typed,
+                        columns: columns.clone(),
+                    }
                 }
             }
             Statement::Extend { name, expr } => {

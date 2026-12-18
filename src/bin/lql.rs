@@ -9,7 +9,7 @@ fn main() {
 #[cfg(not(target_arch = "wasm32"))]
 mod cli {
     use std::collections::HashMap;
-    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
     use lql_client::{Client, ConnectionConfig, QueryValue};
     use serde_json::json;
@@ -76,7 +76,11 @@ mod cli {
         if args.get(command_index + 1).map(String::as_str) != Some("--stdio") {
             emit_message_error(false, "serve requires --stdio");
         }
-        if let Err(error) = lql::protocol::serve_stdio(BufReader::new(io::stdin()), io::stdout()) {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        if let Err(error) =
+            lql::protocol::serve_stdio(BufReader::new(stdin.lock()), BufWriter::new(stdout.lock()))
+        {
             eprintln!("protocol error: {}", error);
             std::process::exit(1);
         }

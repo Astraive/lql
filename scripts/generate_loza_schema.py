@@ -139,6 +139,9 @@ def generate(loza_spec: Path, defaults_path: Path) -> dict[str, Any]:
     field_names = {field["name"] for field in fields}
     projections: dict[str, dict[str, Any]] = {}
     for physical_name, logical_path in physical["projections"].items():
+        # The collector's private deletion index is not a canonical event field.
+        if physical_name == logical_path == "user_id" and logical_path not in field_names:
+            continue
         if not isinstance(logical_path, str) or logical_path not in field_names:
             raise ValueError(f"Collector projection {physical_name!r} does not map to a canonical event field")
         if logical_path in projections:

@@ -111,6 +111,38 @@ class LogicalTypeTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "first_service.*second_service.*service"):
                 generate_loza_schema.generate(root, defaults)
+
+    def test_generation_omits_only_the_collector_internal_user_index(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event = root / "schemas" / "json" / "event.schema.json"
+            event.parent.mkdir(parents=True)
+            event.write_text(
+                json.dumps({"properties": {"service": {"type": "string"}}}),
+                encoding="utf-8",
+            )
+            defaults = root / "defaults.yaml"
+            defaults.write_text(
+                "duckdb:\n  schema:\n    service: service\n    user_id: user_id\n",
+                encoding="utf-8",
+            )
+            schema = generate_loza_schema.generate(root, defaults)
+            fields = schema["sources"]["events"]["fields"]
+            self.assertEqual([field["name"] for field in fields], ["service"])
+            self.assertEqual(fields[0]["physical"]["column"], "service")
+            self.assertEqual(fields[0]["physical"]["storage"], "projection")
+
+            for mapping in ("other: bogus", "other: user_id", "user_id: bogus"):
+                defaults.write_text(
+                    f"duckdb:\n  schema:\n    {mapping}\n", encoding="utf-8"
+                )
+                with self.subTest(mapping=mapping), self.assertRaisesRegex(
+                    ValueError, "does not map to a canonical event field"
+                ):
+                    generate_loza_schema.generate(root, defaults)
+
     def test_duckdb_must_be_a_mapping(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "defaults.yaml"

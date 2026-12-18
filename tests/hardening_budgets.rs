@@ -288,12 +288,20 @@ fn cross_dialect_single_evaluation_sql_for_between_isempty_isnotempty_and_extend
             .contains(&format!("(COALESCE(q.{msg_ident}, '') = '')")));
         assert_eq!(isempty.parameters.len(), 0);
 
-        let tag_ident = lql::escape::quote_identifier("attrs.tag", target);
+        let tag_expr = match target {
+            Target::DuckDB => "json_extract_string(q.\"attrs\", '$.tag')",
+            Target::ClickHouse => "JSONExtract(q.`attrs`, 'tag', 'Nullable(String)')",
+            Target::PostgreSQL => "(q.\"attrs\"::jsonb #>> ARRAY['tag'])",
+        };
         let isnotempty = render_query("from events | where isnotempty(attrs.tag)", target)
             .expect("isnotempty(dynamic)");
-        assert!(isnotempty
-            .sql
-            .contains(&format!("(COALESCE(q.{tag_ident}, '') != '')")));
+        assert!(
+            isnotempty
+                .sql
+                .contains(&format!("(COALESCE({tag_expr}, '') != '')")),
+            "unexpected SQL for {target:?}: {}",
+            isnotempty.sql
+        );
 
         let null_isempty =
             render_query("from events | where isempty(null)", target).expect("isempty(null)");

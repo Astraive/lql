@@ -324,11 +324,12 @@ fn render_relation_into(
                 expr,
                 columns,
             } => {
-                if !input.columns().is_empty()
-                    && !input.columns().iter().any(|column| column.name == *name)
+                let input_columns = input.columns();
+                if !input_columns.is_empty()
+                    && !input_columns.iter().any(|column| column.name == *name)
                 {
                     ctx.push_str("SELECT q.*, ")?;
-                    render_typed_expr_into(expr, ctx, "q")?;
+                    render_typed_expr_into(expr, ctx, "q", input_columns)?;
                     ctx.push_str(" AS ")?;
                     ctx.push_quoted_ident(name)?;
                     ctx.push_str(" FROM (")?;
@@ -339,7 +340,7 @@ fn render_relation_into(
                             ctx.push_str(", ")?;
                         }
                         if column.name == *name {
-                            render_typed_expr_into(expr, ctx, "q")?;
+                            render_typed_expr_into(expr, ctx, "q", input_columns)?;
                         } else {
                             ctx.push_str("q.")?;
                             ctx.push_quoted_ident(&column.name)?;
@@ -355,9 +356,8 @@ fn render_relation_into(
                 expressions,
                 columns,
             } => {
-                let input_column_count = input.columns().len();
                 ctx.push_str("SELECT ")?;
-                render_projection_values_into(expressions, input_column_count, columns, ctx)?;
+                render_projection_values_into(expressions, input.columns(), columns, ctx)?;
                 ctx.push_str(" FROM (")?;
             }
             RelationNode::Distinct {
@@ -365,20 +365,26 @@ fn render_relation_into(
                 expressions,
                 columns,
             } => {
-                let input_column_count = input.columns().len();
                 ctx.push_str("SELECT DISTINCT ")?;
-                render_projection_values_into(expressions, input_column_count, columns, ctx)?;
+                render_projection_values_into(expressions, input.columns(), columns, ctx)?;
                 ctx.push_str(" FROM (")?;
             }
             RelationNode::Aggregate {
+                input,
                 aggregations,
                 groups,
                 columns,
-                ..
             } => {
                 let agg_plan = plan_aggregations(aggregations, ctx.target)?;
                 agg_needs_outer.push(agg_plan.needs_outer);
-                render_aggregate_prefix_into(&agg_plan, aggregations, groups, columns, ctx)?;
+                render_aggregate_prefix_into(
+                    &agg_plan,
+                    input.columns(),
+                    aggregations,
+                    groups,
+                    columns,
+                    ctx,
+                )?;
             }
             RelationNode::TimeSeries { interval, .. } => {
                 let ts_col = quote_identifier("timestamp", ctx.target);
@@ -430,26 +436,29 @@ fn render_relation_into(
     for node in stages.into_iter().rev() {
         match node {
             RelationNode::Scan { .. } => {}
-            RelationNode::Filter { predicate, .. } => {
+            RelationNode::Filter {
+                input, predicate, ..
+            } => {
                 ctx.push_str(") AS q WHERE ")?;
-                render_typed_expr_into(predicate, ctx, "q")?;
+                render_typed_expr_into(predicate, ctx, "q", input.columns())?;
             }
             RelationNode::Extend { .. }
             | RelationNode::Project { .. }
             | RelationNode::Distinct { .. } => {
                 ctx.push_str(") AS q")?;
             }
-            RelationNode::Aggregate { groups, .. } => {
+            RelationNode::Aggregate { input, groups, .. } => {
                 ctx.push_str(") AS q")?;
                 if !groups.is_empty() {
                     ctx.push_str(" GROUP BY ")?;
                     match ctx.target {
                         Target::ClickHouse => {
+                            let input_columns = input.columns();
                             for (index, expr) in groups.iter().enumerate() {
                                 if index > 0 {
                                     ctx.push_str(", ")?;
                                 }
-                                render_typed_expr_into(expr, ctx, "q")?;
+                                render_typed_expr_into(expr, ctx, "q", input_columns)?;
                             }
                         }
                         Target::DuckDB | Target::PostgreSQL => {
@@ -466,13 +475,14 @@ fn render_relation_into(
                     ctx.push_str(") AS a")?;
                 }
             }
-            RelationNode::Sort { keys, .. } => {
+            RelationNode::Sort { input, keys, .. } => {
+                let input_columns = input.columns();
                 ctx.push_str(") AS q ORDER BY ")?;
                 for (index, (expr, order, nulls)) in keys.iter().enumerate() {
                     if index > 0 {
                         ctx.push_str(", ")?;
                     }
-                    render_typed_expr_into(expr, ctx, "q")?;
+                    render_typed_expr_into(expr, ctx, "q", input_columns)?;
                     ctx.push_char(' ')?;
                     ctx.push_str(&order.to_string())?;
                     ctx.push_char(' ')?;
@@ -617,6 +627,7 @@ fn plan_aggregations<'a>(
 
 fn render_aggregate_prefix_into(
     agg_plan: &AggregateRenderPlan<'_>,
+    input_columns: &[TypedColumn],
     aggregations: &[TypedAggregation],
     groups: &[TypedExpr],
     columns: &[TypedColumn],
@@ -630,7 +641,7 @@ fn render_aggregate_prefix_into(
                 ctx.push_str(", ")?;
             }
             first = false;
-            render_typed_expr_into(expr, ctx, "q")?;
+            render_typed_expr_into(expr, ctx, "q", input_columns)?;
             if let Some(column) = columns.get(index) {
                 ctx.push_str(" AS ")?;
                 ctx.push_quoted_ident(&column.name)?;
@@ -641,7 +652,7 @@ fn render_aggregate_prefix_into(
                 ctx.push_str(", ")?;
             }
             first = false;
-            render_aggregate_into(agg, ctx, "q")?;
+            render_aggregate_into(agg, ctx, "q", input_columns)?;
         }
         return ctx.push_str(" FROM (");
     }
@@ -707,7 +718,7 @@ fn render_aggregate_prefix_into(
             ctx.push_str(", ")?;
         }
         inner_first = false;
-        render_typed_expr_into(expr, ctx, "q")?;
+        render_typed_expr_into(expr, ctx, "q", input_columns)?;
         ctx.push_str(" AS ")?;
         ctx.push_quoted_ident(&format!("__lql_g_{i}"))?;
     }
@@ -722,7 +733,7 @@ fn render_aggregate_prefix_into(
                     ctx.push_str(", ")?;
                 }
                 inner_first = false;
-                render_aggregate_expr_into(agg, ctx, "q")?;
+                render_aggregate_expr_into(agg, ctx, "q", input_columns)?;
                 ctx.push_str(" AS ")?;
                 ctx.push_quoted_ident(&format!("__lql_agg_{idx}"))?;
             }
@@ -737,7 +748,7 @@ fn render_aggregate_prefix_into(
                     match ctx.target {
                         Target::DuckDB => {
                             ctx.push_str("quantile_cont(")?;
-                            render_typed_expr_into(batch.arg, ctx, "q")?;
+                            render_typed_expr_into(batch.arg, ctx, "q", input_columns)?;
                             ctx.push_str(", [")?;
                             for (j, (_, pct)) in batch.members.iter().enumerate() {
                                 if j > 0 {
@@ -756,7 +767,7 @@ fn render_aggregate_prefix_into(
                                 ctx.push_bind(ValueType::Float, json!(pct))?;
                             }
                             ctx.push_str(")(")?;
-                            render_typed_expr_into(batch.arg, ctx, "q")?;
+                            render_typed_expr_into(batch.arg, ctx, "q", input_columns)?;
                             ctx.push_char(')')?;
                         }
                         Target::PostgreSQL => {
@@ -768,7 +779,7 @@ fn render_aggregate_prefix_into(
                                 ctx.push_bind(ValueType::Float, json!(pct))?;
                             }
                             ctx.push_str("]::double precision[]) WITHIN GROUP (ORDER BY ")?;
-                            render_typed_expr_into(batch.arg, ctx, "q")?;
+                            render_typed_expr_into(batch.arg, ctx, "q", input_columns)?;
                             ctx.push_char(')')?;
                         }
                     }
@@ -784,7 +795,12 @@ fn render_aggregate_prefix_into(
                     }
                     inner_first = false;
                     ctx.push_str("array_agg(")?;
-                    render_typed_expr_into(agg_plan.pg_last_args[*last_index], ctx, "q")?;
+                    render_typed_expr_into(
+                        agg_plan.pg_last_args[*last_index],
+                        ctx,
+                        "q",
+                        input_columns,
+                    )?;
                     ctx.push_str(") AS ")?;
                     ctx.push_quoted_ident(&format!("__lql_last_{last_index}"))?;
                 }
@@ -799,37 +815,38 @@ fn render_aggregate_expr_into(
     agg: &TypedAggregation,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
     match (&agg.function, agg.arg.as_ref()) {
         (AggFunction::Count, None) => ctx.push_str("COUNT(*)")?,
         (AggFunction::Count, Some(value)) => {
             ctx.push_str("COUNT(")?;
-            render_typed_expr_into(value, ctx, alias)?;
+            render_typed_expr_into(value, ctx, alias, input_columns)?;
             ctx.push_char(')')?;
         }
         (AggFunction::DCount, Some(value)) => {
             ctx.push_str("COUNT(DISTINCT ")?;
-            render_typed_expr_into(value, ctx, alias)?;
+            render_typed_expr_into(value, ctx, alias, input_columns)?;
             ctx.push_char(')')?;
         }
         (AggFunction::Sum, Some(value)) => {
             ctx.push_str("SUM(")?;
-            render_typed_expr_into(value, ctx, alias)?;
+            render_typed_expr_into(value, ctx, alias, input_columns)?;
             ctx.push_char(')')?;
         }
         (AggFunction::Avg, Some(value)) => {
             ctx.push_str("AVG(")?;
-            render_typed_expr_into(value, ctx, alias)?;
+            render_typed_expr_into(value, ctx, alias, input_columns)?;
             ctx.push_char(')')?;
         }
         (AggFunction::Min, Some(value)) => {
             ctx.push_str("MIN(")?;
-            render_typed_expr_into(value, ctx, alias)?;
+            render_typed_expr_into(value, ctx, alias, input_columns)?;
             ctx.push_char(')')?;
         }
         (AggFunction::Max, Some(value)) => {
             ctx.push_str("MAX(")?;
-            render_typed_expr_into(value, ctx, alias)?;
+            render_typed_expr_into(value, ctx, alias, input_columns)?;
             ctx.push_char(')')?;
         }
         // FIRST_VALUE/LAST_VALUE are window functions that require an OVER()
@@ -838,36 +855,36 @@ fn render_aggregate_expr_into(
         (AggFunction::First, Some(value)) => match ctx.target {
             Target::DuckDB => {
                 ctx.push_str("FIRST(")?;
-                render_typed_expr_into(value, ctx, alias)?;
+                render_typed_expr_into(value, ctx, alias, input_columns)?;
                 ctx.push_char(')')?;
             }
             Target::ClickHouse => {
                 ctx.push_str("any_respect_nulls(")?;
-                render_typed_expr_into(value, ctx, alias)?;
+                render_typed_expr_into(value, ctx, alias, input_columns)?;
                 ctx.push_char(')')?;
             }
             Target::PostgreSQL => {
                 ctx.push_str("(array_agg(")?;
-                render_typed_expr_into(value, ctx, alias)?;
+                render_typed_expr_into(value, ctx, alias, input_columns)?;
                 ctx.push_str("))[1]")?;
             }
         },
         (AggFunction::Last, Some(value)) => match ctx.target {
             Target::DuckDB => {
                 ctx.push_str("LAST(")?;
-                render_typed_expr_into(value, ctx, alias)?;
+                render_typed_expr_into(value, ctx, alias, input_columns)?;
                 ctx.push_char(')')?;
             }
             Target::ClickHouse => {
                 ctx.push_str("anyLast_respect_nulls(")?;
-                render_typed_expr_into(value, ctx, alias)?;
+                render_typed_expr_into(value, ctx, alias, input_columns)?;
                 ctx.push_char(')')?;
             }
             Target::PostgreSQL => {
                 ctx.push_str("(array_agg(")?;
-                render_typed_expr_into(value, ctx, alias)?;
+                render_typed_expr_into(value, ctx, alias, input_columns)?;
                 ctx.push_str("))[array_length(array_agg(")?;
-                render_typed_expr_into(value, ctx, alias)?;
+                render_typed_expr_into(value, ctx, alias, input_columns)?;
                 ctx.push_str("), 1)]")?;
             }
         },
@@ -876,7 +893,7 @@ fn render_aggregate_expr_into(
             match ctx.target {
                 Target::DuckDB => {
                     ctx.push_str("quantile_cont(")?;
-                    render_typed_expr_into(value, ctx, alias)?;
+                    render_typed_expr_into(value, ctx, alias, input_columns)?;
                     ctx.push_str(", ")?;
                     ctx.push_bind(ValueType::Float, json!(pct))?;
                     ctx.push_char(')')?;
@@ -885,14 +902,14 @@ fn render_aggregate_expr_into(
                     ctx.push_str("quantile(")?;
                     ctx.push_bind(ValueType::Float, json!(pct))?;
                     ctx.push_str(")(")?;
-                    render_typed_expr_into(value, ctx, alias)?;
+                    render_typed_expr_into(value, ctx, alias, input_columns)?;
                     ctx.push_char(')')?;
                 }
                 Target::PostgreSQL => {
                     ctx.push_str("percentile_cont(")?;
                     ctx.push_bind(ValueType::Float, json!(pct))?;
                     ctx.push_str(") WITHIN GROUP (ORDER BY ")?;
-                    render_typed_expr_into(value, ctx, alias)?;
+                    render_typed_expr_into(value, ctx, alias, input_columns)?;
                     ctx.push_char(')')?;
                 }
             }
@@ -912,18 +929,102 @@ fn render_aggregate_into(
     agg: &TypedAggregation,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
-    render_aggregate_expr_into(agg, ctx, alias)?;
+    render_aggregate_expr_into(agg, ctx, alias, input_columns)?;
     ctx.push_str(" AS ")?;
     ctx.push_quoted_ident(&agg.alias)
+}
+
+fn render_attrs_column_into(
+    name: &str,
+    alias: &str,
+    span: Span,
+    ctx: &mut RenderContext,
+) -> Result<(), DiagnosticBundle> {
+    let path = name.strip_prefix("attrs.").unwrap_or("");
+    let segments: Vec<&str> = path.split('.').collect();
+    if path.is_empty()
+        || !crate::escape::is_safe_schema_name(path)
+        || segments
+            .iter()
+            .any(|segment| segment.is_empty() || !crate::escape::is_safe_schema_name(segment))
+    {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL102",
+            format!("invalid attrs field path '{name}'"),
+            Some(span),
+        )));
+    }
+    let target = ctx.target;
+    match target {
+        Target::DuckDB => {
+            ctx.push_str("json_extract_string(")?;
+            ctx.push_str(alias)?;
+            ctx.push_char('.')?;
+            ctx.push_quoted_ident("attrs")?;
+            ctx.push_str(", '$.")?;
+            for (index, segment) in segments.iter().enumerate() {
+                if index > 0 {
+                    ctx.push_char('.')?;
+                }
+                let escaped = crate::escape::escape_string_literal(segment, target);
+                ctx.push_str(&escaped)?;
+            }
+            ctx.push_str("')")
+        }
+        Target::ClickHouse => {
+            ctx.push_str("JSONExtract(")?;
+            ctx.push_str(alias)?;
+            ctx.push_char('.')?;
+            ctx.push_quoted_ident("attrs")?;
+            ctx.push_str(", ")?;
+            for (index, segment) in segments.iter().enumerate() {
+                if index > 0 {
+                    ctx.push_str(", ")?;
+                }
+                ctx.push_char('\'')?;
+                let escaped = crate::escape::escape_string_literal(segment, target);
+                ctx.push_str(&escaped)?;
+                ctx.push_char('\'')?;
+            }
+            ctx.push_str(", 'Nullable(String)')")
+        }
+        Target::PostgreSQL => {
+            ctx.push_char('(')?;
+            ctx.push_str(alias)?;
+            ctx.push_char('.')?;
+            ctx.push_quoted_ident("attrs")?;
+            ctx.push_str("::jsonb #>> ARRAY[")?;
+            for (index, segment) in segments.iter().enumerate() {
+                if index > 0 {
+                    ctx.push_str(", ")?;
+                }
+                ctx.push_char('\'')?;
+                let escaped = crate::escape::escape_string_literal(segment, target);
+                ctx.push_str(&escaped)?;
+                ctx.push_char('\'')?;
+            }
+            ctx.push_str("])")
+        }
+    }
 }
 
 fn render_typed_expr_into(
     expr: &TypedExpr,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
-    render_expr_into_with_depth(&expr.expr, Some(&expr.field_type), expr.span, ctx, alias, 0)
+    render_expr_into_with_depth(
+        &expr.expr,
+        Some(&expr.field_type),
+        expr.span,
+        ctx,
+        alias,
+        input_columns,
+        0,
+    )
 }
 
 fn render_expr_into(
@@ -932,8 +1033,9 @@ fn render_expr_into(
     span: Span,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
-    render_expr_into_with_depth(expr, root_field_type, span, ctx, alias, 0)
+    render_expr_into_with_depth(expr, root_field_type, span, ctx, alias, input_columns, 0)
 }
 
 fn render_expr_into_with_depth(
@@ -942,6 +1044,7 @@ fn render_expr_into_with_depth(
     span: Span,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
     depth: usize,
 ) -> Result<(), DiagnosticBundle> {
     if depth > ctx.max_expr_depth {
@@ -952,12 +1055,22 @@ fn render_expr_into_with_depth(
     }
     let next_depth = depth + 1;
     match expr {
-        Expr::Alias { expr, .. } => {
-            render_expr_into_with_depth(expr, None, Span::empty(0), ctx, alias, next_depth)
-        }
+        Expr::Alias { expr, .. } => render_expr_into_with_depth(
+            expr,
+            None,
+            Span::empty(0),
+            ctx,
+            alias,
+            input_columns,
+            next_depth,
+        ),
         Expr::Column(name) => {
             if name == "*" {
                 ctx.push_char('*')
+            } else if name.starts_with("attrs.")
+                && !input_columns.iter().any(|column| column.name == *name)
+            {
+                render_attrs_column_into(name, alias, span, ctx)
             } else {
                 ctx.push_str(alias)?;
                 ctx.push_char('.')?;
@@ -976,14 +1089,30 @@ fn render_expr_into_with_depth(
                 UnaryOp::Not => ctx.push_str("NOT (")?,
                 UnaryOp::Neg => ctx.push_str("-(")?,
             }
-            render_expr_into_with_depth(inner, None, Span::empty(0), ctx, alias, next_depth)?;
+            render_expr_into_with_depth(
+                inner,
+                None,
+                Span::empty(0),
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             ctx.push_char(')')
         }
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
                 let value = if is_null_expr(left) { right } else { left };
                 ctx.push_char('(')?;
-                render_expr_into_with_depth(value, None, Span::empty(0), ctx, alias, next_depth)?;
+                render_expr_into_with_depth(
+                    value,
+                    None,
+                    Span::empty(0),
+                    ctx,
+                    alias,
+                    input_columns,
+                    next_depth,
+                )?;
                 ctx.push_str(if matches!(op, BinOp::Neq) {
                     " IS NOT NULL)"
                 } else {
@@ -1030,6 +1159,7 @@ fn render_expr_into_with_depth(
                     Span::empty(0),
                     ctx,
                     alias,
+                    input_columns,
                     next_depth,
                 )?;
                 for (bin_op, rhs) in spine.into_iter().rev() {
@@ -1040,7 +1170,15 @@ fn render_expr_into_with_depth(
                         ctx.push_str(&bin_op.to_string())?;
                         ctx.push_char(' ')?;
                     }
-                    render_expr_into_with_depth(rhs, None, Span::empty(0), ctx, alias, next_depth)?;
+                    render_expr_into_with_depth(
+                        rhs,
+                        None,
+                        Span::empty(0),
+                        ctx,
+                        alias,
+                        input_columns,
+                        next_depth,
+                    )?;
                     ctx.push_char(')')?;
                 }
                 return Ok(());
@@ -1050,62 +1188,62 @@ fn render_expr_into_with_depth(
                 BinOp::Contains | BinOp::Has => match ctx.target {
                     Target::DuckDB => {
                         ctx.push_str("contains(")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(", ")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_char(')')?;
                     }
                     Target::ClickHouse => {
                         ctx.push_str("position(")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(", ")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(") > 0")?;
                     }
                     Target::PostgreSQL => {
                         ctx.push_str("POSITION(")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(" IN ")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(") > 0")?;
                     }
                 },
                 BinOp::StartsWith => match ctx.target {
                     Target::DuckDB | Target::PostgreSQL => {
                         ctx.push_str("starts_with(")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(", ")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_char(')')?;
                     }
                     Target::ClickHouse => {
                         ctx.push_str("startsWith(")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(", ")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_char(')')?;
                     }
                 },
                 BinOp::EndsWith => match ctx.target {
                     Target::DuckDB => {
                         ctx.push_str("ends_with(")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(", ")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_char(')')?;
                     }
                     Target::ClickHouse => {
                         ctx.push_str("endsWith(")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(", ")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_char(')')?;
                     }
                     Target::PostgreSQL => {
                         ctx.push_str("starts_with(reverse(")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str("), reverse(")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str("))")?;
                     }
                 },
@@ -1115,9 +1253,9 @@ fn render_expr_into_with_depth(
                             ctx.push_str("NOT ")?;
                         }
                         ctx.push_str("regexp_matches(")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(", ")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_char(')')?;
                     }
                     Target::ClickHouse => {
@@ -1125,33 +1263,33 @@ fn render_expr_into_with_depth(
                             ctx.push_str("NOT ")?;
                         }
                         ctx.push_str("match(")?;
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(", ")?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_char(')')?;
                     }
                     Target::PostgreSQL => {
-                        render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                         ctx.push_str(if matches!(op, BinOp::NotMatches) {
                             " !~ "
                         } else {
                             " ~ "
                         })?;
-                        render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                     }
                 },
                 BinOp::Div if ctx.target == Target::PostgreSQL => {
                     ctx.push_str("CAST(")?;
-                    render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                    render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                     ctx.push_str(" AS DOUBLE PRECISION) / ")?;
-                    render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                    render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                 }
                 _ => {
-                    render_expr_into(left, None, Span::empty(0), ctx, alias)?;
+                    render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                     ctx.push_char(' ')?;
                     ctx.push_str(&op.to_string())?;
                     ctx.push_char(' ')?;
-                    render_expr_into(right, None, Span::empty(0), ctx, alias)?;
+                    render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                 }
             }
             ctx.push_char(')')
@@ -1167,13 +1305,29 @@ fn render_expr_into_with_depth(
             if wrap_ch_null {
                 ctx.push_char('(')?;
             }
-            render_expr_into_with_depth(value, None, Span::empty(0), ctx, alias, next_depth)?;
+            render_expr_into_with_depth(
+                value,
+                None,
+                Span::empty(0),
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             ctx.push_str(if *negated { " NOT IN (" } else { " IN (" })?;
             for (index, item) in values.iter().enumerate() {
                 if index > 0 {
                     ctx.push_str(", ")?;
                 }
-                render_expr_into_with_depth(item, None, Span::empty(0), ctx, alias, next_depth)?;
+                render_expr_into_with_depth(
+                    item,
+                    None,
+                    Span::empty(0),
+                    ctx,
+                    alias,
+                    input_columns,
+                    next_depth,
+                )?;
             }
             ctx.push_char(')')?;
             if wrap_ch_null {
@@ -1188,15 +1342,39 @@ fn render_expr_into_with_depth(
             negated,
         } => {
             ctx.push_char('(')?;
-            render_expr_into_with_depth(value, None, Span::empty(0), ctx, alias, next_depth)?;
+            render_expr_into_with_depth(
+                value,
+                None,
+                Span::empty(0),
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             ctx.push_str(if *negated {
                 " NOT BETWEEN "
             } else {
                 " BETWEEN "
             })?;
-            render_expr_into_with_depth(low, None, Span::empty(0), ctx, alias, next_depth)?;
+            render_expr_into_with_depth(
+                low,
+                None,
+                Span::empty(0),
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             ctx.push_str(" AND ")?;
-            render_expr_into_with_depth(high, None, Span::empty(0), ctx, alias, next_depth)?;
+            render_expr_into_with_depth(
+                high,
+                None,
+                Span::empty(0),
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             ctx.push_char(')')
         }
         Expr::Function { name, args } => {
@@ -1218,11 +1396,11 @@ fn render_expr_into_with_depth(
             match lower.as_str() {
                 "if" => {
                     ctx.push_str("CASE WHEN ")?;
-                    render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                    render_expr_into(&args[0], None, Span::empty(0), ctx, alias, input_columns)?;
                     ctx.push_str(" THEN ")?;
-                    render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                    render_expr_into(&args[1], None, Span::empty(0), ctx, alias, input_columns)?;
                     ctx.push_str(" ELSE ")?;
-                    render_expr_into(&args[2], None, Span::empty(0), ctx, alias)?;
+                    render_expr_into(&args[2], None, Span::empty(0), ctx, alias, input_columns)?;
                     ctx.push_str(" END")
                 }
                 "ago" => {
@@ -1230,93 +1408,138 @@ fn render_expr_into_with_depth(
                         Target::DuckDB => ctx.push_str("CAST(NOW() AS TIMESTAMP) - ")?,
                         Target::ClickHouse | Target::PostgreSQL => ctx.push_str("NOW() - ")?,
                     }
-                    render_expr_into(&args[0], None, Span::empty(0), ctx, alias)
+                    render_expr_into(&args[0], None, Span::empty(0), ctx, alias, input_columns)
                 }
-                "tolower" => render_unary_fn_into("LOWER(", &args[0], ")", ctx, alias),
-                "toupper" => render_unary_fn_into("UPPER(", &args[0], ")", ctx, alias),
-                "strlen" => render_unary_fn_into("LENGTH(", &args[0], ")", ctx, alias),
-                "trim" => render_unary_fn_into("TRIM(", &args[0], ")", ctx, alias),
+                "tolower" => {
+                    render_unary_fn_into("LOWER(", &args[0], ")", ctx, alias, input_columns)
+                }
+                "toupper" => {
+                    render_unary_fn_into("UPPER(", &args[0], ")", ctx, alias, input_columns)
+                }
+                "strlen" => {
+                    render_unary_fn_into("LENGTH(", &args[0], ")", ctx, alias, input_columns)
+                }
+                "trim" => render_unary_fn_into("TRIM(", &args[0], ")", ctx, alias, input_columns),
                 "substring" => {
                     let prefix = match ctx.target {
                         Target::DuckDB => "SUBSTRING(",
                         Target::ClickHouse => "substring(",
                         Target::PostgreSQL => "SUBSTR(",
                     };
-                    render_args_fn_into(prefix, args, ctx, alias)
+                    render_args_fn_into(prefix, args, ctx, alias, input_columns)
                 }
-                "typeof" => render_typeof_into(&args[0], ctx, alias),
+                "typeof" => render_typeof_into(&args[0], ctx, alias, input_columns),
                 "replace" => {
                     let prefix = match ctx.target {
                         Target::DuckDB | Target::PostgreSQL => "REPLACE(",
                         Target::ClickHouse => "replaceAll(",
                     };
-                    render_args_fn_into(prefix, args, ctx, alias)
+                    render_args_fn_into(prefix, args, ctx, alias, input_columns)
                 }
                 "to_string" => match ctx.target {
-                    Target::DuckDB => {
-                        render_unary_fn_into("CAST(", &args[0], " AS VARCHAR)", ctx, alias)
-                    }
+                    Target::DuckDB => render_unary_fn_into(
+                        "CAST(",
+                        &args[0],
+                        " AS VARCHAR)",
+                        ctx,
+                        alias,
+                        input_columns,
+                    ),
                     Target::ClickHouse => {
-                        render_unary_fn_into("toString(", &args[0], ")", ctx, alias)
+                        render_unary_fn_into("toString(", &args[0], ")", ctx, alias, input_columns)
                     }
-                    Target::PostgreSQL => {
-                        render_unary_fn_into("CAST(", &args[0], " AS TEXT)", ctx, alias)
-                    }
+                    Target::PostgreSQL => render_unary_fn_into(
+                        "CAST(",
+                        &args[0],
+                        " AS TEXT)",
+                        ctx,
+                        alias,
+                        input_columns,
+                    ),
                 },
                 "to_int" => match ctx.target {
-                    Target::DuckDB | Target::PostgreSQL => {
-                        render_unary_fn_into("CAST(", &args[0], " AS BIGINT)", ctx, alias)
-                    }
+                    Target::DuckDB | Target::PostgreSQL => render_unary_fn_into(
+                        "CAST(",
+                        &args[0],
+                        " AS BIGINT)",
+                        ctx,
+                        alias,
+                        input_columns,
+                    ),
                     Target::ClickHouse => {
-                        render_unary_fn_into("toInt64(", &args[0], ")", ctx, alias)
+                        render_unary_fn_into("toInt64(", &args[0], ")", ctx, alias, input_columns)
                     }
                 },
                 "to_float" => match ctx.target {
-                    Target::DuckDB => {
-                        render_unary_fn_into("CAST(", &args[0], " AS DOUBLE)", ctx, alias)
-                    }
+                    Target::DuckDB => render_unary_fn_into(
+                        "CAST(",
+                        &args[0],
+                        " AS DOUBLE)",
+                        ctx,
+                        alias,
+                        input_columns,
+                    ),
                     Target::ClickHouse => {
-                        render_unary_fn_into("toFloat64(", &args[0], ")", ctx, alias)
+                        render_unary_fn_into("toFloat64(", &args[0], ")", ctx, alias, input_columns)
                     }
-                    Target::PostgreSQL => {
-                        render_unary_fn_into("CAST(", &args[0], " AS DOUBLE PRECISION)", ctx, alias)
-                    }
+                    Target::PostgreSQL => render_unary_fn_into(
+                        "CAST(",
+                        &args[0],
+                        " AS DOUBLE PRECISION)",
+                        ctx,
+                        alias,
+                        input_columns,
+                    ),
                 },
-                "abs" => render_unary_fn_into("ABS(", &args[0], ")", ctx, alias),
+                "abs" => render_unary_fn_into("ABS(", &args[0], ")", ctx, alias, input_columns),
                 "round" => {
                     if ctx.target == Target::PostgreSQL && args.len() == 2 {
                         ctx.push_str("CAST(ROUND(CAST(")?;
-                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[0],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(" AS NUMERIC), CAST(")?;
-                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[1],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(" AS INTEGER)) AS DOUBLE PRECISION)")
                     } else {
-                        render_args_fn_into("ROUND(", args, ctx, alias)
+                        render_args_fn_into("ROUND(", args, ctx, alias, input_columns)
                     }
                 }
-                "floor" => render_unary_fn_into("FLOOR(", &args[0], ")", ctx, alias),
-                "ceil" => render_unary_fn_into("CEIL(", &args[0], ")", ctx, alias),
-                "sqrt" => render_unary_fn_into("SQRT(", &args[0], ")", ctx, alias),
+                "floor" => render_unary_fn_into("FLOOR(", &args[0], ")", ctx, alias, input_columns),
+                "ceil" => render_unary_fn_into("CEIL(", &args[0], ")", ctx, alias, input_columns),
+                "sqrt" => render_unary_fn_into("SQRT(", &args[0], ")", ctx, alias, input_columns),
                 "log" => {
                     let prefix = match ctx.target {
                         Target::DuckDB | Target::PostgreSQL => "LN(",
                         Target::ClickHouse => "log(",
                     };
-                    render_unary_fn_into(prefix, &args[0], ")", ctx, alias)
+                    render_unary_fn_into(prefix, &args[0], ")", ctx, alias, input_columns)
                 }
-                "coalesce" => render_args_fn_into("COALESCE(", args, ctx, alias),
+                "coalesce" => render_args_fn_into("COALESCE(", args, ctx, alias, input_columns),
                 "now" => match ctx.target {
                     Target::DuckDB => ctx.push_str("CAST(NOW() AS TIMESTAMP)"),
                     _ => ctx.push_str("NOW()"),
                 },
                 "isempty" => {
                     ctx.push_str("(COALESCE(")?;
-                    render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                    render_expr_into(&args[0], None, Span::empty(0), ctx, alias, input_columns)?;
                     ctx.push_str(", '') = '')")
                 }
                 "isnotempty" => {
                     ctx.push_str("(COALESCE(")?;
-                    render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                    render_expr_into(&args[0], None, Span::empty(0), ctx, alias, input_columns)?;
                     ctx.push_str(", '') != '')")
                 }
                 "array_length" => {
@@ -1325,55 +1548,153 @@ fn render_expr_into_with_depth(
                         Target::ClickHouse => "length(",
                         Target::PostgreSQL => "CARDINALITY(",
                     };
-                    render_unary_fn_into(prefix, &args[0], ")", ctx, alias)
+                    render_unary_fn_into(prefix, &args[0], ")", ctx, alias, input_columns)
                 }
                 "split" => match ctx.target {
                     Target::DuckDB => {
                         ctx.push_str("STRING_SPLIT(")?;
-                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[0],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(", ")?;
-                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[1],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_char(')')
                     }
                     Target::ClickHouse => {
                         ctx.push_str("if(isNull(")?;
-                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[0],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(") OR isNull(")?;
-                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[1],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str("), emptyArrayString(), splitByString(ifNull(")?;
-                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[1],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(", ''), ifNull(")?;
-                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[0],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(", '')))")
                     }
                     Target::PostgreSQL => {
                         ctx.push_str("string_to_array(")?;
-                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[0],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(", ")?;
-                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[1],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_char(')')
                     }
                 },
                 "bin" => match ctx.target {
                     Target::DuckDB => {
                         ctx.push_str("time_bucket(")?;
-                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[1],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(", ")?;
-                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[0],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_char(')')
                     }
                     Target::ClickHouse => {
                         ctx.push_str("toStartOfInterval(")?;
-                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[0],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(", ")?;
-                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[1],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_char(')')
                     }
                     Target::PostgreSQL => {
                         ctx.push_str("date_bin(")?;
-                        render_expr_into(&args[1], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[1],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(", ")?;
-                        render_expr_into(&args[0], None, Span::empty(0), ctx, alias)?;
+                        render_expr_into(
+                            &args[0],
+                            None,
+                            Span::empty(0),
+                            ctx,
+                            alias,
+                            input_columns,
+                        )?;
                         ctx.push_str(", TIMESTAMP 'epoch')")
                     }
                 },
@@ -1393,9 +1714,10 @@ fn render_unary_fn_into(
     suffix: &str,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
     ctx.push_str(prefix)?;
-    render_expr_into(arg, None, Span::empty(0), ctx, alias)?;
+    render_expr_into(arg, None, Span::empty(0), ctx, alias, input_columns)?;
     ctx.push_str(suffix)
 }
 
@@ -1404,13 +1726,14 @@ fn render_args_fn_into(
     args: &[Expr],
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
     ctx.push_str(prefix)?;
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
             ctx.push_str(", ")?;
         }
-        render_expr_into(arg, None, Span::empty(0), ctx, alias)?;
+        render_expr_into(arg, None, Span::empty(0), ctx, alias, input_columns)?;
     }
     ctx.push_char(')')
 }
@@ -1419,20 +1742,29 @@ fn render_typeof_into(
     arg: &Expr,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
     let push_type_expr = |ctx: &mut RenderContext| -> Result<(), DiagnosticBundle> {
         match ctx.target {
-            Target::DuckDB => render_unary_fn_into("LOWER(TYPEOF(", arg, "))", ctx, alias),
+            Target::DuckDB => {
+                render_unary_fn_into("LOWER(TYPEOF(", arg, "))", ctx, alias, input_columns)
+            }
             Target::ClickHouse => render_unary_fn_into(
                 "lower(replaceRegexpOne(replaceRegexpOne(toTypeName(",
                 arg,
                 "), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1'))",
                 ctx,
                 alias,
+                input_columns,
             ),
-            Target::PostgreSQL => {
-                render_unary_fn_into("LOWER(CAST(pg_typeof(", arg, ") AS TEXT))", ctx, alias)
-            }
+            Target::PostgreSQL => render_unary_fn_into(
+                "LOWER(CAST(pg_typeof(",
+                arg,
+                ") AS TEXT))",
+                ctx,
+                alias,
+                input_columns,
+            ),
         }
     };
 
@@ -1541,16 +1873,17 @@ fn render_typeof_into(
 
 fn render_projection_values_into(
     expressions: &[TypedExpr],
-    input_column_count: usize,
+    input_columns: &[TypedColumn],
     columns: &[TypedColumn],
     ctx: &mut RenderContext,
 ) -> Result<(), DiagnosticBundle> {
+    let input_column_count = input_columns.len();
     let mut column_index = 0usize;
     for (index, expression) in expressions.iter().enumerate() {
         if index > 0 {
             ctx.push_str(", ")?;
         }
-        render_typed_expr_into(expression, ctx, "q")?;
+        render_typed_expr_into(expression, ctx, "q", input_columns)?;
         if expression.expr.is_wildcard() {
             column_index = column_index.saturating_add(input_column_count);
         } else {
@@ -2475,5 +2808,96 @@ mod tests {
             "unexpected ClickHouse ago() SQL: {}",
             clickhouse.sql
         );
+    }
+
+    #[test]
+    fn attrs_paths_compile_to_dialect_json_extraction() {
+        let query = r#"from events | where attrs.region = "us-east" and attrs.http.host = "api.loza.dev" | summarize count() by attrs.http.host | sort attrs.http.host asc"#;
+        let pipeline = crate::parse(query).unwrap();
+
+        // DuckDB
+        let mut duckdb_opts = crate::ir::AnalysisOptions::duckdb();
+        duckdb_opts.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
+        let duckdb_typed = crate::ir::analyze(&pipeline, &duckdb_opts).unwrap();
+        let duckdb_sql = render(&duckdb_typed, Target::DuckDB).unwrap().sql;
+        assert!(
+            duckdb_sql.contains("json_extract_string(q.\"attrs\", '$.region')"),
+            "unexpected DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql.contains("json_extract_string(q.\"attrs\", '$.http.host')"),
+            "unexpected DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql
+                .contains("json_extract_string(q.\"attrs\", '$.http.host') AS \"attrs.http.host\""),
+            "expected aliased attrs group in DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql.contains("ORDER BY q.\"attrs.http.host\" ASC"),
+            "expected post-aggregate sort to reference materialized alias in DuckDB SQL: {duckdb_sql}"
+        );
+
+        // ClickHouse
+        let mut ch_opts = crate::ir::AnalysisOptions::clickhouse();
+        ch_opts.schema = crate::schema::Schema::loza_v1(Target::ClickHouse);
+        let ch_typed = crate::ir::analyze(&pipeline, &ch_opts).unwrap();
+        let ch_sql = render(&ch_typed, Target::ClickHouse).unwrap().sql;
+        assert!(
+            ch_sql.contains("JSONExtract(q.`attrs`, 'region', 'Nullable(String)')"),
+            "unexpected ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
+            "unexpected ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains(
+                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `attrs.http.host`"
+            ),
+            "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("GROUP BY JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
+            "expected unaliased GROUP BY expression in ClickHouse SQL: {ch_sql}"
+        );
+
+        // PostgreSQL
+        let mut pg_opts = crate::ir::AnalysisOptions::postgres();
+        pg_opts.schema = crate::schema::Schema::loza_v1(Target::PostgreSQL);
+        let pg_typed = crate::ir::analyze(&pipeline, &pg_opts).unwrap();
+        let pg_sql = render(&pg_typed, Target::PostgreSQL).unwrap().sql;
+        assert!(
+            pg_sql.contains("(q.\"attrs\"::jsonb #>> ARRAY['region'])"),
+            "unexpected PostgreSQL SQL: {pg_sql}"
+        );
+        assert!(
+            pg_sql.contains("(q.\"attrs\"::jsonb #>> ARRAY['http', 'host'])"),
+            "unexpected PostgreSQL SQL: {pg_sql}"
+        );
+        assert!(
+            pg_sql
+                .contains("(q.\"attrs\"::jsonb #>> ARRAY['http', 'host']) AS \"attrs.http.host\""),
+            "expected aliased attrs group in PostgreSQL SQL: {pg_sql}"
+        );
+    }
+
+    #[test]
+    fn attrs_reference_returns_lql102_after_summarize_or_project_drops_attrs() {
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
+
+        let after_summarize = crate::parse(
+            r#"from events | summarize count() by service | where attrs.region = "us-east""#,
+        )
+        .unwrap();
+        let err = crate::ir::analyze(&after_summarize, &options).unwrap_err();
+        assert_eq!(err.diagnostics[0].code, "LQL102");
+
+        let after_project =
+            crate::parse(r#"from events | project service, level | where attrs.http.host = "api""#)
+                .unwrap();
+        let err = crate::ir::analyze(&after_project, &options).unwrap_err();
+        assert_eq!(err.diagnostics[0].code, "LQL102");
     }
 }

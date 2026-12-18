@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+const LOZA_V1_SOURCE_REVISION: &str =
+    "https://github.com/Astraive/loza/spec/schemas/json/event.schema.json";
+
+fn is_loza_v1_events_schema(document: &Value, source: &str) -> bool {
+    source == "events"
+        && document.get("source_revision").and_then(Value::as_str) == Some(LOZA_V1_SOURCE_REVISION)
+}
+
 /// Metadata for a single field in the Loza event schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldInfo {
@@ -190,6 +198,7 @@ impl Schema {
                 "source '{source}' has too many fields (limit {MAX_SCHEMA_FIELDS})"
             ));
         }
+        let is_loza_events = is_loza_v1_events_schema(document, source);
         let mut columns = HashMap::with_capacity(fields.len());
         let mut nullability = HashMap::with_capacity(fields.len());
         let mut sensitivity = HashSet::new();
@@ -260,14 +269,17 @@ impl Schema {
                 name.to_string(),
                 (physical_column.to_string(), storage.to_string()),
             );
-            let (field_type, is_nested) = if name == "collector" && field_type == FieldType::Object
+            let (field_type, is_nested) = if is_loza_events
+                && name == "collector"
+                && field_type == FieldType::Object
+                && storage == "raw"
             {
-                // Trusted scope filters (`apply_scope_filter`) and collector-synthesized
-                // v1 schema documents compare `collector` against a string slug
-                // (e.g. `collector = 'demo'`), even though the canonical event schema
-                // models `collector` as an object. Normalize it to `FieldType::String`
-                // so raw JSON extraction yields comparable text across DuckDB,
-                // ClickHouse, and PostgreSQL for both bundled and explicit schemas.
+                // Trusted scope filters (`apply_scope_filter`) compare `collector`
+                // against a string slug (e.g. `collector = 'demo'`), even though the
+                // canonical Loza v1 event schema models `collector` as a raw object.
+                // Restrict this compatibility normalization to the known Loza v1
+                // `events` schema so custom schemas declaring a structured `collector`
+                // object preserve their declared type and structure.
                 (FieldType::String, false)
             } else {
                 (
@@ -1534,9 +1546,10 @@ mod sql_injection_regression_tests {
     }
 
     #[test]
-    fn explicit_schema_document_normalizes_raw_object_collector_to_string() {
+    fn explicit_loza_v1_schema_document_normalizes_raw_object_collector_to_string() {
         let document = json!({
             "schema_version": "v1",
+            "source_revision": LOZA_V1_SOURCE_REVISION,
             "sources": {
                 "events": {
                     "physical": "events",
@@ -1575,6 +1588,98 @@ mod sql_injection_regression_tests {
             schema.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
             "(\"events\".\"raw\"::jsonb ->> 'collector')"
         );
+    }
+
+    #[test]
+    fn custom_schema_document_preserves_structured_object_collector() {
+        let custom_without_revision = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "collector",
+                            "field_type": "object",
+                            "nullable": true,
+                            "structured": true,
+                            "physical": { "column": "raw", "storage": "raw" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema =
+            Schema::from_document(&custom_without_revision, "events").expect("valid custom schema");
+        let collector = schema.columns.get("collector").expect("collector field");
+        assert_eq!(collector.field_type, FieldType::Object);
+        assert!(collector.is_nested);
+        assert_eq!(
+            schema.qualified_column_expr("collector", crate::compiler::Target::DuckDB),
+            "CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.collector')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.collector') END"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("collector", crate::compiler::Target::ClickHouse),
+            "if(JSONType(`events`.`raw`, 'collector') = 'Object', JSONExtractRaw(`events`.`raw`, 'collector'), NULL)"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
+            "CASE WHEN jsonb_typeof(\"events\".\"raw\"::jsonb -> 'collector') = 'object' THEN (\"events\".\"raw\"::jsonb -> 'collector') END"
+        );
+
+        let custom_other_revision = json!({
+            "schema_version": "v1",
+            "source_revision": "https://example.com/custom/event.schema.json",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "collector",
+                            "field_type": "object",
+                            "nullable": true,
+                            "structured": true,
+                            "physical": { "column": "raw", "storage": "raw" }
+                        }
+                    ]
+                }
+            }
+        });
+        let other_schema = Schema::from_document(&custom_other_revision, "events")
+            .expect("valid custom schema with other revision");
+        let other_collector = other_schema
+            .columns
+            .get("collector")
+            .expect("collector field");
+        assert_eq!(other_collector.field_type, FieldType::Object);
+        assert!(other_collector.is_nested);
+
+        let custom_other_source = json!({
+            "schema_version": "v1",
+            "source_revision": LOZA_V1_SOURCE_REVISION,
+            "sources": {
+                "audit": {
+                    "physical": "audit_rows",
+                    "fields": [
+                        {
+                            "name": "collector",
+                            "field_type": "object",
+                            "nullable": true,
+                            "structured": true,
+                            "physical": { "column": "raw", "storage": "raw" }
+                        }
+                    ]
+                }
+            }
+        });
+        let audit_schema = Schema::from_document(&custom_other_source, "audit")
+            .expect("valid custom non-events source");
+        let audit_collector = audit_schema
+            .columns
+            .get("collector")
+            .expect("collector field");
+        assert_eq!(audit_collector.field_type, FieldType::Object);
+        assert!(audit_collector.is_nested);
     }
 
     #[test]

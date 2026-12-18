@@ -1,8 +1,9 @@
 use crate::compiler::Target;
-use crate::error::Span;
+use crate::error::{DiagnosticBundle, Span};
 use crate::functions::FUNCTION_CATALOG;
-use crate::ir::AnalysisOptions;
+use crate::limits::{CompileBudget, CompileLimits};
 use crate::schema::Schema;
+use crate::{CompileOptions, SchemaSource};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,10 +89,55 @@ const WHERE_OPERATOR_KEYWORDS: &[&str] = &[
 
 const VALUE_KEYWORDS: &[&str] = &["false", "not", "null", "true"];
 
-/// Compute context-aware completion suggestions at `position` (UTF-8 byte offset).
+/// Compute context-aware completion suggestions at `position` (UTF-8 byte offset)
+/// under [`CompileLimits::default()`].
 ///
-/// Never panics on incomplete, invalid, or out-of-bounds queries/offsets.
+/// Never panics on incomplete, invalid, or out-of-bounds queries/offsets. If the
+/// input exceeds [`CompileLimits::default()`], returns an empty bounded
+/// [`CompletionResult`] without performing unbounded scanning.
 pub fn complete(input: &str, position: usize, target: Target, schema: &Schema) -> CompletionResult {
+    complete_with_limits(input, position, target, schema, &CompileLimits::default()).unwrap_or_else(
+        |_| {
+            let clamped = Span::empty(position).clamp_to(input).start;
+            CompletionResult {
+                position: clamped,
+                prefix: String::new(),
+                replace_span: Span::empty(clamped),
+                items: Vec::new(),
+            }
+        },
+    )
+}
+
+/// Compute context-aware completion suggestions at `position` (UTF-8 byte offset)
+/// under explicit [`CompileLimits`].
+///
+/// Enforces `max_query_bytes` before scanning and threads a single cooperative
+/// [`CompileBudget`] through stage splitting, prior-stage analysis, and lexical
+/// fallback.
+pub fn complete_with_limits(
+    input: &str,
+    position: usize,
+    target: Target,
+    schema: &Schema,
+    limits: &CompileLimits,
+) -> Result<CompletionResult, DiagnosticBundle> {
+    complete_with_limits_and_budget(input, position, target, schema, limits, limits.budget())
+}
+
+pub(crate) fn complete_with_limits_and_budget(
+    input: &str,
+    position: usize,
+    target: Target,
+    schema: &Schema,
+    limits: &CompileLimits,
+    mut budget: CompileBudget,
+) -> Result<CompletionResult, DiagnosticBundle> {
+    limits
+        .check_query_bytes(input)
+        .map_err(|error| crate::structured_error(input, error))?;
+    budget.check().map_err(|error| error.bundle())?;
+
     let clamped = Span::empty(position).clamp_to(input).start;
     let before = &input[..clamped];
 
@@ -99,14 +145,22 @@ pub fn complete(input: &str, position: usize, target: Target, schema: &Schema) -
     let replace_span = Span::new(prefix_start, clamped);
     let before_prefix = &before[..prefix_start];
 
-    let stages = split_pipeline_stages(before_prefix);
+    let (stages, last_pipe_offset) = split_pipeline_stages(before_prefix, &mut budget)?;
     let (prior_stages, active_stage) = if stages.is_empty() {
         (&[][..], "")
     } else {
         (&stages[..stages.len() - 1], stages[stages.len() - 1])
     };
+    let prior_source = last_pipe_offset.map(|offset| &before_prefix[..offset]);
 
-    let visible = resolve_visible_columns(prior_stages, target, schema);
+    let visible = resolve_visible_columns(
+        prior_source,
+        prior_stages,
+        target,
+        schema,
+        limits,
+        &mut budget,
+    )?;
     let context = classify_context(prior_stages.is_empty(), active_stage);
 
     let mut items = Vec::new();
@@ -187,12 +241,12 @@ pub fn complete(input: &str, position: usize, target: Target, schema: &Schema) -
     items.sort_by(|a, b| (a.kind, &a.label).cmp(&(b.kind, &b.label)));
     items.dedup_by(|a, b| a.kind == b.kind && a.label == b.label);
 
-    CompletionResult {
+    Ok(CompletionResult {
         position: clamped,
         prefix: prefix.to_string(),
         replace_span,
         items,
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -266,9 +320,16 @@ fn extract_prefix(before: &str) -> (&str, usize) {
 }
 
 /// Split query text by pipeline `|` separators while ignoring strings, comments, and `||`.
-fn split_pipeline_stages(text: &str) -> Vec<&str> {
+///
+/// Returns the split stage slices along with the byte offset of the last top-level `|`
+/// separator (if any).
+fn split_pipeline_stages<'a>(
+    text: &'a str,
+    budget: &mut CompileBudget,
+) -> Result<(Vec<&'a str>, Option<usize>), DiagnosticBundle> {
     let bytes = text.as_bytes();
     let mut stages = Vec::new();
+    let mut last_pipe = None;
     let mut start = 0usize;
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
@@ -276,6 +337,9 @@ fn split_pipeline_stages(text: &str) -> Vec<&str> {
     let mut in_comment = false;
 
     while i < bytes.len() {
+        if (i & 63) == 0 {
+            budget.check().map_err(|error| error.bundle())?;
+        }
         let b = bytes[i];
         if in_comment {
             if b == b'\n' {
@@ -309,6 +373,7 @@ fn split_pipeline_stages(text: &str) -> Vec<&str> {
                     i += 2;
                 } else {
                     stages.push(&text[start..i]);
+                    last_pipe = Some(i);
                     i += 1;
                     start = i;
                 }
@@ -317,48 +382,90 @@ fn split_pipeline_stages(text: &str) -> Vec<&str> {
         }
     }
     stages.push(&text[start..]);
-    stages
+    Ok((stages, last_pipe))
+}
+
+fn is_resource_limit_error(bundle: &DiagnosticBundle) -> bool {
+    bundle
+        .diagnostics
+        .iter()
+        .any(|diag| matches!(diag.code.as_str(), "LQL005" | "LQL006" | "LQL124"))
 }
 
 /// Resolve the columns visible to the active stage by analyzing all completed
-/// prior stages, falling back to lexical stage tracking when full analysis fails.
+/// prior stages, falling back to lexical stage tracking when full analysis fails
+/// with syntax or semantic errors. Resource limit and timeout errors are propagated.
 fn resolve_visible_columns(
+    prior_source: Option<&str>,
     prior_stages: &[&str],
     target: Target,
     schema: &Schema,
-) -> Vec<VisibleColumn> {
-    if !prior_stages.is_empty() {
-        let prefix_query = prior_stages.join(" | ");
-        let options = AnalysisOptions {
-            schema: schema.clone(),
-            target,
-            policy: crate::QueryPolicy::default(),
-            language_version: "0.1".to_string(),
-            offset: None,
-        };
-        if let Ok(typed) = crate::analyze_source(&prefix_query, &options) {
-            return typed
-                .output_schema
-                .into_iter()
-                .map(|col| {
-                    let kind = if col.origin == "extend" {
-                        CompletionKind::Alias
-                    } else {
-                        CompletionKind::Field
-                    };
-                    let doc = schema
-                        .columns
-                        .get(&col.name)
-                        .map(|f| f.description.clone())
-                        .filter(|d| !d.is_empty());
-                    VisibleColumn {
-                        name: col.name,
-                        kind,
-                        detail: Some(format!("{:?}", col.field_type).to_ascii_lowercase()),
-                        documentation: doc,
-                    }
-                })
-                .collect();
+    limits: &CompileLimits,
+    budget: &mut CompileBudget,
+) -> Result<Vec<VisibleColumn>, DiagnosticBundle> {
+    if let Some(prefix_query) = prior_source {
+        if !prefix_query.trim().is_empty() {
+            let options = CompileOptions {
+                target,
+                schema: SchemaSource::from(schema.clone()),
+                policy: crate::QueryPolicy::default(),
+                parameters: serde_json::Value::Null,
+                scope: serde_json::Value::Null,
+                language_version: crate::DEFAULT_LANGUAGE_VERSION.to_string(),
+                offset: None,
+            };
+            let effective_limits = limits.with_policy(&options.policy);
+            let parsed_result = crate::parse_with_node_spans_and_budget(
+                prefix_query,
+                &effective_limits,
+                budget.clone(),
+            )
+            .map_err(|error| crate::structured_error(prefix_query, error))
+            .and_then(|(parsed, mut next_budget)| {
+                let typed = crate::check_parsed_with_options_and_budget(
+                    parsed,
+                    prefix_query,
+                    &options,
+                    &effective_limits,
+                    &mut next_budget,
+                )?;
+                Ok((typed, next_budget))
+            });
+            match parsed_result {
+                Ok((typed, next_budget)) => {
+                    *budget = next_budget;
+                    return Ok(typed
+                        .output_schema
+                        .into_iter()
+                        .map(|col| {
+                            let kind = if col.origin == "extend" {
+                                CompletionKind::Alias
+                            } else {
+                                CompletionKind::Field
+                            };
+                            let doc = schema
+                                .columns
+                                .get(&col.name)
+                                .map(|f| f.description.clone())
+                                .filter(|d| !d.is_empty());
+                            VisibleColumn {
+                                name: col.name,
+                                kind,
+                                detail: Some(format!("{:?}", col.field_type).to_ascii_lowercase()),
+                                documentation: doc,
+                            }
+                        })
+                        .collect());
+                }
+                Err(bundle) if is_resource_limit_error(&bundle) => {
+                    return Err(bundle);
+                }
+                Err(_) => {
+                    // Syntax or semantic error in incomplete prior stages: fall back to
+                    // bounded lexical stage tracking while still honoring the budget.
+                    budget.check().map_err(|error| error.bundle())?;
+                }
+            }
         }
     }
 
@@ -380,10 +487,11 @@ fn resolve_visible_columns(
         .collect();
 
     for stage in prior_stages {
+        budget.check().map_err(|error| error.bundle())?;
         apply_lexical_stage(stage, &mut columns);
     }
 
-    columns.into_values().collect()
+    Ok(columns.into_values().collect())
 }
 
 fn apply_lexical_stage(stage: &str, columns: &mut BTreeMap<String, VisibleColumn>) {
@@ -867,5 +975,57 @@ mod tests {
         let mut sorted = r1.items.clone();
         sorted.sort_by(|a, b| (a.kind, &a.label).cmp(&(b.kind, &b.label)));
         assert_eq!(r1.items, sorted);
+    }
+
+    #[test]
+    fn complete_with_limits_rejects_oversized_input() {
+        let schema = Schema::default_for(Target::DuckDB);
+        let limits = CompileLimits {
+            max_query_bytes: 16,
+            ..CompileLimits::default()
+        };
+        let q = "from events | where level = \"error\" | project ser";
+        let err = complete_with_limits(q, q.len(), Target::DuckDB, &schema, &limits)
+            .expect_err("oversized query must be rejected");
+        assert_eq!(err.diagnostics[0].code, "LQL005");
+    }
+
+    #[test]
+    fn complete_with_limits_propagates_token_and_timeout_limits() {
+        let schema = Schema::default_for(Target::DuckDB);
+        let q = "from events | where level = \"error\" and status_code = 500 | project ser";
+
+        let token_limits = CompileLimits {
+            max_tokens: 4,
+            ..CompileLimits::default()
+        };
+        let err = complete_with_limits(q, q.len(), Target::DuckDB, &schema, &token_limits)
+            .expect_err("token limit exceeded must propagate instead of lexical fallback");
+        assert_eq!(err.diagnostics[0].code, "LQL006");
+
+        let timeout_budget = CompileBudget::with_step_budget(5, 2);
+        let err = complete_with_limits_and_budget(
+            q,
+            q.len(),
+            Target::DuckDB,
+            &schema,
+            &CompileLimits::default(),
+            timeout_budget,
+        )
+        .expect_err("timeout budget exhaustion must return LQL124");
+        assert_eq!(err.diagnostics[0].code, "LQL124");
+    }
+
+    #[test]
+    fn complete_enforces_default_limits_safely_for_compat_api() {
+        let schema = Schema::default_for(Target::DuckDB);
+        let oversized = format!(
+            "from events | where message = \"{}\"",
+            "a".repeat(crate::limits::DEFAULT_MAX_QUERY_BYTES + 64)
+        );
+        let res = complete(&oversized, oversized.len(), Target::DuckDB, &schema);
+        assert!(res.items.is_empty());
+        assert_eq!(res.position, oversized.len());
+        assert_eq!(res.replace_span, Span::empty(oversized.len()));
     }
 }

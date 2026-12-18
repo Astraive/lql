@@ -6,6 +6,7 @@ use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
 use crate::escape::{quote_identifier, quote_string_literal};
 use crate::functions::{is_builtin_function, validate_function_arity};
 use crate::ir::{RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline, ValueType};
+use crate::limits::CompileBudget;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -84,14 +85,15 @@ impl Default for RenderLimits {
 }
 
 impl RenderLimits {
+    /// Build render output budgets from `policy`.
+    ///
+    /// [`crate::ir::QueryPolicy::max_parameters`] caps supplied parameter keys
+    /// independently of rendered SQL bind parameters, so `max_parameters` keeps
+    /// [`DEFAULT_MAX_PARAMETERS`] as the hard renderer ceiling.
     pub fn from_policy(policy: &crate::ir::QueryPolicy) -> Self {
         Self {
             max_sql_bytes: policy.max_sql_bytes.unwrap_or(DEFAULT_MAX_SQL_BYTES),
-            max_parameters: policy
-                .max_parameters
-                .map_or(DEFAULT_MAX_PARAMETERS, |limit| {
-                    limit.min(DEFAULT_MAX_PARAMETERS)
-                }),
+            max_parameters: DEFAULT_MAX_PARAMETERS,
         }
     }
 }
@@ -108,12 +110,25 @@ pub fn render_with_limits(
     target: Target,
     limits: RenderLimits,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    render_with_structural_limits(
+    let mut unlimited = CompileBudget::unlimited();
+    render_with_limits_and_budget(pipeline, target, limits, &mut unlimited)
+}
+
+/// Render a typed pipeline with explicit output budgets while cooperatively
+/// checking a shared [`CompileBudget`].
+pub(crate) fn render_with_limits_and_budget(
+    pipeline: &TypedPipeline,
+    target: Target,
+    limits: RenderLimits,
+    budget: &mut CompileBudget,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    render_with_structural_limits_and_budget(
         pipeline,
         target,
         limits,
         MAX_RENDER_RELATION_DEPTH,
         MAX_RENDER_EXPR_DEPTH,
+        budget,
     )
 }
 
@@ -125,6 +140,25 @@ pub fn render_with_structural_limits(
     max_relation_depth: usize,
     max_expr_depth: usize,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
+    let mut unlimited = CompileBudget::unlimited();
+    render_with_structural_limits_and_budget(
+        pipeline,
+        target,
+        limits,
+        max_relation_depth,
+        max_expr_depth,
+        &mut unlimited,
+    )
+}
+
+fn render_with_structural_limits_and_budget(
+    pipeline: &TypedPipeline,
+    target: Target,
+    limits: RenderLimits,
+    max_relation_depth: usize,
+    max_expr_depth: usize,
+    budget: &mut CompileBudget,
+) -> Result<CompiledQuery, DiagnosticBundle> {
     let mut ctx = RenderContext {
         target,
         bindings: Vec::new(),
@@ -133,6 +167,7 @@ pub fn render_with_structural_limits(
         max_parameters: limits.max_parameters,
         max_relation_depth,
         max_expr_depth,
+        budget,
     };
     render_relation_into(&pipeline.root, &mut ctx)?;
     Ok(CompiledQuery {
@@ -144,7 +179,7 @@ pub fn render_with_structural_limits(
     })
 }
 
-struct RenderContext {
+struct RenderContext<'a> {
     target: Target,
     bindings: Vec<BoundValue>,
     sql: String,
@@ -152,9 +187,10 @@ struct RenderContext {
     max_parameters: usize,
     max_relation_depth: usize,
     max_expr_depth: usize,
+    budget: &'a mut CompileBudget,
 }
 
-impl RenderContext {
+impl RenderContext<'_> {
     fn check_sql_budget(&self, additional_bytes: usize) -> Result<(), DiagnosticBundle> {
         if self.sql.len().saturating_add(additional_bytes) > self.max_sql_bytes {
             return Err(DiagnosticBundle::one(Diagnostic::error(
@@ -219,11 +255,12 @@ impl RenderContext {
 
 fn render_relation_into(
     root: &RelationNode,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     let mut stages = Vec::new();
     let mut current = root;
     loop {
+        ctx.budget.check().map_err(|error| error.bundle())?;
         if stages.len() >= ctx.max_relation_depth {
             return Err(LqlError::RecursionLimitExceeded {
                 max_depth: ctx.max_relation_depth,
@@ -250,6 +287,7 @@ fn render_relation_into(
     // Emit prefixes from outermost stage down to Scan.
     let mut agg_needs_outer: Vec<bool> = Vec::new();
     for node in &stages {
+        ctx.budget.check().map_err(|error| error.bundle())?;
         match node {
             RelationNode::Scan {
                 source,
@@ -631,7 +669,7 @@ fn render_aggregate_prefix_into(
     aggregations: &[TypedAggregation],
     groups: &[TypedExpr],
     columns: &[TypedColumn],
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     if !agg_plan.needs_outer {
         ctx.push_str("SELECT ")?;
@@ -813,7 +851,7 @@ fn render_aggregate_prefix_into(
 
 fn render_aggregate_expr_into(
     agg: &TypedAggregation,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
@@ -927,7 +965,7 @@ fn render_aggregate_expr_into(
 
 fn render_aggregate_into(
     agg: &TypedAggregation,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
@@ -940,7 +978,7 @@ fn render_attrs_column_into(
     name: &str,
     alias: &str,
     span: Span,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     let path = name.strip_prefix("attrs.").unwrap_or("");
     let segments: Vec<&str> = path.split('.').collect();
@@ -1012,7 +1050,7 @@ fn render_attrs_column_into(
 
 fn render_typed_expr_into(
     expr: &TypedExpr,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
@@ -1031,7 +1069,7 @@ fn render_expr_into(
     expr: &Expr,
     root_field_type: Option<&ValueType>,
     span: Span,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
@@ -1042,11 +1080,12 @@ fn render_expr_into_with_depth(
     expr: &Expr,
     root_field_type: Option<&ValueType>,
     span: Span,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
     depth: usize,
 ) -> Result<(), DiagnosticBundle> {
+    ctx.budget.check().map_err(|error| error.bundle())?;
     if depth > ctx.max_expr_depth {
         return Err(LqlError::RecursionLimitExceeded {
             max_depth: ctx.max_expr_depth,
@@ -1712,7 +1751,7 @@ fn render_unary_fn_into(
     prefix: &str,
     arg: &Expr,
     suffix: &str,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
@@ -1724,7 +1763,7 @@ fn render_unary_fn_into(
 fn render_args_fn_into(
     prefix: &str,
     args: &[Expr],
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
@@ -1740,11 +1779,11 @@ fn render_args_fn_into(
 
 fn render_typeof_into(
     arg: &Expr,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
-    let push_type_expr = |ctx: &mut RenderContext| -> Result<(), DiagnosticBundle> {
+    let push_type_expr = |ctx: &mut RenderContext<'_>| -> Result<(), DiagnosticBundle> {
         match ctx.target {
             Target::DuckDB => {
                 render_unary_fn_into("LOWER(TYPEOF(", arg, "))", ctx, alias, input_columns)
@@ -1875,7 +1914,7 @@ fn render_projection_values_into(
     expressions: &[TypedExpr],
     input_columns: &[TypedColumn],
     columns: &[TypedColumn],
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     let input_column_count = input_columns.len();
     let mut column_index = 0usize;
@@ -1900,7 +1939,7 @@ fn render_projection_values_into(
 fn render_literal_into(
     lit: &Literal,
     ty: Option<&ValueType>,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     if let Literal::Duration(duration) = lit {
         return render_duration_into(duration, ctx);
@@ -1935,7 +1974,7 @@ fn render_literal_into(
 
 fn render_duration_into(
     duration: &crate::ast::Duration,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
     if duration.value > i64::MAX as u64 {
         return Err(DiagnosticBundle::one(Diagnostic::error(

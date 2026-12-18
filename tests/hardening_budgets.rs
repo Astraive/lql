@@ -2,6 +2,7 @@ use lql::compiler::{render_with_limits, render_with_structural_limits, RenderLim
 use lql::error::DiagnosticBundle;
 use lql::ir;
 use lql::lexer::Lexer;
+use lql::limits::CompileLimits;
 use lql::optimize;
 use lql::parser::Parser;
 use lql::protocol::serve_stdio;
@@ -20,7 +21,12 @@ fn compile_with_relaxed_parser_limits(
     max_depth: usize,
     max_stages: usize,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let tokens = Lexer::new(query)
+    let lex_limits = CompileLimits {
+        max_query_bytes: usize::MAX,
+        max_tokens: usize::MAX,
+        ..CompileLimits::default()
+    };
+    let tokens = Lexer::with_limits(query, lex_limits)
         .tokenize()
         .map_err(|err| DiagnosticBundle::one(err.diagnostic()))?;
     let pipeline = Parser::with_max_depth(tokens, max_depth)
@@ -43,10 +49,18 @@ fn compile_with_relaxed_parser_limits(
     )
 }
 
-fn rpc_compile(query: &str, target: &str, policy: Option<Value>) -> Value {
+fn rpc_compile_with_parameters(
+    query: &str,
+    target: &str,
+    policy: Option<Value>,
+    parameters: Option<Value>,
+) -> Value {
     let mut params = json!({"query": query, "target": target});
     if let Some(policy) = policy {
         params["policy"] = policy;
+    }
+    if let Some(parameters) = parameters {
+        params["parameters"] = parameters;
     }
     let input = format!(
         "{}\n",
@@ -61,6 +75,10 @@ fn rpc_compile(query: &str, target: &str, policy: Option<Value>) -> Value {
     let mut output = Vec::new();
     serve_stdio(Cursor::new(input), &mut output).unwrap();
     serde_json::from_slice(&output).unwrap()
+}
+
+fn rpc_compile(query: &str, target: &str, policy: Option<Value>) -> Value {
+    rpc_compile_with_parameters(query, target, policy, None)
 }
 
 #[test]
@@ -122,9 +140,9 @@ fn long_and_chain_10000_returns_deterministic_budget_error_fast() {
     for target in Target::ALL {
         let start = Instant::now();
         let err = render_query(&query, target)
-            .expect_err("10,000-term and chain must hit default parser depth budget");
+            .expect_err("10,000-term and chain must hit default token budget");
         let elapsed = start.elapsed();
-        assert_eq!(err.diagnostics[0].code, "LQL004");
+        assert_eq!(err.diagnostics[0].code, "LQL006");
         if !cfg!(debug_assertions) {
             assert!(
                 elapsed.as_millis() < 100,
@@ -372,26 +390,32 @@ fn render_budgets_enforced_across_rust_policy_and_rpc_entry_points() {
     assert_eq!(rpc["error"]["code"], "compile_failed");
     assert_eq!(rpc["error"]["diagnostics"][0]["code"], "LQL124");
 
-    // 2. max_parameters for rendered literal bind params
+    // 2. max_parameters for supplied parameter keys via render_query_with_options and RPC
     let small_param_policy = QueryPolicy {
         max_parameters: Some(2),
         ..QueryPolicy::default()
     };
+    let three_params = json!({
+        "a": {"type": "int", "value": 1},
+        "b": {"type": "int", "value": 10},
+        "c": {"type": "int", "value": 5},
+    });
     let err = render_query_with_options(
-        "from events | where duration_ms > 1 and duration_ms < 10 and duration_ms != 5",
+        "from events | where duration_ms > $a and duration_ms < $b and duration_ms != $c",
         Target::PostgreSQL,
-        &Value::Null,
+        &three_params,
         &Value::Null,
         Schema::default_for(Target::PostgreSQL),
         small_param_policy,
     )
-    .expect_err("must reject rendered parameters exceeding max_parameters");
+    .expect_err("must reject supplied parameters exceeding max_parameters");
     assert_eq!(err.diagnostics[0].code, "LQL122");
 
-    let rpc = rpc_compile(
-        "from events | where duration_ms > 1 and duration_ms < 10 and duration_ms != 5",
+    let rpc = rpc_compile_with_parameters(
+        "from events | where duration_ms > $a and duration_ms < $b and duration_ms != $c",
         "duckdb",
         Some(json!({"max_parameters": 2})),
+        Some(three_params),
     );
     assert_eq!(rpc["error"]["code"], "compile_failed");
     assert_eq!(rpc["error"]["diagnostics"][0]["code"], "LQL122");

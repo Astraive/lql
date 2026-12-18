@@ -6,7 +6,9 @@
 //! `attrs.*` dynamic references, and error-preserving semantics.
 
 use crate::ast::{BinOp, Expr};
+use crate::error::DiagnosticBundle;
 use crate::ir::{RelationNode, TypedPipeline};
+use crate::limits::CompileBudget;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
@@ -23,13 +25,23 @@ enum RequiredColumns {
 /// `pipeline.output_schema`, `pipeline.language_version`, and `pipeline.target`
 /// are preserved unchanged.
 pub fn optimize(pipeline: &TypedPipeline) -> TypedPipeline {
-    let root = optimize_node(&pipeline.root, RequiredColumns::All);
-    TypedPipeline {
+    let mut unlimited = CompileBudget::unlimited();
+    optimize_with_budget(pipeline, &mut unlimited)
+        .expect("unbounded optimization budget cannot fail")
+}
+
+/// Optimize a typed pipeline while cooperatively checking a shared [`CompileBudget`].
+pub(crate) fn optimize_with_budget(
+    pipeline: &TypedPipeline,
+    budget: &mut CompileBudget,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    let root = optimize_node(&pipeline.root, RequiredColumns::All, budget)?;
+    Ok(TypedPipeline {
         root,
         output_schema: pipeline.output_schema.clone(),
         language_version: pipeline.language_version.clone(),
         target: pipeline.target,
-    }
+    })
 }
 
 enum OptimizeFrame<'a> {
@@ -76,12 +88,17 @@ enum OptimizeFrame<'a> {
     },
 }
 
-fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> RelationNode {
+fn optimize_node(
+    root: &RelationNode,
+    initial_required: RequiredColumns,
+    budget: &mut CompileBudget,
+) -> Result<RelationNode, DiagnosticBundle> {
     let mut frames: Vec<OptimizeFrame<'_>> = Vec::new();
     let mut current = root;
     let mut required = initial_required;
 
     let mut rebuilt = loop {
+        budget.check().map_err(|error| error.bundle())?;
         match current {
             RelationNode::Scan {
                 source,
@@ -108,7 +125,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                 required = match required {
                     RequiredColumns::All => RequiredColumns::All,
                     RequiredColumns::Subset(mut req) => {
-                        if collect_expr_columns(&predicate.expr, &mut req) {
+                        if collect_expr_columns(&predicate.expr, &mut req, budget)? {
                             RequiredColumns::All
                         } else {
                             RequiredColumns::Subset(req)
@@ -124,7 +141,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                     RequiredColumns::Subset(mut req) => {
                         let mut needs_all = false;
                         for (expr, _, _) in keys {
-                            if collect_expr_columns(&expr.expr, &mut req) {
+                            if collect_expr_columns(&expr.expr, &mut req, budget)? {
                                 needs_all = true;
                             }
                         }
@@ -167,13 +184,13 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                 let mut req = HashSet::new();
                 let mut needs_all = false;
                 for group in groups {
-                    if collect_expr_columns(&group.expr, &mut req) {
+                    if collect_expr_columns(&group.expr, &mut req, budget)? {
                         needs_all = true;
                     }
                 }
                 for agg in aggregations {
                     if let Some(arg) = &agg.arg {
-                        if collect_expr_columns(&arg.expr, &mut req) {
+                        if collect_expr_columns(&arg.expr, &mut req, budget)? {
                             needs_all = true;
                         }
                     }
@@ -206,7 +223,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                     let mut req = HashSet::new();
                     let mut needs_all = false;
                     for expression in expressions {
-                        if collect_expr_columns(&expression.expr, &mut req) {
+                        if collect_expr_columns(&expression.expr, &mut req, budget)? {
                             needs_all = true;
                         }
                     }
@@ -247,7 +264,8 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                         let mut kept_exprs = Vec::with_capacity(expressions.len());
                         let mut kept_cols = Vec::with_capacity(columns.len());
                         for (expression, column) in expressions.iter().zip(columns.iter()) {
-                            if req.contains(&column.name) || !is_safe_to_eliminate(&expression.expr)
+                            if req.contains(&column.name)
+                                || !is_safe_to_eliminate_with_budget(&expression.expr, budget)?
                             {
                                 kept_exprs.push(expression.clone());
                                 kept_cols.push(column.clone());
@@ -266,7 +284,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                 let mut req = HashSet::new();
                 let mut needs_all = false;
                 for expression in &kept_expressions {
-                    if collect_expr_columns(&expression.expr, &mut req) {
+                    if collect_expr_columns(&expression.expr, &mut req, budget)? {
                         needs_all = true;
                     }
                 }
@@ -300,7 +318,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                 }
                 RequiredColumns::Subset(req) => {
                     let is_name_required = req.contains(name);
-                    if !is_name_required && is_safe_to_eliminate(&expr.expr) {
+                    if !is_name_required && is_safe_to_eliminate_with_budget(&expr.expr, budget)? {
                         required = RequiredColumns::Subset(req);
                         current = input.as_ref();
                         continue;
@@ -311,7 +329,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
                     // unless `expr` itself references `name`.
                     let mut child_req = req.clone();
                     child_req.remove(name);
-                    let needs_all = collect_expr_columns(&expr.expr, &mut child_req);
+                    let needs_all = collect_expr_columns(&expr.expr, &mut child_req, budget)?;
                     required = if needs_all {
                         RequiredColumns::All
                     } else {
@@ -331,6 +349,7 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
 
     let mut preserves_wildcard = false;
     for frame in frames.into_iter().rev() {
+        budget.check().map_err(|error| error.bundle())?;
         rebuilt = match frame {
             OptimizeFrame::Filter { predicate } => {
                 let columns = rebuilt.columns().to_vec();
@@ -434,17 +453,22 @@ fn optimize_node(root: &RelationNode, initial_required: RequiredColumns) -> Rela
         };
     }
 
-    rebuilt
+    Ok(rebuilt)
 }
 
 /// Collect all column names referenced by `expr` into `out`.
 ///
 /// Returns `true` if a wildcard (`*`) was encountered, indicating that all
 /// upstream columns are required.
-fn collect_expr_columns(root: &Expr, out: &mut HashSet<String>) -> bool {
+fn collect_expr_columns(
+    root: &Expr,
+    out: &mut HashSet<String>,
+    budget: &mut CompileBudget,
+) -> Result<bool, DiagnosticBundle> {
     let mut wildcard = false;
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
+        budget.check().map_err(|error| error.bundle())?;
         match expr {
             Expr::Wildcard => {
                 wildcard = true;
@@ -485,7 +509,7 @@ fn collect_expr_columns(root: &Expr, out: &mut HashSet<String>) -> bool {
             Expr::Literal(_) | Expr::Parameter(_) => {}
         }
     }
-    wildcard
+    Ok(wildcard)
 }
 
 /// Conservatively determines whether an expression is pure, cannot change row
@@ -495,12 +519,16 @@ fn collect_expr_columns(root: &Expr, out: &mut HashSet<String>) -> bool {
 /// Expressions containing division/modulo, regex matching, type casts,
 /// domain-restricted math (`log`, `sqrt`), `substring`, `bin`, `round`, or
 /// unknown functions are conservatively treated as fallible and preserved.
-pub(crate) fn is_safe_to_eliminate(root: &Expr) -> bool {
+fn is_safe_to_eliminate_with_budget(
+    root: &Expr,
+    budget: &mut CompileBudget,
+) -> Result<bool, DiagnosticBundle> {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
+        budget.check().map_err(|error| error.bundle())?;
         match expr {
             Expr::Column(_) | Expr::Literal(_) | Expr::Parameter(_) => {}
-            Expr::Wildcard => return false,
+            Expr::Wildcard => return Ok(false),
             Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => {
                 stack.push(expr);
             }
@@ -509,7 +537,7 @@ pub(crate) fn is_safe_to_eliminate(root: &Expr) -> bool {
                     op,
                     BinOp::Div | BinOp::Mod | BinOp::Matches | BinOp::NotMatches
                 ) {
-                    return false;
+                    return Ok(false);
                 }
                 stack.push(right);
                 stack.push(left);
@@ -547,13 +575,13 @@ pub(crate) fn is_safe_to_eliminate(root: &Expr) -> bool {
                         | "split"
                 );
                 if !is_total {
-                    return false;
+                    return Ok(false);
                 }
                 stack.extend(args.iter());
             }
         }
     }
-    true
+    Ok(true)
 }
 
 #[cfg(test)]

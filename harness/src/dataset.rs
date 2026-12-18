@@ -48,8 +48,6 @@ pub struct WideEvent {
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
     pub incident_id: Option<String>,
-    pub error_type: Option<String>,
-    pub error_stack: Option<String>,
     pub raw_json: String,
 }
 
@@ -305,13 +303,6 @@ pub fn generate_wide_events(count: usize, seed: u64) -> Vec<WideEvent> {
 
         let raw_json = Value::Object(raw_obj).to_string();
 
-        let error_type = if error_message.is_some() {
-            Some("RuntimeError".to_string())
-        } else {
-            None
-        };
-        let error_stack: Option<String> = None;
-
         rows.push(WideEvent {
             event_id,
             timestamp,
@@ -330,8 +321,6 @@ pub fn generate_wide_events(count: usize, seed: u64) -> Vec<WideEvent> {
             trace_id,
             span_id,
             incident_id,
-            error_type,
-            error_stack,
             raw_json,
         });
     }

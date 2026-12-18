@@ -46,10 +46,6 @@ pub struct LozaEventRow {
     pub request_id: Option<String>,
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
-    #[serde(default)]
-    pub error_type: Option<String>,
-    #[serde(default)]
-    pub error_stack: Option<String>,
     pub raw: Value,
 }
 

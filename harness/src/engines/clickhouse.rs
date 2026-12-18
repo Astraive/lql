@@ -6,24 +6,20 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 static QUERY_SEQ: AtomicU64 = AtomicU64::new(1);
-static DB_SEQ: AtomicU64 = AtomicU64::new(1);
+const FIXTURE_SESSION_TIMEOUT: u64 = 120;
 
-fn next_isolated_database_name() -> String {
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let seq = DB_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("lql_harness_{}_{}_{}", std::process::id(), ts_ms, seq)
+struct FixtureSession {
+    id: String,
+    table_uuid: String,
 }
 
 pub struct ClickHouseEngine {
     base_url: String,
-    database_name: String,
     client: Client,
+    fixture: Option<FixtureSession>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,7 +37,18 @@ struct ChJsonCompact {
 
 impl ClickHouseEngine {
     pub fn connect(base_url: &str) -> Result<Self, String> {
+        let endpoint =
+            reqwest::Url::parse(base_url).map_err(|e| format!("invalid ClickHouse URL: {e}"))?;
+        if !matches!(endpoint.scheme(), "http" | "https")
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(
+                "ClickHouse URL must be an HTTP(S) base without a query or fragment".to_string(),
+            );
+        }
         let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| format!("clickhouse http client: {e}"))?;
@@ -50,21 +57,15 @@ impl ClickHouseEngine {
         let resp = client
             .get(format!("{trimmed}/ping"))
             .send()
-            .map_err(|e| format!("clickhouse ping ({trimmed}): {e}"))?;
+            .map_err(|e| format!("clickhouse ping: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("clickhouse ping returned status {}", resp.status()));
         }
-        let database_name = next_isolated_database_name();
-        let engine = Self {
+        Ok(Self {
             base_url: trimmed,
-            database_name,
             client,
-        };
-        engine.exec_server_ddl(&format!(
-            "CREATE DATABASE IF NOT EXISTS `{}`",
-            engine.database_name
-        ))?;
-        Ok(engine)
+            fixture: None,
+        })
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -73,50 +74,74 @@ impl ClickHouseEngine {
         Self::connect(&url)
     }
 
-    pub fn database_name(&self) -> &str {
-        &self.database_name
-    }
-
-    fn exec_server_ddl(&self, sql: &str) -> Result<String, String> {
+    fn exec_sql(&self, url: &str, sql: &str) -> Result<String, String> {
         let resp = self
             .client
-            .post(format!("{}/", self.base_url))
+            .post(url)
             .body(sql.to_string())
             .send()
-            .map_err(|e| format!("clickhouse post failed: {e}"))?;
+            .map_err(|e| format!("clickhouse post failed: {}", e.without_url()))?;
         let status = resp.status();
-        let body = resp.text().unwrap_or_default();
-        if !status.is_success() {
+        let exception = resp.headers().contains_key("x-clickhouse-exception-code");
+        let body = resp
+            .text()
+            .map_err(|e| format!("clickhouse response: {e}"))?;
+        if !status.is_success() || exception {
             return Err(format!("clickhouse error ({status}): {body}\nSQL: {sql}"));
         }
         Ok(body)
     }
 
-    fn exec_db_ddl(&self, sql: &str) -> Result<String, String> {
-        let resp = self
-            .client
-            .post(format!(
-                "{}/?database={}",
-                self.base_url,
-                urlencoding::encode(&self.database_name)
-            ))
-            .body(sql.to_string())
-            .send()
-            .map_err(|e| format!("clickhouse post failed: {e}"))?;
-        let status = resp.status();
-        let body = resp.text().unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!("clickhouse error ({status}): {body}\nSQL: {sql}"));
-        }
-        Ok(body)
+    fn session_url(&self, id: &str, existing: bool) -> String {
+        format!(
+            "{}/?session_id={id}&session_timeout={FIXTURE_SESSION_TIMEOUT}&session_check={}",
+            self.base_url,
+            u8::from(existing)
+        )
     }
 
-    fn build_param_url(&self, params: &[BoundValue], extra: &[(&str, &str)]) -> String {
-        let mut qs = Vec::with_capacity(1 + params.len() + extra.len());
-        qs.push(format!(
-            "database={}",
-            urlencoding::encode(&self.database_name)
-        ));
+    fn fixture_uuid(&self, id: &str) -> Result<String, String> {
+        let body = self.exec_sql(
+            &self.session_url(id, true),
+            "SELECT toString(uuid) FROM system.tables WHERE database = '' AND \
+             name = 'loza_events' AND is_temporary = 1 AND engine = 'MergeTree' \
+             FORMAT TabSeparatedRaw",
+        )?;
+        let uuid = body.trim();
+        if uuid.len() != 36
+            || uuid == "00000000-0000-0000-0000-000000000000"
+            || !uuid.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+        {
+            return Err(
+                "ClickHouse temporary MergeTree fixture is missing or ambiguous".to_string(),
+            );
+        }
+        Ok(uuid.to_string())
+    }
+
+    fn require_fixture(&self, fixture: &FixtureSession) -> Result<(), String> {
+        // Only this engine owns the opaque session. A subsequent request must still
+        // find that session, or ClickHouse rejects it before resolving any table.
+        if self.fixture_uuid(&fixture.id)? != fixture.table_uuid {
+            return Err("ClickHouse temporary fixture identity changed".to_string());
+        }
+        Ok(())
+    }
+
+    fn build_param_url(
+        &self,
+        params: &[BoundValue],
+        extra: &[(&str, &str)],
+    ) -> Result<String, String> {
+        let fixture = self
+            .fixture
+            .as_ref()
+            .ok_or_else(|| "ClickHouse temporary fixture has not been loaded".to_string())?;
+        self.require_fixture(fixture)?;
+        let mut qs = Vec::with_capacity(params.len() + extra.len());
         for (k, v) in extra {
             qs.push(format!("{k}={}", urlencoding::encode(v)));
         }
@@ -124,7 +149,12 @@ impl ClickHouseEngine {
             let formatted = format_ch_param(param);
             qs.push(format!("param_p{idx}={}", urlencoding::encode(&formatted)));
         }
-        format!("{}/?{}", self.base_url, qs.join("&"))
+        let mut url = self.session_url(&fixture.id, true);
+        if !qs.is_empty() {
+            url.push('&');
+            url.push_str(&qs.join("&"));
+        }
+        Ok(url)
     }
 }
 
@@ -260,15 +290,21 @@ impl Engine for ClickHouseEngine {
     }
 
     fn version(&mut self) -> Result<String, String> {
-        let out = self.exec_server_ddl("SELECT version()")?;
+        let out = self.exec_sql(&format!("{}/", self.base_url), "SELECT version()")?;
         Ok(out.trim().to_string())
     }
 
     fn reset_and_load(&mut self, events: &[WideEvent]) -> Result<(), String> {
-        let db = &self.database_name;
-        self.exec_db_ddl(&format!("DROP TABLE IF EXISTS `{db}`.loza_events"))?;
-        self.exec_db_ddl(&format!(
-            "CREATE TABLE `{db}`.loza_events (
+        self.fixture = None;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|e| format!("ClickHouse fixture session entropy: {e}"))?;
+        let id = format!("lql_fixture_{:032x}", u128::from_be_bytes(random));
+        // Keep the same MergeTree benchmark storage/order, but bind it to a new
+        // private HTTP session. Never drop, truncate, or inherit a permanent table.
+        let response = self.exec_sql(
+            &format!("{}&wait_end_of_query=1", self.session_url(&id, false)),
+            "CREATE TEMPORARY TABLE loza_events (
                 event_id String,
                 timestamp DateTime64(3, 'UTC'),
                 ts Int64,
@@ -289,19 +325,25 @@ impl Engine for ClickHouseEngine {
                 incident_id Nullable(String),
                 raw String
             ) ENGINE = MergeTree()
-            ORDER BY (timestamp, event_id)"
-        ))?;
+            ORDER BY (timestamp, event_id)",
+        )?;
+        if !response.trim().is_empty() {
+            return Err(
+                "ClickHouse temporary fixture creation did not return an empty success".to_string(),
+            );
+        }
+        let table_uuid = self.fixture_uuid(&id)?;
+        let fixture = FixtureSession { id, table_uuid };
 
         const BATCH_SIZE: usize = 5_000;
-        let insert_query = format!("INSERT INTO `{db}`.loza_events FORMAT JSONEachRow");
         let insert_url = format!(
-            "{}/?database={}&query={}",
-            self.base_url,
-            urlencoding::encode(db),
-            urlencoding::encode(&insert_query)
+            "{}&wait_end_of_query=1&query={}",
+            self.session_url(&fixture.id, true),
+            urlencoding::encode("INSERT INTO loza_events FORMAT JSONEachRow")
         );
 
         for chunk in events.chunks(BATCH_SIZE) {
+            self.require_fixture(&fixture)?;
             let mut body = String::with_capacity(chunk.len() * 512);
             for ev in chunk {
                 let row = json!({
@@ -333,18 +375,22 @@ impl Engine for ClickHouseEngine {
                 .post(&insert_url)
                 .body(body)
                 .send()
-                .map_err(|e| format!("clickhouse insert failed: {e}"))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let err_text = resp.text().unwrap_or_default();
-                return Err(format!("clickhouse insert error ({status}): {err_text}"));
+                .map_err(|e| format!("clickhouse insert failed: {}", e.without_url()))?;
+            let status = resp.status();
+            let exception = resp.headers().contains_key("x-clickhouse-exception-code");
+            let body = resp
+                .text()
+                .map_err(|e| format!("clickhouse insert response: {e}"))?;
+            if !status.is_success() || exception || !body.trim().is_empty() {
+                return Err(format!("clickhouse insert error ({status}): {body}"));
             }
         }
+        self.fixture = Some(fixture);
         Ok(())
     }
 
     fn execute(&mut self, plan: &CompiledQuery) -> Result<QueryResult, String> {
-        let url = self.build_param_url(&plan.parameters, &[("default_format", "JSONCompact")]);
+        let url = self.build_param_url(&plan.parameters, &[("default_format", "JSONCompact")])?;
         let resp = self
             .client
             .post(&url)
@@ -386,7 +432,7 @@ impl Engine for ClickHouseEngine {
     }
 
     fn explain(&mut self, plan: &CompiledQuery) -> Result<String, String> {
-        let url = self.build_param_url(&plan.parameters, &[]);
+        let url = self.build_param_url(&plan.parameters, &[])?;
         let explain_sql = format!("EXPLAIN PLAN {}", plan.sql);
         let resp = self
             .client
@@ -415,7 +461,7 @@ impl Engine for ClickHouseEngine {
                 ("query_id", &qid),
                 ("log_queries", "1"),
             ],
-        );
+        )?;
         let start = Instant::now();
         let resp = self
             .client
@@ -432,7 +478,7 @@ impl Engine for ClickHouseEngine {
         let parsed: ChJsonCompact =
             serde_json::from_str(&body).map_err(|e| format!("clickhouse decode: {e}"))?;
 
-        let _ = self.exec_server_ddl("SYSTEM FLUSH LOGS");
+        let _ = self.exec_sql(&format!("{}/", self.base_url), "SYSTEM FLUSH LOGS");
         let mem_url = format!("{}/?param_qid={}", self.base_url, urlencoding::encode(&qid));
         let memory_bytes = self
             .client
@@ -452,11 +498,125 @@ impl Engine for ClickHouseEngine {
     }
 }
 
-impl Drop for ClickHouseEngine {
-    fn drop(&mut self) {
-        let _ = self.exec_server_ddl(&format!(
-            "DROP DATABASE IF EXISTS `{}` SYNC",
-            self.database_name
-        ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    fn respond_once(listener: &TcpListener, status: &str, body: &str) -> (String, String) {
+        let (mut conn, _) = listener.accept().expect("accept loopback request");
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(&mut conn);
+        let mut start = String::new();
+        reader.read_line(&mut start).unwrap();
+        let mut size = 0;
+        loop {
+            let mut header = String::new();
+            assert!(reader.read_line(&mut header).unwrap() != 0);
+            if header == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = header.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    size = v.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut request_body = vec![0; size];
+        reader.read_exact(&mut request_body).unwrap();
+        write!(
+            conn,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        (start, String::from_utf8(request_body).unwrap())
+    }
+
+    #[test]
+    fn clickhouse_never_queries_a_missing_or_expired_temp_fixture() {
+        const UUID: &str = "67c4f88a-405d-4b27-85ef-68d9799d2762\n";
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind isolated loopback");
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let verifier = std::thread::spawn(move || {
+            [
+                ("200 OK", ""),               // CREATE inside a new session
+                ("200 OK", UUID),             // witness after CREATE
+                ("200 OK", UUID),             // witness before insert
+                ("200 OK", ""),               // INSERT
+                ("200 OK", UUID),             // witness before explain
+                ("200 OK", "temporary plan"), // EXPLAIN
+                ("200 OK", ""),               // temp table missing but session is live
+                ("404 Not Found", "expired"), // session gone
+                ("200 OK", ""),               // CREATE for reset
+                ("200 OK", UUID),             // witness after reset
+            ]
+            .into_iter()
+            .map(|(status, body)| respond_once(&listener, status, body))
+            .collect::<Vec<_>>()
+        });
+        let mut engine = ClickHouseEngine {
+            base_url,
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+            fixture: None,
+        };
+        let plan = lql::render_query(
+            "from events | project event_id | limit 1",
+            Target::ClickHouse,
+        )
+        .expect("compile fixture probe");
+        assert!(engine.execute(&plan).is_err());
+        engine
+            .reset_and_load(&crate::dataset::generate_wide_events(1, 19))
+            .expect("seed private temporary MergeTree");
+        let first_id = engine.fixture.as_ref().unwrap().id.clone();
+        assert_eq!(engine.explain(&plan).unwrap(), "temporary plan");
+        assert!(engine
+            .execute(&plan)
+            .unwrap_err()
+            .contains("fixture is missing"));
+        assert!(engine
+            .execute_measured(&plan)
+            .unwrap_err()
+            .contains("expired"));
+        engine.reset_and_load(&[]).expect("new session for reset");
+        let second_id = engine.fixture.as_ref().unwrap().id.clone();
+        assert_ne!(first_id, second_id);
+
+        let requests = verifier.join().unwrap();
+        assert!(requests[0].0.contains("session_check=0"));
+        assert!(requests[0]
+            .1
+            .starts_with("CREATE TEMPORARY TABLE loza_events"));
+        assert!(requests[0].1.contains("ENGINE = MergeTree()"));
+        assert!(requests[3].0.contains("INSERT%20INTO%20loza_events"));
+        assert!(requests[5].1.starts_with("EXPLAIN PLAN "));
+        for &(index, id) in &[
+            (1, &first_id),
+            (2, &first_id),
+            (3, &first_id),
+            (4, &first_id),
+            (5, &first_id),
+            (6, &first_id),
+            (7, &first_id),
+            (9, &second_id),
+        ] {
+            assert!(requests[index].0.contains("session_check=1"), "{index}");
+            assert!(
+                requests[index].0.contains(&format!("session_id={id}")),
+                "{index}"
+            );
+        }
+        assert!(requests[8].0.contains("session_check=0"));
+        assert!(requests[8].0.contains(&format!("session_id={second_id}")));
+        for index in [1, 2, 4, 6, 7, 9] {
+            assert!(requests[index].1.contains("is_temporary = 1"), "{index}");
+        }
+        assert!(requests.iter().all(|(_, sql)| !sql.contains("DROP TABLE")));
     }
 }

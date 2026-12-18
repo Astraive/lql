@@ -42,7 +42,12 @@ Optional environment variables override the default endpoints:
 - `LQL_TEST_POSTGRES_URL` (default: `postgres://lql:lql@127.0.0.1:5432/lql`)
 - `LQL_TEST_CLICKHOUSE_URL` (default: `http://127.0.0.1:8123`)
 
-Each PostgreSQL and ClickHouse harness instance creates an isolated, harness-owned namespace (`lql_harness_*` schema in PostgreSQL; `lql_harness_*` database in ClickHouse) and drops it on teardown, so pre-existing `loza_events` tables in `public` or `default` are never modified.
+Use dedicated test services, not production endpoints. The harness only seeds
+session-local tables. PostgreSQL requires permission for temporary tables and
+keeps its fixture in one transaction. ClickHouse requires temporary MergeTree
+support and permission; every reseed uses a fresh HTTP session, which expires
+after 120 seconds of inactivity. A missing fixture or session fails instead of
+using a persistent table with the same name.
 
 ## 3. Running Three-Engine Semantic Equivalence Tests
 

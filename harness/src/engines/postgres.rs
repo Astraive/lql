@@ -8,38 +8,21 @@ use postgres::{Client, NoTls};
 use serde_json::Value as JsonValue;
 use std::error::Error;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn next_isolated_schema_name() -> String {
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let seq = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("lql_harness_{}_{}_{}", std::process::id(), ts_ms, seq)
-}
+use std::time::Instant;
 
 pub struct PostgresEngine {
     client: Client,
-    schema_name: String,
+    fixture_tx_open: bool,
+    fixture: Option<(i32, i64)>,
 }
 
 impl PostgresEngine {
     pub fn connect(url: &str) -> Result<Self, String> {
-        let mut client =
-            Client::connect(url, NoTls).map_err(|e| format!("postgres connect ({url}): {e}"))?;
-        let schema_name = next_isolated_schema_name();
-        client
-            .batch_execute(&format!(
-                "CREATE SCHEMA \"{schema_name}\"; SET search_path TO \"{schema_name}\";"
-            ))
-            .map_err(|e| format!("postgres create isolated schema ({schema_name}): {e}"))?;
+        let client = Client::connect(url, NoTls).map_err(|e| format!("postgres connect: {e}"))?;
         Ok(Self {
             client,
-            schema_name,
+            fixture_tx_open: false,
+            fixture: None,
         })
     }
 
@@ -49,8 +32,68 @@ impl PostgresEngine {
         Self::connect(&url)
     }
 
-    pub fn schema_name(&self) -> &str {
-        &self.schema_name
+    fn fixture_identity(&mut self) -> Result<(i32, i64), String> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT pg_backend_pid(), to_regclass('pg_temp.loza_events')::oid::bigint",
+                &[],
+            )
+            .map_err(|e| format!("postgres fixture identity: {e}"))?;
+        let backend = row.get(0);
+        let oid: Option<i64> = row.get(1);
+        oid.map(|oid| (backend, oid))
+            .ok_or_else(|| "postgres temporary fixture is missing".to_string())
+    }
+
+    fn require_fixture(&mut self) -> Result<(), String> {
+        let expected = self
+            .fixture
+            .ok_or_else(|| "postgres temporary fixture has not been loaded".to_string())?;
+        if self.fixture_identity()? != expected {
+            return Err("postgres temporary fixture identity changed".to_string());
+        }
+        Ok(())
+    }
+
+    fn execute_in_fixture(&mut self, plan: &CompiledQuery) -> Result<QueryResult, String> {
+        let stmt = self
+            .client
+            .prepare(&plan.sql)
+            .map_err(|e| format!("postgres prepare failed: {e}\nSQL: {}", plan.sql))?;
+        let param_types = stmt.params();
+        let owned_params: Vec<Box<dyn ToSql + Sync>> = plan
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let pg_ty = param_types.get(i).unwrap_or(&Type::TEXT);
+                bind_param_for_pg(p, pg_ty)
+            })
+            .collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> =
+            owned_params.iter().map(|b| b.as_ref()).collect();
+
+        let rows = self
+            .client
+            .query(&stmt, &param_refs)
+            .map_err(|e| format!("postgres execute failed: {e}\nSQL: {}", plan.sql))?;
+
+        let columns: Vec<String> = stmt
+            .columns()
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        let mut out_rows = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut cells = Vec::with_capacity(columns.len());
+            for i in 0..columns.len() {
+                cells.push(pg_cell(row, i)?);
+            }
+            out_rows.push(cells);
+        }
+
+        Ok(QueryResult::from_plan(plan, columns, out_rows))
     }
 
     fn backend_memory_bytes(&mut self) -> u64 {
@@ -383,12 +426,23 @@ impl Engine for PostgresEngine {
     }
 
     fn reset_and_load(&mut self, events: &[WideEvent]) -> Result<(), String> {
-        let schema = self.schema_name.clone();
+        self.fixture = None;
+        // Roll back only our own dataset transaction. Until then it pins the backend,
+        // keeps the temp relation live, and excludes the persistent search path.
+        if self.fixture_tx_open {
+            self.client
+                .batch_execute("ROLLBACK")
+                .map_err(|e| format!("postgres fixture rollback: {e}"))?;
+            self.fixture_tx_open = false;
+        }
         self.client
-            .batch_execute(&format!(
-                "SET search_path TO \"{schema}\";
-                 DROP TABLE IF EXISTS \"{schema}\".loza_events;
-                 CREATE TABLE \"{schema}\".loza_events (
+            .batch_execute("BEGIN")
+            .map_err(|e| format!("postgres fixture begin: {e}"))?;
+        self.fixture_tx_open = true;
+        self.client
+            .batch_execute(
+                "SET LOCAL search_path TO pg_temp, pg_catalog;
+                 CREATE TEMPORARY TABLE loza_events (
                      event_id TEXT NOT NULL,
                      timestamp TIMESTAMP NOT NULL,
                      ts BIGINT NOT NULL,
@@ -408,19 +462,19 @@ impl Engine for PostgresEngine {
                      span_id TEXT,
                      incident_id TEXT,
                      raw TEXT NOT NULL
-                 );"
-            ))
+                 ) ON COMMIT DROP;",
+            )
             .map_err(|e| format!("postgres create table: {e}"))?;
 
         let mut writer = self
             .client
-            .copy_in(&format!(
-                "COPY \"{schema}\".loza_events (
+            .copy_in(
+                "COPY pg_temp.loza_events (
                     event_id, timestamp, ts, service, event_name, level, outcome,
                     duration_ms, status_code, http_status, http_method, http_path,
                     host, region, request_id, trace_id, span_id, incident_id, raw
-                 ) FROM STDIN WITH (FORMAT csv, NULL '\\N')"
-            ))
+                 ) FROM STDIN WITH (FORMAT csv, NULL '\\N')",
+            )
             .map_err(|e| format!("postgres copy_in start: {e}"))?;
 
         let mut line = String::with_capacity(1024);
@@ -472,52 +526,19 @@ impl Engine for PostgresEngine {
             .finish()
             .map_err(|e| format!("postgres copy_in finish: {e}"))?;
         self.client
-            .batch_execute(&format!("ANALYZE \"{schema}\".loza_events;"))
+            .batch_execute("ANALYZE pg_temp.loza_events;")
             .map_err(|e| format!("postgres analyze: {e}"))?;
+        self.fixture = Some(self.fixture_identity()?);
         Ok(())
     }
 
     fn execute(&mut self, plan: &CompiledQuery) -> Result<QueryResult, String> {
-        let stmt = self
-            .client
-            .prepare(&plan.sql)
-            .map_err(|e| format!("postgres prepare failed: {e}\nSQL: {}", plan.sql))?;
-        let param_types = stmt.params();
-        let owned_params: Vec<Box<dyn ToSql + Sync>> = plan
-            .parameters
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let pg_ty = param_types.get(i).unwrap_or(&Type::TEXT);
-                bind_param_for_pg(p, pg_ty)
-            })
-            .collect();
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            owned_params.iter().map(|b| b.as_ref()).collect();
-
-        let rows = self
-            .client
-            .query(&stmt, &param_refs)
-            .map_err(|e| format!("postgres execute failed: {e}\nSQL: {}", plan.sql))?;
-
-        let columns: Vec<String> = stmt
-            .columns()
-            .iter()
-            .map(|c| c.name().to_string())
-            .collect();
-        let mut out_rows = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let mut cells = Vec::with_capacity(columns.len());
-            for i in 0..columns.len() {
-                cells.push(pg_cell(row, i)?);
-            }
-            out_rows.push(cells);
-        }
-
-        Ok(QueryResult::from_plan(plan, columns, out_rows))
+        self.require_fixture()?;
+        self.execute_in_fixture(plan)
     }
 
     fn explain(&mut self, plan: &CompiledQuery) -> Result<String, String> {
+        self.require_fixture()?;
         let explain_sql = format!("EXPLAIN (FORMAT TEXT) {}", plan.sql);
         let stmt = self
             .client
@@ -547,8 +568,9 @@ impl Engine for PostgresEngine {
     }
 
     fn execute_measured(&mut self, plan: &CompiledQuery) -> Result<MeasuredExecution, String> {
+        self.require_fixture()?;
         let start = Instant::now();
-        let res = self.execute(plan)?;
+        let res = self.execute_in_fixture(plan)?;
         let elapsed = start.elapsed();
         let memory_bytes = self.backend_memory_bytes();
         Ok(MeasuredExecution {
@@ -559,11 +581,57 @@ impl Engine for PostgresEngine {
     }
 }
 
-impl Drop for PostgresEngine {
-    fn drop(&mut self) {
-        let _ = self.client.batch_execute(&format!(
-            "DROP SCHEMA IF EXISTS \"{}\" CASCADE;",
-            self.schema_name
-        ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_fixture_loss_never_reads_a_persistent_namesake() {
+        let mut engine = PostgresEngine::from_env().expect("connect to local test PostgreSQL");
+        let plan = lql::render_query(
+            "from events | project event_id | limit 1",
+            Target::PostgreSQL,
+        )
+        .expect("compile fixture probe");
+        assert!(engine.execute(&plan).is_err());
+
+        let test_rows = crate::dataset::generate_wide_events(1, 19);
+        engine.reset_and_load(&test_rows).expect("first fixture");
+        engine.reset_and_load(&test_rows).expect("fresh fixture");
+        assert_eq!(engine.execute(&plan).unwrap().rows.len(), 1);
+
+        // The new schema is inside the adapter's open transaction and is rolled
+        // back. It acts as a visible fallback without touching any existing schema.
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).expect("test schema entropy");
+        let schema = format!("lql_probe_{:032x}", u128::from_be_bytes(random));
+        engine
+            .client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema};
+                 CREATE TABLE {schema}.loza_events (event_id TEXT NOT NULL);
+                 INSERT INTO {schema}.loza_events VALUES ('not-fixture');
+                 SET LOCAL search_path TO pg_temp, {schema}, pg_catalog;
+                 DROP TABLE pg_temp.loza_events;"
+            ))
+            .expect("simulate loss with a transaction-local namesake");
+        let sentinel: String = engine
+            .client
+            .query_one("SELECT event_id FROM loza_events", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(sentinel, "not-fixture");
+
+        for result in [
+            engine.execute(&plan).unwrap_err(),
+            engine.explain(&plan).unwrap_err(),
+            engine.execute_measured(&plan).unwrap_err(),
+        ] {
+            assert!(result.contains("temporary fixture is missing"), "{result}");
+        }
+        engine
+            .client
+            .batch_execute("ROLLBACK")
+            .expect("discard test fixture and fallback schema");
     }
 }

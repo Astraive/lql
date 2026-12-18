@@ -381,6 +381,214 @@ fn unified_field_policy_and_scan_pruning_match_across_entry_points_and_targets()
 }
 
 #[test]
+fn policy_max_parameters_counts_supplied_keys_while_compile_limits_caps_references() {
+    let policy = QueryPolicy::from_value(&json!({
+        "max_parameters": 1,
+    }))
+    .expect("valid policy");
+    let reused_query = "from events | where event_id = $a or service = $a or level = $a";
+    let one_key_values = json!({
+        "a": {"type": "string", "value": "val"},
+    });
+    let one_key_types = json!({
+        "a": {"type": "string"},
+    });
+    let two_keys_values = json!({
+        "a": {"type": "string", "value": "x"},
+        "b": {"type": "string", "value": "y"},
+    });
+    let two_keys_types = json!({
+        "a": {"type": "string"},
+        "b": {"type": "string"},
+    });
+
+    // 1. One supplied key reused multiple times succeeds under QueryPolicy.max_parameters = 1
+    //    across compile, check, and explain.
+    let mut compile_opts = lql::CompileOptions::duckdb();
+    compile_opts.policy = policy.clone();
+    compile_opts.parameters = one_key_values.clone();
+
+    let compiled = lql::compile_with_options_and_limits(
+        reused_query,
+        &compile_opts,
+        &lql::CompileLimits::default(),
+    )
+    .expect("one supplied key reused should pass policy.max_parameters = 1 in compile");
+    assert_eq!(compiled.parameters.len(), 3);
+
+    lql::check_with_options_and_limits(reused_query, &compile_opts, &lql::CompileLimits::default())
+        .expect("one supplied key reused should pass policy.max_parameters = 1 in check");
+
+    let mut explain_opts = lql::AnalysisOptions::duckdb();
+    explain_opts.policy = policy.clone();
+    let plan = lql::explain_with_parameters_and_limits(
+        reused_query,
+        &explain_opts,
+        &one_key_types,
+        &lql::CompileLimits::default(),
+    )
+    .expect("one supplied key reused should pass policy.max_parameters = 1 in explain");
+    assert_eq!(plan.parameters.len(), 3);
+
+    // 2. Two distinct supplied keys exceed QueryPolicy.max_parameters = 1
+    //    across compile, check, and explain.
+    compile_opts.parameters = two_keys_values;
+    let err = lql::compile_with_options_and_limits(
+        "from events | where service = $a or level = $b",
+        &compile_opts,
+        &lql::CompileLimits::default(),
+    )
+    .expect_err("two supplied keys above policy.max_parameters must fail compile");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err
+        .to_string()
+        .contains("parameter count exceeds policy limit"));
+
+    let err = lql::check_with_options_and_limits(
+        "from events | where service = $a or level = $b",
+        &compile_opts,
+        &lql::CompileLimits::default(),
+    )
+    .expect_err("two supplied keys above policy.max_parameters must fail check");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err
+        .to_string()
+        .contains("parameter count exceeds policy limit"));
+
+    let err = lql::explain_with_parameters_and_limits(
+        "from events | where service = $a or level = $b",
+        &explain_opts,
+        &two_keys_types,
+        &lql::CompileLimits::default(),
+    )
+    .expect_err("two supplied keys above policy.max_parameters must fail explain");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err
+        .to_string()
+        .contains("parameter count exceeds policy limit"));
+
+    // 3. An explicit tight CompileLimits.max_parameter_references still rejects
+    //    repeated $param occurrences across compile, check, and explain.
+    let tight_limits = lql::CompileLimits {
+        max_parameter_references: 2,
+        ..lql::CompileLimits::default()
+    };
+    compile_opts.parameters = one_key_values;
+
+    let err = lql::compile_with_options_and_limits(reused_query, &compile_opts, &tight_limits)
+        .expect_err("repeated references above max_parameter_references must fail compile");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err.to_string().contains("exceeds compile limit of 2"));
+
+    let err = lql::check_with_options_and_limits(reused_query, &compile_opts, &tight_limits)
+        .expect_err("repeated references above max_parameter_references must fail check");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err.to_string().contains("exceeds compile limit of 2"));
+
+    let err = lql::explain_with_parameters_and_limits(
+        reused_query,
+        &explain_opts,
+        &one_key_types,
+        &tight_limits,
+    )
+    .expect_err("repeated references above max_parameter_references must fail explain");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err.to_string().contains("exceeds compile limit of 2"));
+}
+
+#[test]
+fn policy_max_time_ms_triggers_structured_timeout_diagnostic() {
+    // Immediate timeout via policy (max_time_ms = 0) on a valid query.
+    let policy = QueryPolicy {
+        max_time_ms: Some(0),
+        ..QueryPolicy::default()
+    };
+    let err = render_query_with_options(
+        "from events | where level = \"error\" | limit 10",
+        Target::DuckDB,
+        &Value::Null,
+        &Value::Null,
+        Schema::default_for(Target::DuckDB),
+        policy,
+    )
+    .unwrap_err();
+    assert_eq!(err.diagnostics[0].code, "LQL124");
+    assert!(err.to_string().contains("time limit"));
+
+    // Also verify real wall-clock timeout (1ms) via JSON-parsed policy on a large adversarial query
+    // that stays within DEFAULT_MAX_STAGES and DEFAULT_MAX_DEPTH.
+    let mut big_query = String::from("from events");
+    for stage in 0..50 {
+        big_query.push_str(" | where service = \"svc-0\"");
+        for clause in 1..20 {
+            big_query.push_str(&format!(" or service = \"svc-{stage}-{clause}\""));
+        }
+    }
+    let policy = QueryPolicy::from_value(&json!({ "max_time_ms": 1 })).expect("valid policy");
+    let limits = lql::CompileLimits {
+        max_query_bytes: 1024 * 1024,
+        max_tokens: 100_000,
+        ..lql::CompileLimits::default()
+    };
+    // Verify either it times out with LQL124 (on slower hardware) or succeeds cleanly without panicking.
+    if let Err(bundle) = lql::render_query_with_options_and_limits(
+        &big_query,
+        Target::DuckDB,
+        &Value::Null,
+        &Value::Null,
+        Schema::default_for(Target::DuckDB),
+        policy,
+        &limits,
+    ) {
+        assert_eq!(bundle.diagnostics[0].code, "LQL124");
+    }
+}
+
+#[test]
+fn wasm_adapter_enforces_limits_uniform_json_errors_and_panic_recovery() {
+    let limits = lql::CompileLimits {
+        max_query_bytes: 32,
+        ..lql::CompileLimits::default()
+    };
+
+    // 1. Input size limit rejected with uniform structured JSON diagnostic array across all three exports.
+    let oversized = "from events | where message = \"this query is longer than 32 bytes\"";
+    for err_json in [
+        lql::wasm_adapter::compile_to_duckdb(oversized, &limits).unwrap_err(),
+        lql::wasm_adapter::compile_to_clickhouse(oversized, &limits).unwrap_err(),
+        lql::wasm_adapter::validate(oversized, &limits).unwrap_err(),
+    ] {
+        let diagnostics: Vec<lql::Diagnostic> =
+            serde_json::from_str(&err_json).expect("WASM error must be JSON Diagnostic[]");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "LQL005");
+    }
+
+    // 2. Syntax/semantic errors return uniform structured JSON diagnostics across all three exports.
+    let bad_query = "from events | where @@@";
+    for err_json in [
+        lql::wasm_adapter::compile_to_duckdb(bad_query, &lql::CompileLimits::default())
+            .unwrap_err(),
+        lql::wasm_adapter::compile_to_clickhouse(bad_query, &lql::CompileLimits::default())
+            .unwrap_err(),
+        lql::wasm_adapter::validate(bad_query, &lql::CompileLimits::default()).unwrap_err(),
+    ] {
+        let diagnostics: Vec<lql::Diagnostic> =
+            serde_json::from_str(&err_json).expect("WASM error must be JSON Diagnostic[]");
+        assert!(!diagnostics.is_empty());
+        assert_eq!(diagnostics[0].code, "LQL001");
+    }
+
+    // 3. Internal panic is caught at the adapter boundary and returned as a structured LQL900 diagnostic.
+    let panic_json = lql::wasm_adapter::run_guarded(|| panic!("simulated wasm panic")).unwrap_err();
+    let diagnostics: Vec<lql::Diagnostic> =
+        serde_json::from_str(&panic_json).expect("panic error must be JSON Diagnostic[]");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "LQL900");
+    assert!(diagnostics[0].message.contains("simulated wasm panic"));
+}
+
+#[test]
 fn canonical_schema_supports_nested_unions_parent_span_id_dropped_state_and_timestamps() {
     let schema = Schema::loza_v1(Target::DuckDB);
     assert_eq!(
@@ -427,4 +635,52 @@ fn canonical_schema_supports_nested_unions_parent_span_id_dropped_state_and_time
             "PostgreSQL should compile canonical query: {query}"
         );
     }
+}
+
+#[test]
+fn compile_limits_contract_enforces_provided_key_cap_reference_cap_and_snippet_option() {
+    let tight_limits = lql::CompileLimits {
+        max_parameter_references: 1,
+        max_diagnostic_snippet_bytes: 8,
+        ..lql::CompileLimits::default()
+    };
+
+    // 1. Provided-key cap via CompileLimits.max_parameter_references on compile and check.
+    let two_keys = json!({
+        "a": {"type": "string", "value": "x"},
+        "b": {"type": "string", "value": "y"},
+    });
+    let mut options = lql::CompileOptions::duckdb();
+    options.parameters = two_keys.clone();
+    let err = lql::compile_with_options_and_limits("from events", &options, &tight_limits)
+        .expect_err("provided keys above max_parameter_references must fail compile");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    let err = lql::check_with_options_and_limits("from events", &options, &tight_limits)
+        .expect_err("provided keys above max_parameter_references must fail check");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+
+    // 2. Repeated $param reference cap via CompileLimits.max_parameter_references.
+    let one_key = json!({"a": {"type": "string", "value": "x"}});
+    options.parameters = one_key;
+    let err = lql::compile_with_options_and_limits(
+        "from events | where service = $a or level = $a",
+        &options,
+        &tight_limits,
+    )
+    .expect_err("repeated references above max_parameter_references must fail compile");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+
+    // 3. Diagnostic snippet option governs DiagnosticBundle::render_with_limits.
+    let bad_query = "from events | where unknown_very_long_column_name = \"x\"";
+    let err = lql::compile_with_options_and_limits(
+        bad_query,
+        &lql::CompileOptions::duckdb(),
+        &tight_limits,
+    )
+    .expect_err("unknown field should return structured diagnostic bundle");
+    let rendered = err.render_with_limits(bad_query, &tight_limits);
+    assert!(
+        rendered.contains("\"unknown_...\""),
+        "expected snippet truncated to 8 bytes: {rendered}"
+    );
 }

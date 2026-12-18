@@ -1,6 +1,6 @@
 use crate::{
-    CompileOptions, CompiledQuery, Diagnostic, DiagnosticBundle, Pipeline, QueryPolicy, Schema,
-    SchemaSource, Source, Target,
+    CompileLimits, CompileOptions, CompiledQuery, Diagnostic, DiagnosticBundle, Pipeline,
+    QueryPolicy, Schema, SchemaSource, Source, Target,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
@@ -20,6 +20,9 @@ pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// buffer is shrunk back so a single large request does not pin megabytes.
 const LINE_BUF_INITIAL_CAPACITY: usize = 4 * 1024;
 const LINE_BUF_MAX_RETAINED_CAPACITY: usize = 64 * 1024;
+
+/// Maximum serialized byte length allowed for a JSON-RPC `request.id` value.
+pub const MAX_ID_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -316,12 +319,23 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> io::Result
                 )?;
             }
             BoundedLine::Line => {
-                let line = String::from_utf8_lossy(&line_buf);
+                let line = match std::str::from_utf8(&line_buf) {
+                    Ok(line) => line,
+                    Err(_) => {
+                        write_error(
+                            &mut writer,
+                            ResponseId::Null,
+                            rpc_error("invalid_utf8", "request line is not valid UTF-8", None),
+                        )?;
+                        clamp_line_buffer(&mut line_buf);
+                        continue;
+                    }
+                };
                 if line.trim().is_empty() {
                     clamp_line_buffer(&mut line_buf);
                     continue;
                 }
-                match serde_json::from_str::<IncomingRpcRequest<'_>>(&line) {
+                match serde_json::from_str::<IncomingRpcRequest<'_>>(line) {
                     Ok(request) => handle_and_write(&mut writer, request)?,
                     Err(error) => write_error(
                         &mut writer,
@@ -337,6 +351,17 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> io::Result
 }
 
 fn handle_and_write<W: Write>(writer: &mut W, request: IncomingRpcRequest<'_>) -> io::Result<()> {
+    if request.id.get().len() > MAX_ID_BYTES {
+        return write_error(
+            writer,
+            ResponseId::Null,
+            rpc_error(
+                "invalid_request",
+                &format!("request id exceeds {MAX_ID_BYTES} bytes"),
+                None,
+            ),
+        );
+    }
     let id = ResponseId::Raw(request.id);
     if request.protocol_version != PROTOCOL_VERSION
         || request.language_version.as_ref() != LANGUAGE_VERSION
@@ -499,7 +524,8 @@ fn handle_and_write<W: Write>(writer: &mut W, request: IncomingRpcRequest<'_>) -
 
 fn compile_params(params: CompileParams) -> Result<CompiledQuery, RpcError> {
     let (query, options) = build_compile_options(params)?;
-    crate::compile_with_options(&query, &options)
+    let effective_limits = CompileLimits::default().with_policy(&options.policy);
+    crate::compile_with_options_and_limits(&query, &options, &effective_limits)
         .map_err(|bundle| rpc_error("compile_failed", "LQL compilation failed", Some(bundle)))
 }
 
@@ -581,10 +607,20 @@ fn format_params(params: FormatParams) -> Result<FormatRpcResult, RpcError> {
 fn complete_params(params: CompleteParams) -> Result<crate::CompletionResult, RpcError> {
     let target = Target::parse(&params.target)
         .map_err(|_| rpc_error("invalid_target", "unsupported target", None))?;
+    let limits = CompileLimits::default();
+    if let Err(error) = limits.check_query_bytes(&params.query) {
+        let bundle = crate::structured_error(&params.query, error);
+        return Err(rpc_error(
+            "complete_failed",
+            "LQL completion failed",
+            Some(bundle),
+        ));
+    }
     let schema = schema_for_completion(&params.query, &params.schema, target)
         .map_err(|error| rpc_error("invalid_schema", &error, None))?;
     let position = params.position.unwrap_or(params.query.len());
-    Ok(crate::complete(&params.query, position, target, &schema))
+    crate::complete_with_limits(&params.query, position, target, &schema, &limits)
+        .map_err(|bundle| rpc_error("complete_failed", "LQL completion failed", Some(bundle)))
 }
 
 fn explain_params(params: ExplainParams) -> Result<crate::ExplainPlan, RpcError> {
@@ -592,7 +628,13 @@ fn explain_params(params: ExplainParams) -> Result<crate::ExplainPlan, RpcError>
         .map_err(|_| rpc_error("invalid_target", "unsupported target", None))?;
     let policy = QueryPolicy::from_value(&params.policy)
         .map_err(|error| rpc_error("invalid_policy", &error, None))?;
-    let parsed = crate::parse_with_node_spans(&params.query).map_err(|error| {
+    let effective_limits = CompileLimits::default().with_policy(&policy);
+    let (parsed, mut budget) = crate::parse_with_node_spans_and_budget(
+        &params.query,
+        &effective_limits,
+        effective_limits.budget(),
+    )
+    .map_err(|error| {
         let bundle = crate::structured_error(&params.query, error);
         rpc_error("explain_failed", "LQL explain failed", Some(bundle))
     })?;
@@ -605,8 +647,15 @@ fn explain_params(params: ExplainParams) -> Result<crate::ExplainPlan, RpcError>
         language_version: LANGUAGE_VERSION.to_string(),
         offset: None,
     };
-    crate::explain_with_parameters(&params.query, &options, &params.parameters)
-        .map_err(|bundle| rpc_error("explain_failed", "LQL explain failed", Some(bundle)))
+    crate::explain::explain_parsed_with_parameters_and_budget(
+        &parsed,
+        &params.query,
+        &options,
+        &params.parameters,
+        &effective_limits,
+        &mut budget,
+    )
+    .map_err(|bundle| rpc_error("explain_failed", "LQL explain failed", Some(bundle)))
 }
 
 fn ast_params(params: AstParams) -> Result<Pipeline, RpcError> {
@@ -788,12 +837,12 @@ mod tests {
     #[test]
     fn stdio_accepts_line_at_the_size_limit() {
         let base = json!({
-            "id": "", "method": "version", "protocol_version": 1, "language_version": "0.1"
+            "id": 1, "method": "version", "protocol_version": 1, "language_version": "0.1", "params": {"pad": ""}
         });
         let base_len = serde_json::to_string(&base).unwrap().len();
-        let id = "x".repeat(MAX_LINE_BYTES - base_len);
+        let pad = "x".repeat(MAX_LINE_BYTES - base_len);
         let request = json!({
-            "id": id, "method": "version", "protocol_version": 1, "language_version": "0.1"
+            "id": 1, "method": "version", "protocol_version": 1, "language_version": "0.1", "params": {"pad": pad}
         });
         let line = serde_json::to_string(&request).unwrap();
         assert_eq!(line.len(), MAX_LINE_BYTES);
@@ -801,7 +850,7 @@ mod tests {
         let mut output = Vec::new();
         serve_stdio(Cursor::new(format!("{line}\n")), &mut output).unwrap();
         let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["id"], id);
+        assert_eq!(response["id"], 1);
         assert!(response["result"].is_object());
         assert!(response["error"].is_null());
     }
@@ -1370,6 +1419,123 @@ mod tests {
     }
 
     #[test]
+    fn stdio_rejects_invalid_utf8_and_keeps_serving() {
+        let mut input = vec![0xff, 0xfe, 0xfd, b'\n'];
+        let valid = json!({
+            "id": 99, "method": "version", "protocol_version": 1, "language_version": "0.1"
+        });
+        input.extend_from_slice(serde_json::to_string(&valid).unwrap().as_bytes());
+        input.push(b'\n');
+
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let responses: Vec<Value> = output
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["id"], Value::Null);
+        assert_eq!(responses[0]["error"]["code"], "invalid_utf8");
+        assert_eq!(responses[1]["id"], 99);
+        assert!(responses[1]["result"].is_object());
+    }
+
+    #[test]
+    fn stdio_rejects_oversized_request_id() {
+        let oversized_id = "x".repeat(MAX_ID_BYTES + 1);
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": oversized_id,
+                "method": "version",
+                "protocol_version": 1,
+                "language_version": "0.1"
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["id"], Value::Null);
+        assert_eq!(response["error"]["code"], "invalid_request");
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("request id exceeds"));
+    }
+
+    #[test]
+    fn stdio_rejects_oversized_query_in_compile_and_check() {
+        let oversized_query = format!(
+            "from events | where message = \"{}\"",
+            "a".repeat(CompileLimits::default().max_query_bytes + 1)
+        );
+        for (method, expected_code) in [("compile", "compile_failed"), ("check", "check_failed")] {
+            let input = format!(
+                "{}\n",
+                json!({
+                    "id": 50,
+                    "method": method,
+                    "protocol_version": 1,
+                    "language_version": "0.1",
+                    "params": {"query": oversized_query, "target": "duckdb"}
+                })
+            );
+            let mut output = Vec::new();
+            serve_stdio(Cursor::new(input), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["error"]["code"], expected_code);
+            assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL005");
+        }
+    }
+
+    #[test]
+    fn stdio_compile_syntax_error_with_custom_schema_returns_compile_failed_and_diagnostics() {
+        let input = format!(
+            "{}\n",
+            json!({
+                "id": 60,
+                "method": "compile",
+                "protocol_version": 1,
+                "language_version": "0.1",
+                "params": {
+                    "query": "from events | where @@@",
+                    "target": "duckdb",
+                    "schema": {
+                        "schema_version": "v1",
+                        "sources": {
+                            "events": {
+                                "physical": "events",
+                                "fields": [{
+                                    "name": "message",
+                                    "field_type": "string",
+                                    "nullable": false,
+                                    "physical": {
+                                        "source": "events",
+                                        "column": "message",
+                                        "storage": "column"
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            })
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["id"], 60);
+        assert_eq!(response["error"]["code"], "compile_failed");
+        let diagnostics = response["error"]["diagnostics"].as_array().unwrap();
+        assert!(
+            !diagnostics.is_empty(),
+            "syntax errors must return structured diagnostics even with a custom schema"
+        );
+        assert_eq!(diagnostics[0]["code"], "LQL001");
+    }
+
+    #[test]
     fn stdio_check_enforces_query_policy_and_parameters() {
         let valid_query = "from events | limit 10";
         let allowed = check(
@@ -1715,5 +1881,55 @@ mod tests {
 
         assert_eq!(lines[3]["id"], 5);
         assert_eq!(lines[3]["error"]["code"], "method_not_found");
+    }
+
+    #[test]
+    fn stdio_complete_rejects_oversized_query_with_complete_failed() {
+        let oversized = format!(
+            "from events | where message = \"{}\"",
+            "a".repeat(crate::limits::DEFAULT_MAX_QUERY_BYTES + 64)
+        );
+        let res = rpc_call(
+            42,
+            "complete",
+            json!({
+                "query": oversized,
+                "target": "duckdb"
+            }),
+        );
+        assert_eq!(res["id"], 42);
+        assert_eq!(res["error"]["code"], "complete_failed");
+        assert_eq!(res["error"]["diagnostics"][0]["code"], "LQL005");
+    }
+
+    #[test]
+    fn stdio_explain_enforces_limits_and_single_pass_schema_resolution() {
+        let oversized = format!(
+            "from events | where message = \"{}\"",
+            "a".repeat(crate::limits::DEFAULT_MAX_QUERY_BYTES + 64)
+        );
+        let res = rpc_call(
+            43,
+            "explain",
+            json!({
+                "query": oversized,
+                "target": "duckdb"
+            }),
+        );
+        assert_eq!(res["id"], 43);
+        assert_eq!(res["error"]["code"], "explain_failed");
+        assert_eq!(res["error"]["diagnostics"][0]["code"], "LQL005");
+
+        let ok = rpc_call(
+            44,
+            "explain",
+            json!({
+                "query": "from events | where level = \"error\" | limit 5",
+                "target": "duckdb",
+                "policy": {"max_time_ms": 5000}
+            }),
+        );
+        assert!(ok["error"].is_null(), "explain should succeed: {ok}");
+        assert_eq!(ok["result"]["plan"]["stages"].as_array().unwrap().len(), 3);
     }
 }

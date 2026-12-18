@@ -4,7 +4,6 @@ use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
 use crate::schema::{field_paths_overlap, FieldType, Schema};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 /// Internal defensive ceiling on pipeline stages analyzed even when
 /// `QueryPolicy::max_complexity` is `None` (e.g. programmatic ASTs).
@@ -112,7 +111,7 @@ pub struct TypedExpr {
 pub enum RelationNode {
     Scan {
         source: String,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
         physical_columns: Vec<PhysicalColumn>,
         #[serde(default)]
         filtered: bool,
@@ -120,50 +119,50 @@ pub enum RelationNode {
     Filter {
         input: Box<RelationNode>,
         predicate: TypedExpr,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
     },
     Extend {
         input: Box<RelationNode>,
         name: String,
         expr: TypedExpr,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
     },
     Project {
         input: Box<RelationNode>,
         expressions: Vec<TypedExpr>,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
     },
     Aggregate {
         input: Box<RelationNode>,
         aggregations: Vec<TypedAggregation>,
         groups: Vec<TypedExpr>,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
     },
     Distinct {
         input: Box<RelationNode>,
         expressions: Vec<TypedExpr>,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
     },
     Sort {
         input: Box<RelationNode>,
         #[serde(deserialize_with = "crate::ast::deserialize_sort_keys")]
         keys: Vec<(TypedExpr, Order, NullsOrder)>,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
     },
     Limit {
         input: Box<RelationNode>,
         count: usize,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
     },
     Offset {
         input: Box<RelationNode>,
         count: usize,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
     },
     TimeSeries {
         input: Box<RelationNode>,
         interval: Duration,
-        columns: Arc<[TypedColumn]>,
+        columns: Vec<TypedColumn>,
     },
 }
 
@@ -180,21 +179,6 @@ impl RelationNode {
             | Self::Limit { columns, .. }
             | Self::Offset { columns, .. }
             | Self::TimeSeries { columns, .. } => columns,
-        }
-    }
-
-    pub(crate) fn columns_arc(&self) -> Arc<[TypedColumn]> {
-        match self {
-            Self::Scan { columns, .. }
-            | Self::Filter { columns, .. }
-            | Self::Extend { columns, .. }
-            | Self::Project { columns, .. }
-            | Self::Aggregate { columns, .. }
-            | Self::Distinct { columns, .. }
-            | Self::Sort { columns, .. }
-            | Self::Limit { columns, .. }
-            | Self::Offset { columns, .. }
-            | Self::TimeSeries { columns, .. } => Arc::clone(columns),
         }
     }
     pub(crate) fn preserves_wildcard_output(&self) -> bool {
@@ -229,7 +213,7 @@ impl Drop for RelationNode {
         fn empty_scan() -> RelationNode {
             RelationNode::Scan {
                 source: String::new(),
-                columns: Arc::from([]),
+                columns: Vec::new(),
                 physical_columns: Vec::new(),
                 filtered: false,
             }
@@ -727,16 +711,14 @@ pub(crate) fn analyze_borrowed(
     );
     let all_columns = schema_columns(schema);
     let restricted = has_field_restriction(policy, schema);
-    let permitted_columns: Arc<[TypedColumn]> = if restricted {
-        Arc::from(
-            all_columns
-                .iter()
-                .filter(|column| is_scan_column_allowed(&column.name, policy, schema))
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
+    let permitted_columns = if restricted {
+        all_columns
+            .iter()
+            .filter(|column| is_scan_column_allowed(&column.name, policy, schema))
+            .cloned()
+            .collect::<Vec<_>>()
     } else {
-        Arc::from(Vec::new())
+        Vec::new()
     };
     let synthetic_columns = if restricted {
         synthetic_statement_index
@@ -746,18 +728,16 @@ pub(crate) fn analyze_borrowed(
     } else {
         HashSet::new()
     };
-    let mut columns: Arc<[TypedColumn]> = if restricted {
-        Arc::from(
-            all_columns
-                .into_iter()
-                .filter(|column| {
-                    is_scan_column_allowed(&column.name, policy, schema)
-                        || synthetic_columns.contains(&column.name)
-                })
-                .collect::<Vec<_>>(),
-        )
+    let mut columns = if restricted {
+        all_columns
+            .into_iter()
+            .filter(|column| {
+                is_scan_column_allowed(&column.name, policy, schema)
+                    || synthetic_columns.contains(&column.name)
+            })
+            .collect::<Vec<_>>()
     } else {
-        Arc::from(all_columns)
+        all_columns
     };
     let mut column_index = ColumnIndex::from_columns(&columns);
     let physical_columns = columns
@@ -776,7 +756,7 @@ pub(crate) fn analyze_borrowed(
         .collect();
     let mut root = RelationNode::Scan {
         source: schema.table.clone(),
-        columns: Arc::clone(&columns),
+        columns: columns.clone(),
         physical_columns,
         filtered: restricted,
     };
@@ -826,7 +806,7 @@ pub(crate) fn analyze_borrowed(
                 RelationNode::Filter {
                     input: Box::new(root),
                     predicate: typed,
-                    columns: Arc::clone(&columns),
+                    columns: columns.clone(),
                 }
             }
             Statement::Extend { name, expr } => {
@@ -851,21 +831,19 @@ pub(crate) fn analyze_borrowed(
                     }
                 }
                 let typed = type_expr(expr, &column_index, target, spans)?;
-                let mut next_columns = Vec::with_capacity(columns.len() + 1);
-                next_columns.extend(columns.iter().filter(|c| c.name != *name).cloned());
-                next_columns.push(TypedColumn {
+                columns.retain(|c| c.name != *name);
+                columns.push(TypedColumn {
                     name: name.clone(),
                     field_type: typed.field_type.clone(),
                     nullable: typed.nullable,
                     origin: "extend".to_string(),
                 });
-                columns = Arc::from(next_columns);
                 column_index.set_unique(name.clone(), typed.field_type.clone(), typed.nullable);
                 RelationNode::Extend {
                     input: Box::new(root),
                     name: name.clone(),
                     expr: typed,
-                    columns: Arc::clone(&columns),
+                    columns: columns.clone(),
                 }
             }
             Statement::Project(exprs) => {
@@ -873,9 +851,8 @@ pub(crate) fn analyze_borrowed(
                     .iter()
                     .map(|expr| type_expr(expr, &column_index, target, spans))
                     .collect::<Result<Vec<_>, _>>()?;
-                let projected: Arc<[TypedColumn]> =
-                    Arc::from(projection_columns(&typed, &columns, "project"));
-                columns = Arc::clone(&projected);
+                let projected = projection_columns(&typed, &columns, "project");
+                columns = projected.clone();
                 column_index = ColumnIndex::from_columns(&columns);
                 RelationNode::Project {
                     input: Box::new(root),
@@ -888,9 +865,8 @@ pub(crate) fn analyze_borrowed(
                     .iter()
                     .map(|e| type_expr(e, &column_index, target, spans))
                     .collect::<Result<Vec<_>, _>>()?;
-                let output: Arc<[TypedColumn]> =
-                    Arc::from(projection_columns(&typed, &columns, "distinct"));
-                columns = Arc::clone(&output);
+                let output = projection_columns(&typed, &columns, "distinct");
+                columns = output.clone();
                 column_index = ColumnIndex::from_columns(&columns);
                 RelationNode::Distinct {
                     input: Box::new(root),
@@ -970,8 +946,7 @@ pub(crate) fn analyze_borrowed(
                         span: aggregate_spans.map_or_else(|| Span::empty(0), |spans| spans.span),
                     });
                 }
-                let output: Arc<[TypedColumn]> = Arc::from(output);
-                columns = Arc::clone(&output);
+                columns = output.clone();
                 column_index = ColumnIndex::from_columns(&columns);
                 RelationNode::Aggregate {
                     input: Box::new(root),
@@ -989,7 +964,7 @@ pub(crate) fn analyze_borrowed(
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: vec![(typed, *order, *nulls)],
-                    columns: Arc::clone(&columns),
+                    columns: columns.clone(),
                 }
             }
             Statement::SortBy { keys } => {
@@ -1003,7 +978,7 @@ pub(crate) fn analyze_borrowed(
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: typed,
-                    columns: Arc::clone(&columns),
+                    columns: columns.clone(),
                 }
             }
             Statement::Top {
@@ -1021,23 +996,23 @@ pub(crate) fn analyze_borrowed(
                 let sorted = RelationNode::Sort {
                     input: Box::new(root),
                     keys,
-                    columns: Arc::clone(&columns),
+                    columns: columns.clone(),
                 };
                 RelationNode::Limit {
                     input: Box::new(sorted),
                     count: *count,
-                    columns: Arc::clone(&columns),
+                    columns: columns.clone(),
                 }
             }
             Statement::Limit(count) => RelationNode::Limit {
                 input: Box::new(root),
                 count: *count,
-                columns: Arc::clone(&columns),
+                columns: columns.clone(),
             },
             Statement::Offset(count) => RelationNode::Offset {
                 input: Box::new(root),
                 count: *count,
-                columns: Arc::clone(&columns),
+                columns: columns.clone(),
             },
             Statement::Timeseries { interval } => {
                 if interval.value > i64::MAX as u64 {
@@ -1053,7 +1028,7 @@ pub(crate) fn analyze_borrowed(
                         Some(span),
                     )));
                 }
-                let output: Arc<[TypedColumn]> = Arc::from([
+                let output = vec![
                     TypedColumn {
                         name: "timestamp".to_string(),
                         field_type: ValueType::Timestamp,
@@ -1066,8 +1041,8 @@ pub(crate) fn analyze_borrowed(
                         nullable: false,
                         origin: "timeseries".to_string(),
                     },
-                ]);
-                columns = Arc::clone(&output);
+                ];
+                columns = output.clone();
                 column_index = ColumnIndex::from_columns(&columns);
                 RelationNode::TimeSeries {
                     input: Box::new(root),
@@ -1093,12 +1068,12 @@ pub(crate) fn analyze_borrowed(
                     span: Span::empty(0),
                 })
                 .collect();
-            columns = Arc::clone(&permitted_columns);
+            columns = permitted_columns.clone();
             column_index = ColumnIndex::from_columns(&columns);
             root = RelationNode::Project {
                 input: Box::new(root),
                 expressions,
-                columns: Arc::clone(&columns),
+                columns: columns.clone(),
             };
         }
         match statement {
@@ -1132,7 +1107,7 @@ pub(crate) fn analyze_borrowed(
             root = RelationNode::Offset {
                 input: Box::new(root),
                 count: offset,
-                columns: Arc::clone(&columns),
+                columns: columns.clone(),
             };
         }
     }
@@ -1140,11 +1115,11 @@ pub(crate) fn analyze_borrowed(
         root = RelationNode::Limit {
             input: Box::new(root),
             count: max_rows,
-            columns: Arc::clone(&columns),
+            columns: columns.clone(),
         };
     }
     Ok(TypedPipeline {
-        output_schema: columns.to_vec(),
+        output_schema: columns,
         root,
         language_version: language_version.to_string(),
         target,

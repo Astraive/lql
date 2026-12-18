@@ -8,7 +8,6 @@
 use crate::ast::{BinOp, Expr};
 use crate::ir::{RelationNode, TypedPipeline};
 use std::collections::HashSet;
-use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 enum RequiredColumns {
@@ -41,18 +40,12 @@ fn optimize_node(node: &RelationNode, required: RequiredColumns) -> RelationNode
             physical_columns,
             filtered,
         } => {
+            let mut columns = columns.clone();
             let mut physical_columns = physical_columns.clone();
-            let columns = if let RequiredColumns::Subset(req) = required {
+            if let RequiredColumns::Subset(req) = required {
+                columns.retain(|column| req.contains(&column.name));
                 physical_columns.retain(|mapping| req.contains(&mapping.logical));
-                columns
-                    .iter()
-                    .filter(|column| req.contains(&column.name))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .into()
-            } else {
-                Arc::clone(columns)
-            };
+            }
             RelationNode::Scan {
                 source: source.clone(),
                 columns,
@@ -74,7 +67,7 @@ fn optimize_node(node: &RelationNode, required: RequiredColumns) -> RelationNode
                 }
             };
             let optimized_input = optimize_node(input, child_required);
-            let columns = optimized_input.columns_arc();
+            let columns = optimized_input.columns().to_vec();
             RelationNode::Filter {
                 input: Box::new(optimized_input),
                 predicate: predicate.clone(),
@@ -99,7 +92,7 @@ fn optimize_node(node: &RelationNode, required: RequiredColumns) -> RelationNode
                 }
             };
             let optimized_input = optimize_node(input, child_required);
-            let columns = optimized_input.columns_arc();
+            let columns = optimized_input.columns().to_vec();
             RelationNode::Sort {
                 input: Box::new(optimized_input),
                 keys: keys.clone(),
@@ -108,7 +101,7 @@ fn optimize_node(node: &RelationNode, required: RequiredColumns) -> RelationNode
         }
         RelationNode::Limit { input, count, .. } => {
             let optimized_input = optimize_node(input, required);
-            let columns = optimized_input.columns_arc();
+            let columns = optimized_input.columns().to_vec();
             RelationNode::Limit {
                 input: Box::new(optimized_input),
                 count: *count,
@@ -117,7 +110,7 @@ fn optimize_node(node: &RelationNode, required: RequiredColumns) -> RelationNode
         }
         RelationNode::Offset { input, count, .. } => {
             let optimized_input = optimize_node(input, required);
-            let columns = optimized_input.columns_arc();
+            let columns = optimized_input.columns().to_vec();
             RelationNode::Offset {
                 input: Box::new(optimized_input),
                 count: *count,
@@ -237,7 +230,7 @@ fn optimize_node(node: &RelationNode, required: RequiredColumns) -> RelationNode
                         // bypass this projection completely.
                         return optimize_node(input, required);
                     }
-                    (kept_exprs, Arc::from(kept_cols))
+                    (kept_exprs, kept_cols)
                 }
                 _ => (expressions.clone(), columns.clone()),
             };
@@ -300,16 +293,10 @@ fn optimize_node(node: &RelationNode, required: RequiredColumns) -> RelationNode
                         .columns()
                         .iter()
                         .any(|column| column.name == *name);
-                let columns = if !preserves_wildcard {
-                    columns
-                        .iter()
-                        .filter(|column| req.contains(&column.name) || column.name == *name)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .into()
-                } else {
-                    Arc::clone(columns)
-                };
+                let mut columns = columns.clone();
+                if !preserves_wildcard {
+                    columns.retain(|column| req.contains(&column.name) || column.name == *name);
+                }
 
                 RelationNode::Extend {
                     input: Box::new(optimized_input),

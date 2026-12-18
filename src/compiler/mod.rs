@@ -1913,12 +1913,12 @@ mod tests {
     fn render_rejects_programmatic_non_finite_float_and_overlong_duration() {
         let base_scan = crate::ir::RelationNode::Scan {
             source: "events".to_string(),
-            columns: std::sync::Arc::from([crate::ir::TypedColumn {
+            columns: vec![crate::ir::TypedColumn {
                 name: "duration_ms".to_string(),
                 field_type: ValueType::Float,
                 nullable: false,
                 origin: "events".to_string(),
-            }]),
+            }],
             physical_columns: Vec::new(),
             filtered: false,
         };
@@ -1939,7 +1939,7 @@ mod tests {
                             symbol: None,
                             span: Span::empty(0),
                         },
-                        columns: base_scan.columns_arc(),
+                        columns: base_scan.columns().to_vec(),
                     },
                     output_schema: base_scan.columns().to_vec(),
                     target,
@@ -1959,7 +1959,7 @@ mod tests {
                         value: (i64::MAX as u64) + 1,
                         unit: crate::ast::DurationUnit::Seconds,
                     },
-                    columns: std::sync::Arc::from([]),
+                    columns: Vec::new(),
                 },
                 output_schema: Vec::new(),
                 target,
@@ -1975,7 +1975,7 @@ mod tests {
     fn renderer_enforces_defensive_relation_and_expr_depth_ceilings() {
         let mut root = RelationNode::Scan {
             source: "events".to_string(),
-            columns: std::sync::Arc::from([]),
+            columns: Vec::new(),
             physical_columns: Vec::new(),
             filtered: false,
         };
@@ -1983,7 +1983,7 @@ mod tests {
             root = RelationNode::Limit {
                 input: Box::new(root),
                 count: 1,
-                columns: std::sync::Arc::from([]),
+                columns: Vec::new(),
             };
         }
         let deep_rel_pipeline = TypedPipeline {
@@ -2008,7 +2008,7 @@ mod tests {
             root: RelationNode::Filter {
                 input: Box::new(RelationNode::Scan {
                     source: "events".to_string(),
-                    columns: std::sync::Arc::from([]),
+                    columns: Vec::new(),
                     physical_columns: Vec::new(),
                     filtered: false,
                 }),
@@ -2019,7 +2019,7 @@ mod tests {
                     symbol: None,
                     span: Span::empty(0),
                 },
-                columns: std::sync::Arc::from([]),
+                columns: Vec::new(),
             },
             output_schema: Vec::new(),
             language_version: "0.1".to_string(),
@@ -2054,7 +2054,7 @@ mod tests {
                 root: RelationNode::Extend {
                     input: Box::new(RelationNode::Scan {
                         source: "events".to_string(),
-                        columns: scan_columns.into(),
+                        columns: scan_columns,
                         physical_columns: vec![PhysicalColumn {
                             logical: "service".to_string(),
                             physical: "service".to_string(),
@@ -2071,7 +2071,7 @@ mod tests {
                         symbol: None,
                         span: Span::empty(0),
                     },
-                    columns: extend_columns.clone().into(),
+                    columns: extend_columns.clone(),
                 },
                 output_schema: extend_columns,
                 language_version: "0.1".to_string(),
@@ -2102,7 +2102,7 @@ mod tests {
         let pipeline = TypedPipeline {
             root: RelationNode::Scan {
                 source: "events".to_string(),
-                columns: columns.clone().into(),
+                columns: columns.clone(),
                 physical_columns: vec![PhysicalColumn {
                     logical: "message".to_string(),
                     physical: "raw".to_string(),

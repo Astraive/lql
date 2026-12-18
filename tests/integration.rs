@@ -2692,7 +2692,7 @@ fn iterative_drop_handles_twenty_thousand_deep_trees_on_two_mib_stack() {
             // 4. Deep RelationNode (25,000 nodes)
             let mut relation = lql::RelationNode::Scan {
                 source: "events".to_string(),
-                columns: std::sync::Arc::from([]),
+                columns: Vec::new(),
                 physical_columns: Vec::new(),
                 filtered: false,
             };
@@ -2700,7 +2700,7 @@ fn iterative_drop_handles_twenty_thousand_deep_trees_on_two_mib_stack() {
                 relation = lql::RelationNode::Limit {
                     input: Box::new(relation),
                     count: 10,
-                    columns: std::sync::Arc::from([]),
+                    columns: Vec::new(),
                 };
             }
             drop(relation);

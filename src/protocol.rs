@@ -793,8 +793,8 @@ mod tests {
         assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL110");
         assert!(response["error"]["diagnostics"][0]["message"]
             .as_str()
-            .unwrap_or("")
-            .contains("raw_decrypt_function"));
+            .unwrap()
+            .contains("invalid raw_decrypt_function"));
     }
 
     fn check_response(id: u32, target: &str) -> Value {
@@ -1006,10 +1006,11 @@ mod tests {
 
     #[test]
     fn stdio_check_enforces_query_policy_and_parameters() {
-        let disallowed = check(
-            json!(30),
+        let valid_query = "from events | limit 10";
+        let allowed = check(
+            json!(29),
             json!({
-                "query": "from traces | limit 10",
+                "query": valid_query,
                 "target": "duckdb",
                 "policy": {
                     "allowed_sources": ["events"],
@@ -1017,13 +1018,98 @@ mod tests {
                 }
             }),
         );
-        let err = disallowed.error.expect("disallowed source must fail check");
+        assert!(
+            allowed.error.is_none(),
+            "allowed valid table must pass check: {:?}",
+            allowed.error
+        );
+        assert_eq!(allowed.result.unwrap()["ok"], true);
+
+        let disallowed = check(
+            json!(30),
+            json!({
+                "query": valid_query,
+                "target": "duckdb",
+                "policy": {
+                    "allowed_sources": ["traces"],
+                    "max_result_rows": 100
+                }
+            }),
+        );
+        let err = disallowed
+            .error
+            .expect("disallowed valid source must fail check");
         assert_eq!(err.code, "check_failed");
         let diags = err.diagnostics.expect("diagnostics must be present");
-        assert!(!diags.is_empty());
+        assert_eq!(diags[0].code, "LQL110");
+        assert!(
+            diags[0]
+                .message
+                .contains("source 'events' is not declared or allowed"),
+            "unexpected diagnostic message: {}",
+            diags[0].message
+        );
+        let span = diags[0]
+            .primary_span
+            .expect("source policy diagnostic must carry primary_span");
+        assert_eq!(&valid_query[span.start..span.end], "events");
+
+        let too_complex = check(
+            json!(31),
+            json!({
+                "query": "from events | where service = \"api\" | limit 10",
+                "target": "duckdb",
+                "policy": {
+                    "allowed_sources": ["events"],
+                    "max_complexity": 2
+                }
+            }),
+        );
+        let complexity_err = too_complex
+            .error
+            .expect("complexity limit violation must fail check");
+        assert_eq!(complexity_err.code, "check_failed");
+        let complexity_diags = complexity_err
+            .diagnostics
+            .expect("diagnostics must be present");
+        assert_eq!(complexity_diags[0].code, "LQL103");
+        assert!(
+            complexity_diags[0]
+                .message
+                .contains("query complexity exceeds policy limit"),
+            "unexpected complexity diagnostic: {}",
+            complexity_diags[0].message
+        );
+
+        let sensitive = check(
+            json!(32),
+            json!({
+                "query": "from events | project message | limit 10",
+                "target": "duckdb",
+                "policy": {
+                    "allowed_sources": ["events"],
+                    "sensitive_fields": ["message"]
+                }
+            }),
+        );
+        let sensitive_err = sensitive
+            .error
+            .expect("sensitive field access must fail check");
+        assert_eq!(sensitive_err.code, "check_failed");
+        let sensitive_diags = sensitive_err
+            .diagnostics
+            .expect("diagnostics must be present");
+        assert_eq!(sensitive_diags[0].code, "LQL120");
+        assert!(
+            sensitive_diags[0]
+                .message
+                .contains("field 'message' is sensitive and unavailable"),
+            "unexpected sensitive field diagnostic: {}",
+            sensitive_diags[0].message
+        );
 
         let with_param = check(
-            json!(31),
+            json!(33),
             json!({
                 "query": "from events | where service = $svc | limit 10",
                 "target": "duckdb",
@@ -1042,14 +1128,28 @@ mod tests {
         assert_eq!(with_param.result.unwrap()["ok"], true);
 
         let missing_param = check(
-            json!(32),
+            json!(34),
             json!({
                 "query": "from events | where service = $svc | limit 10",
                 "target": "duckdb",
                 "parameters": {}
             }),
         );
-        assert_eq!(missing_param.error.unwrap().code, "check_failed");
+        let missing_err = missing_param
+            .error
+            .expect("missing parameter must fail check");
+        assert_eq!(missing_err.code, "check_failed");
+        let missing_diags = missing_err
+            .diagnostics
+            .expect("diagnostics must be present");
+        assert_eq!(missing_diags[0].code, "LQL103");
+        assert!(
+            missing_diags[0]
+                .message
+                .contains("missing parameter '$svc'"),
+            "unexpected missing parameter diagnostic: {}",
+            missing_diags[0].message
+        );
     }
 
     #[test]

@@ -162,5 +162,55 @@ class LogicalTypeTests(unittest.TestCase):
                 },
             )
 
+    def test_collector_internal_user_id_projection_is_skipped(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            schema_dir = root / "schemas" / "json"
+            schema_dir.mkdir(parents=True)
+            (schema_dir / "event.schema.json").write_text(
+                json.dumps(
+                    {
+                        "properties": {
+                            "service": {"type": "string"},
+                            "parent_span_id": {"type": "string"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            defaults = root / "defaults.yaml"
+            defaults.write_text(
+                "duckdb:\n  schema:\n    service: service\n    user_id: user_id\n",
+                encoding="utf-8",
+            )
+            generated = generate_loza_schema.generate(root, defaults)
+            fields = {f["name"]: f for f in generated["sources"]["events"]["fields"]}
+            self.assertIn("parent_span_id", fields)
+            self.assertNotIn("user_id", fields)
+            self.assertEqual(fields["service"]["physical"]["storage"], "projection")
+
+    def test_unknown_collector_projection_is_still_rejected(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            schema_dir = root / "schemas" / "json"
+            schema_dir.mkdir(parents=True)
+            (schema_dir / "event.schema.json").write_text(
+                json.dumps({"properties": {"service": {"type": "string"}}}),
+                encoding="utf-8",
+            )
+            defaults = root / "defaults.yaml"
+            defaults.write_text(
+                "duckdb:\n  schema:\n    bad_col: nonexistent_field\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(
+                ValueError, "Collector projection 'bad_col' does not map to a canonical event field"
+            ):
+                generate_loza_schema.generate(root, defaults)
+
 if __name__ == "__main__":
     unittest.main()

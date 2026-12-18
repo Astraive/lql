@@ -20,6 +20,12 @@ TYPE_MAP = {
     "array": "array<dynamic>",
 }
 
+# Collector-internal operational projections (e.g. GDPR user deletion column)
+# that are not top-level canonical fields in event.schema.json.
+COLLECTOR_INTERNAL_PROJECTIONS = {
+    "user_id": "user_id",
+}
+
 
 def _logical_type(schema: dict[str, Any]) -> str:
     types = schema.get("type")
@@ -139,7 +145,11 @@ def generate(loza_spec: Path, defaults_path: Path) -> dict[str, Any]:
     field_names = {field["name"] for field in fields}
     projections: dict[str, dict[str, Any]] = {}
     for physical_name, logical_path in physical["projections"].items():
-        if not isinstance(logical_path, str) or logical_path not in field_names:
+        if not isinstance(logical_path, str):
+            raise ValueError(f"Collector projection {physical_name!r} does not map to a canonical event field")
+        if logical_path not in field_names:
+            if COLLECTOR_INTERNAL_PROJECTIONS.get(physical_name) == logical_path:
+                continue
             raise ValueError(f"Collector projection {physical_name!r} does not map to a canonical event field")
         if logical_path in projections:
             previous = projections[logical_path]["column"]

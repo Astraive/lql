@@ -1,6 +1,6 @@
 {
   "schema_version": "v1",
-  "source_content_sha256": "3acb3de7d40519a5d39d5068b5e195017f8198a0f43e2097ded58a7deb89dc12",
+  "source_content_sha256": "aaa5b48313404b36f096003cd4bcd043be4e9ddd95053c30679989bf7ab62449",
   "source_revision": "https://github.com/Astraive/loza/spec/schemas/json/event.schema.json",
   "sources": {
     "events": {
@@ -193,9 +193,9 @@
           "name": "error.stack",
           "nullable": true,
           "physical": {
-            "column": "raw",
+            "column": "error_stack",
             "source": "events",
-            "storage": "raw"
+            "storage": "projection"
           },
           "sensitivity": "public",
           "structured": false
@@ -206,9 +206,9 @@
           "name": "error.type",
           "nullable": true,
           "physical": {
-            "column": "raw",
+            "column": "error_type",
             "source": "events",
-            "storage": "raw"
+            "storage": "projection"
           },
           "sensitivity": "public",
           "structured": false
@@ -534,6 +534,19 @@
             "column": "outcome",
             "source": "events",
             "storage": "projection"
+          },
+          "sensitivity": "public",
+          "structured": false
+        },
+        {
+          "description": "",
+          "field_type": "string",
+          "name": "parent_span_id",
+          "nullable": true,
+          "physical": {
+            "column": "raw",
+            "source": "events",
+            "storage": "raw"
           },
           "sensitivity": "public",
           "structured": false

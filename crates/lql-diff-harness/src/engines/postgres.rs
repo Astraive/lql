@@ -88,6 +88,8 @@ impl EngineDriver for PostgresDriver {
                     request_id TEXT,
                     trace_id TEXT,
                     span_id TEXT,
+                    error_type TEXT,
+                    error_stack TEXT,
                     raw TEXT NOT NULL
                 );
                 "#,
@@ -102,12 +104,12 @@ impl EngineDriver for PostgresDriver {
                     event_id, event_name, timestamp, ts, service, level, outcome,
                     duration_ms, region, host, http_method, http_path,
                     http_status, status_code, incident_id, request_id,
-                    trace_id, span_id, raw
+                    trace_id, span_id, error_type, error_stack, raw
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7,
                     $8, $9, $10, $11, $12,
                     $13, $14, $15, $16,
-                    $17, $18, $19
+                    $17, $18, $19, $20, $21
                 )
                 "#,
             )
@@ -119,6 +121,16 @@ impl EngineDriver for PostgresDriver {
             let dt = DateTime::parse_from_rfc3339(&row.timestamp)
                 .map_err(|e| format!("invalid timestamp '{}': {}", row.timestamp, e))?
                 .naive_utc();
+            let error_type: Option<&str> = row
+                .raw
+                .get("error")
+                .and_then(|e| e.get("type"))
+                .and_then(|v| v.as_str());
+            let error_stack: Option<&str> = row
+                .raw
+                .get("error")
+                .and_then(|e| e.get("stack"))
+                .and_then(|v| v.as_str());
 
             self.client
                 .execute(
@@ -142,6 +154,8 @@ impl EngineDriver for PostgresDriver {
                         &row.request_id,
                         &row.trace_id,
                         &row.span_id,
+                        &error_type,
+                        &error_stack,
                         &raw_json,
                     ],
                 )

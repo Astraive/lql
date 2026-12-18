@@ -80,6 +80,7 @@ mod cli {
             "functions" => run_functions(json_output),
             "ast" => run_ast(&args[command_index + 1..], json_output, code_version),
             "fields" => run_fields(json_output),
+            "manifest" => run_manifest(),
             "catalog" => println!("{}", lql::language_catalog_json()),
             "query" => run_query(&args[command_index + 1..], json_output),
             "connect" | "shell" => run_shell(&args[command_index + 1..]),
@@ -610,6 +611,14 @@ mod cli {
         }
     }
 
+    fn run_manifest() {
+        let manifest = lql::manifest::language_manifest();
+        match serde_json::to_string_pretty(&manifest) {
+            Ok(json) => println!("{}", json),
+            Err(err) => emit_message_error(true, &format!("failed to serialize manifest: {}", err)),
+        }
+    }
+
     fn run_query(args: &[String], json_output: bool) {
         let config =
             connection_config(args).unwrap_or_else(|error| emit_message_error(json_output, &error));
@@ -1135,7 +1144,7 @@ mod cli {
     }
 
     fn print_usage() {
-        println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] [--diagnostic-codes v1|v2] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql compile-ch [--json] [--diagnostic-codes v1|v2] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql check [--json] [--diagnostic-codes v1|v2] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql format [--check] [--json] [--diagnostic-codes v1|v2] <query>\n  lql complete [--position <offset>] [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql explain [--target duckdb|clickhouse|postgres] [--json] [--diagnostic-codes v1|v2] <query>\n  lql ast [--json] [--diagnostic-codes v1|v2] <query>\n  lql functions [--json]\n  lql fields [--json]\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio");
+        println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] [--diagnostic-codes v1|v2] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql compile-ch [--json] [--diagnostic-codes v1|v2] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql check [--json] [--diagnostic-codes v1|v2] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql format [--check] [--json] [--diagnostic-codes v1|v2] <query>\n  lql complete [--position <offset>] [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql explain [--target duckdb|clickhouse|postgres] [--json] [--diagnostic-codes v1|v2] <query>\n  lql ast [--json] [--diagnostic-codes v1|v2] <query>\n  lql functions [--json]\n  lql fields [--json]\n  lql manifest [--json]\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio");
     }
 
     #[cfg(test)]

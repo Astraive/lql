@@ -42,29 +42,11 @@ pub struct LozaEventRow {
     pub http_path: Option<String>,
     pub http_status: Option<i64>,
     pub status_code: Option<i64>,
-    #[serde(default)]
-    pub error_type: Option<String>,
-    #[serde(default)]
-    pub error_stack: Option<String>,
     pub incident_id: Option<String>,
     pub request_id: Option<String>,
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
     pub raw: Value,
-}
-
-impl LozaEventRow {
-    pub fn resolved_error_type(&self) -> Option<&str> {
-        self.error_type
-            .as_deref()
-            .or_else(|| self.raw.pointer("/error/type").and_then(Value::as_str))
-    }
-
-    pub fn resolved_error_stack(&self) -> Option<&str> {
-        self.error_stack
-            .as_deref()
-            .or_else(|| self.raw.pointer("/error/stack").and_then(Value::as_str))
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -2120,8 +2120,11 @@ fn type_expr_with_depth(
             }
             if let Some(binding) = let_bindings.get(name) {
                 for referenced in &binding.referenced_columns {
-                    let is_attrs = referenced.split('.').next() == Some("attrs");
-                    if !is_attrs && !columns.iter().any(|column| column.name == *referenced) {
+                    let available = columns.iter().any(|column| {
+                        column.name == *referenced
+                            || (referenced.starts_with("attrs.") && column.name == "attrs")
+                    });
+                    if !available {
                         return fail(format!(
                             "let binding '{name}' references field '{referenced}' which is not available in the current stage"
                         ));
@@ -2135,8 +2138,13 @@ fn type_expr_with_depth(
                     span,
                 });
             }
-            if let Some(root) = name.split('.').next() {
-                if root == "attrs" && columns.iter().any(|column| column.name == "attrs") {
+            if let Some(path) = name.strip_prefix("attrs.") {
+                let valid_path = !path.is_empty()
+                    && crate::escape::is_safe_schema_name(path)
+                    && path.split('.').all(|segment| {
+                        !segment.is_empty() && crate::escape::is_safe_schema_name(segment)
+                    });
+                if valid_path && columns.iter().any(|column| column.name == "attrs") {
                     return Ok(TypedExpr {
                         expr: expr.clone(),
                         field_type: ValueType::Dynamic,

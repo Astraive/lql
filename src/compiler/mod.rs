@@ -260,8 +260,10 @@ fn render_relation(
                     sql
                 }
             }
-            RelationNode::Filter { predicate, .. } => {
-                let predicate_sql = render_expr(predicate, ctx, "q")?;
+            RelationNode::Filter {
+                input, predicate, ..
+            } => {
+                let predicate_sql = render_expr(predicate, ctx, "q", input.columns())?;
                 let mut sql = SqlFragment::literal("SELECT * FROM (");
                 sql.push_fragment(inner);
                 sql.push_str(") AS q WHERE ");
@@ -273,10 +275,10 @@ fn render_relation(
                 assignments,
                 columns,
             } => {
+                let input_columns = input.columns();
                 let is_wildcard_projection = input.preserves_wildcard_output();
                 let replaces_existing = assignments.iter().any(|assignment| {
-                    input
-                        .columns()
+                    input_columns
                         .iter()
                         .any(|column| column.name == assignment.name)
                 });
@@ -284,7 +286,7 @@ fn render_relation(
                     let extra = assignments
                         .iter()
                         .map(|assignment| {
-                            let mut item = render_expr(&assignment.expr, ctx, "q")?;
+                            let mut item = render_expr(&assignment.expr, ctx, "q", input_columns)?;
                             item.push_str(" AS ");
                             item.push_str(&quote_identifier(&assignment.name, ctx.target));
                             Ok(item)
@@ -304,7 +306,7 @@ fn render_relation(
                                 .iter()
                                 .find(|assignment| assignment.name == column.name)
                             {
-                                render_expr(&assignment.expr, ctx, "q")?
+                                render_expr(&assignment.expr, ctx, "q", input_columns)?
                             } else {
                                 SqlFragment::literal(format!(
                                     "q.{}",
@@ -329,9 +331,7 @@ fn render_relation(
                 expressions,
                 columns,
             } => {
-                let input_column_count = input.columns().len();
-                let values =
-                    render_projection_values(expressions, input_column_count, columns, ctx)?;
+                let values = render_projection_values(expressions, input.columns(), columns, ctx)?;
                 let mut sql = SqlFragment::literal("SELECT ");
                 sql.push_joined(&values, ", ");
                 sql.push_str(" FROM (");
@@ -385,9 +385,7 @@ fn render_relation(
                 expressions,
                 columns,
             } => {
-                let input_column_count = input.columns().len();
-                let values =
-                    render_projection_values(expressions, input_column_count, columns, ctx)?;
+                let values = render_projection_values(expressions, input.columns(), columns, ctx)?;
                 let mut sql = SqlFragment::literal("SELECT DISTINCT ");
                 sql.push_joined(&values, ", ");
                 sql.push_str(" FROM (");
@@ -396,16 +394,24 @@ fn render_relation(
                 sql
             }
             RelationNode::Aggregate {
+                input,
                 aggregations,
                 groups,
                 columns,
-                ..
-            } => render_aggregate_relation(inner, aggregations, groups, columns, ctx)?,
-            RelationNode::Sort { keys, .. } => {
+            } => render_aggregate_relation(
+                inner,
+                input.columns(),
+                aggregations,
+                groups,
+                columns,
+                ctx,
+            )?,
+            RelationNode::Sort { input, keys, .. } => {
+                let input_columns = input.columns();
                 let values = keys
                     .iter()
                     .map(|(expr, order, nulls)| {
-                        let mut item = render_expr(expr, ctx, "q")?;
+                        let mut item = render_expr(expr, ctx, "q", input_columns)?;
                         item.push_str(&format!(" {} {}", order, nulls));
                         Ok(item)
                     })
@@ -506,6 +512,7 @@ enum AggPlan {
 
 fn render_aggregate_relation(
     inner: SqlFragment,
+    input_columns: &[TypedColumn],
     aggregations: &[TypedAggregation],
     groups: &[TypedExpr],
     columns: &[TypedColumn],
@@ -577,7 +584,7 @@ fn render_aggregate_relation(
 
     let group_exprs = groups
         .iter()
-        .map(|expr| render_expr(expr, ctx, "q"))
+        .map(|expr| render_expr(expr, ctx, "q", input_columns))
         .collect::<Result<Vec<_>, _>>()?;
 
     if !needs_outer {
@@ -598,7 +605,7 @@ fn render_aggregate_relation(
         values.extend(
             aggregations
                 .iter()
-                .map(|agg| render_aggregate(agg, ctx, "q"))
+                .map(|agg| render_aggregate(agg, ctx, "q", input_columns))
                 .collect::<Result<Vec<_>, _>>()?,
         );
         let mut sql = SqlFragment::literal("SELECT ");
@@ -650,7 +657,7 @@ fn render_aggregate_relation(
         let out_alias = quote_identifier(&agg.alias, ctx.target);
         match plan {
             AggPlan::Direct => {
-                let mut expr_sql = render_aggregate_expr(agg, ctx, "q")?;
+                let mut expr_sql = render_aggregate_expr(agg, ctx, "q", input_columns)?;
                 let inner_alias = quote_identifier(&format!("__lql_agg_{idx}"), ctx.target);
                 expr_sql.push_str(" AS ");
                 expr_sql.push_str(&inner_alias);
@@ -667,7 +674,7 @@ fn render_aggregate_relation(
                     existing.clone()
                 } else {
                     let batch = &percentile_batches[*batch_index];
-                    let target_expr = render_expr(batch.arg, ctx, "q")?;
+                    let target_expr = render_expr(batch.arg, ctx, "q", input_columns)?;
                     let placeholders = batch
                         .members
                         .iter()
@@ -714,7 +721,8 @@ fn render_aggregate_relation(
                 let inner_alias = if let Some(existing) = &last_aliases[*last_index] {
                     existing.clone()
                 } else {
-                    let target_expr = render_expr(pg_last_args[*last_index], ctx, "q")?;
+                    let target_expr =
+                        render_expr(pg_last_args[*last_index], ctx, "q", input_columns)?;
                     let alias = quote_identifier(&format!("__lql_last_{last_index}"), ctx.target);
                     let mut last_sql = SqlFragment::wrap("array_agg(", target_expr, ")");
                     last_sql.push_str(" AS ");
@@ -763,6 +771,7 @@ fn render_aggregate_expr(
     agg: &TypedAggregation,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<SqlFragment, DiagnosticBundle> {
     if let AggFunction::Unknown(name) = &agg.function {
         return Err(DiagnosticBundle::one(Diagnostic::error(
@@ -784,7 +793,7 @@ fn render_aggregate_expr(
     let rendered_args = agg
         .args
         .iter()
-        .map(|e| render_expr(e, ctx, alias))
+        .map(|e| render_expr(e, ctx, alias, input_columns))
         .collect::<Result<Vec<_>, _>>()?;
     let function = match (&agg.function, rendered_args.as_slice()) {
         (AggFunction::Count, []) => SqlFragment::literal("COUNT(*)"),
@@ -1000,19 +1009,88 @@ fn render_aggregate(
     agg: &TypedAggregation,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<SqlFragment, DiagnosticBundle> {
-    let mut function = render_aggregate_expr(agg, ctx, alias)?;
+    let mut function = render_aggregate_expr(agg, ctx, alias, input_columns)?;
     function.push_str(" AS ");
     function.push_str(&quote_identifier(&agg.alias, ctx.target));
     Ok(function)
+}
+
+fn render_attrs_column(
+    name: &str,
+    alias: &str,
+    target: Target,
+    span: Span,
+) -> Result<String, DiagnosticBundle> {
+    let path = name.strip_prefix("attrs.").unwrap_or("");
+    let segments: Vec<&str> = path.split('.').collect();
+    if path.is_empty()
+        || !crate::escape::is_safe_schema_name(path)
+        || segments
+            .iter()
+            .any(|segment| segment.is_empty() || !crate::escape::is_safe_schema_name(segment))
+    {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL102",
+            format!("invalid attrs field path '{name}'"),
+            Some(span),
+        )));
+    }
+    let attrs_col = format!("{}.{}", alias, quote_identifier("attrs", target));
+    Ok(match target {
+        Target::DuckDB => {
+            let escaped_path = segments
+                .iter()
+                .map(|segment| crate::escape::escape_string_literal(segment, target))
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("json_extract_string({attrs_col}, '$.{escaped_path}')")
+        }
+        Target::ClickHouse => {
+            let keys = segments
+                .iter()
+                .map(|segment| {
+                    format!(
+                        "'{}'",
+                        crate::escape::escape_string_literal(segment, target)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("JSONExtract({attrs_col}, {keys}, 'Nullable(String)')")
+        }
+        Target::PostgreSQL => {
+            let keys = segments
+                .iter()
+                .map(|segment| {
+                    format!(
+                        "'{}'",
+                        crate::escape::escape_string_literal(segment, target)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({attrs_col}::jsonb #>> ARRAY[{keys}])")
+        }
+    })
 }
 
 fn render_expr(
     expr: &TypedExpr,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<SqlFragment, DiagnosticBundle> {
-    render_expr_with_depth(&expr.expr, &expr.field_type, expr.span, ctx, alias, 0)
+    render_expr_with_depth(
+        &expr.expr,
+        &expr.field_type,
+        expr.span,
+        ctx,
+        alias,
+        input_columns,
+        0,
+    )
 }
 
 fn render_expr_with_depth(
@@ -1021,6 +1099,7 @@ fn render_expr_with_depth(
     span: Span,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
     depth: usize,
 ) -> Result<SqlFragment, DiagnosticBundle> {
     if depth > MAX_RENDER_EXPR_DEPTH {
@@ -1033,14 +1112,30 @@ fn render_expr_with_depth(
     let unknown = ValueType::Unknown;
     let empty_span = Span::empty(0);
     match expr {
-        Expr::Alias { expr, .. } => {
-            render_expr_with_depth(expr, &unknown, empty_span, ctx, alias, next_depth)
+        Expr::Alias { expr, .. } => render_expr_with_depth(
+            expr,
+            &unknown,
+            empty_span,
+            ctx,
+            alias,
+            input_columns,
+            next_depth,
+        ),
+        Expr::Column(name) => {
+            if name == "*" {
+                Ok(SqlFragment::literal("*"))
+            } else if name.starts_with("attrs.")
+                && !input_columns.iter().any(|column| column.name == *name)
+            {
+                render_attrs_column(name, alias, ctx.target, span).map(SqlFragment::literal)
+            } else {
+                Ok(SqlFragment::literal(format!(
+                    "{}.{}",
+                    alias,
+                    quote_identifier(name, ctx.target)
+                )))
+            }
         }
-        Expr::Column(name) => Ok(if name == "*" {
-            SqlFragment::literal("*")
-        } else {
-            SqlFragment::literal(format!("{}.{}", alias, quote_identifier(name, ctx.target)))
-        }),
         Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
             "LQL103",
             format!("missing parameter '${name}'"),
@@ -1049,8 +1144,15 @@ fn render_expr_with_depth(
         Expr::Literal(lit) => render_literal(lit, field_type, ctx),
         Expr::Wildcard => Ok(SqlFragment::literal("*")),
         Expr::UnaryOp { op, expr: inner } => {
-            let value =
-                render_expr_with_depth(inner, &unknown, empty_span, ctx, alias, next_depth)?;
+            let value = render_expr_with_depth(
+                inner,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             Ok(match op {
                 UnaryOp::Not => SqlFragment::wrap("NOT (", value, ")"),
                 UnaryOp::Neg => SqlFragment::wrap("-(", value, ")"),
@@ -1059,8 +1161,15 @@ fn render_expr_with_depth(
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
                 let value = if is_null_expr(left) { right } else { left };
-                let rendered =
-                    render_expr_with_depth(value, &unknown, empty_span, ctx, alias, next_depth)?;
+                let rendered = render_expr_with_depth(
+                    value,
+                    &unknown,
+                    empty_span,
+                    ctx,
+                    alias,
+                    input_columns,
+                    next_depth,
+                )?;
                 let suffix = if matches!(op, BinOp::Neq) {
                     " IS NOT NULL)"
                 } else {
@@ -1068,10 +1177,24 @@ fn render_expr_with_depth(
                 };
                 return Ok(SqlFragment::wrap("(", rendered, suffix));
             }
-            let left_value =
-                render_expr_with_depth(left, &unknown, empty_span, ctx, alias, next_depth)?;
-            let right_value =
-                render_expr_with_depth(right, &unknown, empty_span, ctx, alias, next_depth)?;
+            let left_value = render_expr_with_depth(
+                left,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
+            let right_value = render_expr_with_depth(
+                right,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             let rendered = match op {
                 BinOp::Contains | BinOp::Has => match ctx.target {
                     Target::DuckDB => {
@@ -1201,11 +1324,28 @@ fn render_expr_with_depth(
             negated,
         } => {
             let has_null_literal = values.iter().any(is_null_expr);
-            let mut out =
-                render_expr_with_depth(value, &unknown, empty_span, ctx, alias, next_depth)?;
+            let mut out = render_expr_with_depth(
+                value,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             let rendered_values = values
                 .iter()
-                .map(|v| render_expr_with_depth(v, &unknown, empty_span, ctx, alias, next_depth))
+                .map(|v| {
+                    render_expr_with_depth(
+                        v,
+                        &unknown,
+                        empty_span,
+                        ctx,
+                        alias,
+                        input_columns,
+                        next_depth,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             out.push_str(if *negated { " NOT IN (" } else { " IN (" });
             out.push_joined(&rendered_values, ", ");
@@ -1224,10 +1364,33 @@ fn render_expr_with_depth(
             high,
             negated,
         } => {
-            let value =
-                render_expr_with_depth(value, &unknown, empty_span, ctx, alias, next_depth)?;
-            let low = render_expr_with_depth(low, &unknown, empty_span, ctx, alias, next_depth)?;
-            let high = render_expr_with_depth(high, &unknown, empty_span, ctx, alias, next_depth)?;
+            let value = render_expr_with_depth(
+                value,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
+            let low = render_expr_with_depth(
+                low,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
+            let high = render_expr_with_depth(
+                high,
+                &unknown,
+                empty_span,
+                ctx,
+                alias,
+                input_columns,
+                next_depth,
+            )?;
             let mut out = SqlFragment::literal("(");
             out.push_fragment(value);
             out.push_str(if *negated {
@@ -1268,8 +1431,15 @@ fn render_expr_with_depth(
                         )));
                     }
                 };
-                let ts =
-                    render_expr_with_depth(&args[1], &unknown, empty_span, ctx, alias, next_depth)?;
+                let ts = render_expr_with_depth(
+                    &args[1],
+                    &unknown,
+                    empty_span,
+                    ctx,
+                    alias,
+                    input_columns,
+                    next_depth,
+                )?;
                 let ch_fn = match part.as_str() {
                     "year" => "toYear",
                     "quarter" => "toQuarter",
@@ -1294,7 +1464,17 @@ fn render_expr_with_depth(
             }
             let values = args
                 .iter()
-                .map(|a| render_expr_with_depth(a, &unknown, empty_span, ctx, alias, next_depth))
+                .map(|a| {
+                    render_expr_with_depth(
+                        a,
+                        &unknown,
+                        empty_span,
+                        ctx,
+                        alias,
+                        input_columns,
+                        next_depth,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut vals = values.into_iter();
             let mut next_arg = || vals.next().unwrap_or_default();
@@ -1632,14 +1812,15 @@ fn render_typeof(expr: &SqlFragment, target: Target) -> SqlFragment {
 
 fn render_projection_values(
     expressions: &[TypedExpr],
-    input_column_count: usize,
+    input_columns: &[TypedColumn],
     columns: &[TypedColumn],
     ctx: &mut RenderContext,
 ) -> Result<Vec<SqlFragment>, DiagnosticBundle> {
+    let input_column_count = input_columns.len();
     let mut values = Vec::with_capacity(expressions.len());
     let mut column_index = 0usize;
     for expression in expressions {
-        let mut rendered = render_expr(expression, ctx, "q")?;
+        let mut rendered = render_expr(expression, ctx, "q", input_columns)?;
         if expression.expr.is_wildcard() {
             values.push(rendered);
             column_index = column_index.saturating_add(input_column_count);
@@ -2093,6 +2274,97 @@ mod tests {
         assert!(!plan.sql.contains("\"events\".\"ts\""));
         assert!(!plan.sql.contains("json_extract_string"));
         assert!(!plan.sql.contains("event_name"));
+    }
+
+    #[test]
+    fn attrs_paths_compile_to_dialect_json_extraction() {
+        let query = r#"from events | where attrs.region = "us-east" and attrs.http.host = "api.loza.dev" | summarize count() by attrs.http.host | sort attrs.http.host asc"#;
+        let pipeline = crate::parse(query).unwrap();
+
+        // DuckDB
+        let mut duckdb_opts = crate::ir::AnalysisOptions::duckdb();
+        duckdb_opts.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
+        let duckdb_typed = crate::ir::analyze(&pipeline, &duckdb_opts).unwrap();
+        let duckdb_sql = render(&duckdb_typed, Target::DuckDB).unwrap().sql;
+        assert!(
+            duckdb_sql.contains("json_extract_string(q.\"attrs\", '$.region')"),
+            "unexpected DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql.contains("json_extract_string(q.\"attrs\", '$.http.host')"),
+            "unexpected DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql
+                .contains("json_extract_string(q.\"attrs\", '$.http.host') AS \"attrs.http.host\""),
+            "expected aliased attrs group in DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql.contains("ORDER BY q.\"attrs.http.host\" ASC"),
+            "expected post-aggregate sort to reference materialized alias in DuckDB SQL: {duckdb_sql}"
+        );
+
+        // ClickHouse
+        let mut ch_opts = crate::ir::AnalysisOptions::clickhouse();
+        ch_opts.schema = crate::schema::Schema::loza_v1(Target::ClickHouse);
+        let ch_typed = crate::ir::analyze(&pipeline, &ch_opts).unwrap();
+        let ch_sql = render(&ch_typed, Target::ClickHouse).unwrap().sql;
+        assert!(
+            ch_sql.contains("JSONExtract(q.`attrs`, 'region', 'Nullable(String)')"),
+            "unexpected ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
+            "unexpected ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains(
+                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `attrs.http.host`"
+            ),
+            "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("GROUP BY JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
+            "expected unaliased GROUP BY expression in ClickHouse SQL: {ch_sql}"
+        );
+
+        // PostgreSQL
+        let mut pg_opts = crate::ir::AnalysisOptions::postgres();
+        pg_opts.schema = crate::schema::Schema::loza_v1(Target::PostgreSQL);
+        let pg_typed = crate::ir::analyze(&pipeline, &pg_opts).unwrap();
+        let pg_sql = render(&pg_typed, Target::PostgreSQL).unwrap().sql;
+        assert!(
+            pg_sql.contains("(q.\"attrs\"::jsonb #>> ARRAY['region'])"),
+            "unexpected PostgreSQL SQL: {pg_sql}"
+        );
+        assert!(
+            pg_sql.contains("(q.\"attrs\"::jsonb #>> ARRAY['http', 'host'])"),
+            "unexpected PostgreSQL SQL: {pg_sql}"
+        );
+        assert!(
+            pg_sql
+                .contains("(q.\"attrs\"::jsonb #>> ARRAY['http', 'host']) AS \"attrs.http.host\""),
+            "expected aliased attrs group in PostgreSQL SQL: {pg_sql}"
+        );
+    }
+
+    #[test]
+    fn attrs_reference_returns_lql102_after_summarize_or_project_drops_attrs() {
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
+
+        let after_summarize = crate::parse(
+            r#"from events | summarize count() by service | where attrs.region = "us-east""#,
+        )
+        .unwrap();
+        let err = crate::ir::analyze(&after_summarize, &options).unwrap_err();
+        assert_eq!(err.diagnostics[0].code, "LQL102");
+
+        let after_project =
+            crate::parse(r#"from events | project service, level | where attrs.http.host = "api""#)
+                .unwrap();
+        let err = crate::ir::analyze(&after_project, &options).unwrap_err();
+        assert_eq!(err.diagnostics[0].code, "LQL102");
     }
 
     #[test]

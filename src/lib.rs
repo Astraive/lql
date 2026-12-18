@@ -14,6 +14,7 @@ pub mod format;
 pub mod functions;
 pub mod ir;
 pub mod lexer;
+pub mod limits;
 pub mod manifest;
 pub mod optimize;
 pub mod parser;
@@ -42,6 +43,7 @@ pub use ir::{
     analyze, AnalysisOptions, QueryPolicy, RelationNode, TypedColumn, TypedExpr, TypedPipeline,
     ValueType,
 };
+pub use limits::{CompileBudget, CompileLimits};
 pub use optimize::optimize;
 pub use schema::Schema;
 
@@ -60,8 +62,20 @@ pub fn parse(input: &str) -> Result<Pipeline, LqlError> {
 /// budget. Exceeding `max_depth` returns [`LqlError::RecursionLimitExceeded`]
 /// instead of overflowing the stack.
 pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Result<Pipeline, LqlError> {
-    let tokens = lexer::Lexer::new(input).tokenize_spanned()?;
-    parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth).parse()
+    let limits = CompileLimits {
+        max_expression_depth: max_depth,
+        ..CompileLimits::default()
+    };
+    parse_with_limits(input, &limits)
+}
+
+/// Parse LQL input into an AST pipeline using explicit [`CompileLimits`].
+pub fn parse_with_limits(input: &str, limits: &CompileLimits) -> Result<Pipeline, LqlError> {
+    let mut lexer = lexer::Lexer::with_limits(input, *limits);
+    let tokens = lexer.tokenize_spanned()?;
+    let budget = lexer.into_budget();
+    parser::Parser::from_spanned_tokens_with_budget(tokens, limits.max_expression_depth, budget)
+        .parse()
 }
 
 /// Parse LQL input and retain token and statement byte ranges.
@@ -91,8 +105,37 @@ pub fn parse_with_node_spans_and_max_depth(
     input: &str,
     max_depth: usize,
 ) -> Result<ast::SpannedParsedPipeline, LqlError> {
-    let tokens = lexer::Lexer::new(input).tokenize_spanned()?;
-    parser::Parser::from_spanned_tokens_with_max_depth(tokens, max_depth).parse_spanned()
+    let limits = CompileLimits {
+        max_expression_depth: max_depth,
+        ..CompileLimits::default()
+    };
+    parse_with_node_spans_and_limits(input, &limits)
+}
+
+/// Parse input and retain structural semantic node spans under explicit [`CompileLimits`].
+pub fn parse_with_node_spans_and_limits(
+    input: &str,
+    limits: &CompileLimits,
+) -> Result<ast::SpannedParsedPipeline, LqlError> {
+    let (parsed, _) = parse_with_node_spans_and_budget(input, limits, limits.budget())?;
+    Ok(parsed)
+}
+
+pub(crate) fn parse_with_node_spans_and_budget(
+    input: &str,
+    limits: &CompileLimits,
+    budget: CompileBudget,
+) -> Result<(ast::SpannedParsedPipeline, CompileBudget), LqlError> {
+    let mut lexer = lexer::Lexer::with_limits_and_budget(input, *limits, budget);
+    let tokens = lexer.tokenize_spanned()?;
+    let budget = lexer.into_budget();
+    let mut parser = parser::Parser::from_spanned_tokens_with_budget(
+        tokens,
+        limits.max_expression_depth,
+        budget,
+    );
+    let parsed = parser.parse_spanned()?;
+    Ok((parsed, parser.into_budget()))
 }
 
 /// Parse and return structured diagnostics with source-relative byte spans,
@@ -334,14 +377,29 @@ pub fn check_with_options(
     input: &str,
     options: &CompileOptions,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
-    let parsed = parse_with_node_spans(input).map_err(|error| structured_error(input, error))?;
-    check_parsed_with_options(parsed, input, options)
+    check_with_options_and_limits(input, options, &CompileLimits::default())
 }
 
-pub(crate) fn check_parsed_with_options(
+/// Parse, resolve schema, bind parameters, apply scope filtering, and analyze
+/// an LQL query using [`CompileOptions`] under explicit [`CompileLimits`].
+pub fn check_with_options_and_limits(
+    input: &str,
+    options: &CompileOptions,
+    limits: &CompileLimits,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    let effective_limits = limits.with_policy(&options.policy);
+    let (parsed, mut budget) =
+        parse_with_node_spans_and_budget(input, &effective_limits, effective_limits.budget())
+            .map_err(|error| structured_error(input, error))?;
+    check_parsed_with_options_and_budget(parsed, input, options, &effective_limits, &mut budget)
+}
+
+pub(crate) fn check_parsed_with_options_and_budget(
     parsed: ast::SpannedParsedPipeline,
     input: &str,
     options: &CompileOptions,
+    limits: &CompileLimits,
+    budget: &mut CompileBudget,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
@@ -351,6 +409,8 @@ pub(crate) fn check_parsed_with_options(
         &options.parameters,
         &options.scope,
         &options.policy,
+        limits,
+        budget,
         input,
         &parsed.token_spans,
     )?;
@@ -370,6 +430,7 @@ pub(crate) fn check_parsed_with_options(
         &parsed.token_spans,
         &node_spans,
         synthetic_statement_index,
+        budget,
     )
 }
 
@@ -379,9 +440,39 @@ pub fn compile_with_options(
     input: &str,
     options: &CompileOptions,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let typed = check_with_options(input, options)?;
-    let optimized = optimize::optimize(&typed);
-    compiler::render(&optimized, options.target)
+    compile_with_options_and_limits(input, options, &CompileLimits::default())
+}
+
+/// Parse, resolve schema, bind parameters, apply scope filtering, analyze,
+/// optimize, and render a parameterized query plan using [`CompileOptions`]
+/// under explicit [`CompileLimits`].
+pub fn compile_with_options_and_limits(
+    input: &str,
+    options: &CompileOptions,
+    limits: &CompileLimits,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    let effective_limits = limits.with_policy(&options.policy);
+    compile_with_options_and_budget(input, options, &effective_limits, effective_limits.budget())
+}
+
+pub(crate) fn compile_with_options_and_budget(
+    input: &str,
+    options: &CompileOptions,
+    limits: &CompileLimits,
+    budget: CompileBudget,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    let effective_limits = limits.with_policy(&options.policy);
+    let (parsed, mut budget) = parse_with_node_spans_and_budget(input, &effective_limits, budget)
+        .map_err(|error| structured_error(input, error))?;
+    let typed = check_parsed_with_options_and_budget(
+        parsed,
+        input,
+        options,
+        &effective_limits,
+        &mut budget,
+    )?;
+    let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
+    compiler::render_with_budget(&optimized, options.target, &mut budget)
 }
 
 /// Parse and analyze source using structurally retained semantic spans.
@@ -389,7 +480,16 @@ pub fn analyze_source(
     input: &str,
     options: &AnalysisOptions,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
-    check_with_options(
+    analyze_source_with_limits(input, options, &CompileLimits::default())
+}
+
+/// Parse and analyze source under explicit [`CompileLimits`].
+pub fn analyze_source_with_limits(
+    input: &str,
+    options: &AnalysisOptions,
+    limits: &CompileLimits,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    check_with_options_and_limits(
         input,
         &CompileOptions {
             target: options.target,
@@ -400,12 +500,22 @@ pub fn analyze_source(
             language_version: options.language_version.clone(),
             offset: options.offset,
         },
+        limits,
     )
 }
 
 /// Parse, analyze and render a parameterized query plan.
 pub fn render_query(input: &str, target: Target) -> Result<CompiledQuery, DiagnosticBundle> {
-    compile_with_options(input, &CompileOptions::new(target))
+    render_query_with_limits(input, target, &CompileLimits::default())
+}
+
+/// Parse, analyze and render a parameterized query plan under explicit [`CompileLimits`].
+pub fn render_query_with_limits(
+    input: &str,
+    target: Target,
+    limits: &CompileLimits,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    compile_with_options_and_limits(input, &CompileOptions::new(target), limits)
 }
 
 /// Parse, bind named `$name` parameters, and render with trusted scope.
@@ -478,7 +588,27 @@ pub fn render_query_with_options(
     schema: Schema,
     policy: QueryPolicy,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    render_query_with_compile_options(
+    render_query_with_options_and_limits(
+        input,
+        target,
+        parameters,
+        scope,
+        schema,
+        policy,
+        &CompileLimits::default(),
+    )
+}
+
+pub fn render_query_with_options_and_limits(
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+    limits: &CompileLimits,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    render_query_with_compile_options_and_limits(
         input,
         target,
         parameters,
@@ -486,6 +616,7 @@ pub fn render_query_with_options(
         schema,
         policy,
         OptimizationLevel::Default,
+        limits,
     )
 }
 
@@ -523,40 +654,69 @@ pub fn render_query_with_compile_options(
     policy: QueryPolicy,
     optimization: OptimizationLevel,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
-    let typed = check_with_options(
+    render_query_with_compile_options_and_limits(
         input,
-        &CompileOptions {
-            target,
-            schema: SchemaSource::from(schema),
-            policy,
-            parameters: parameters.clone(),
-            scope: scope.clone(),
-            language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
-            offset: None,
-        },
+        target,
+        parameters,
+        scope,
+        schema,
+        policy,
+        optimization,
+        &CompileLimits::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_query_with_compile_options_and_limits(
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+    optimization: OptimizationLevel,
+    limits: &CompileLimits,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    let options = CompileOptions {
+        target,
+        schema: SchemaSource::from(schema),
+        policy,
+        parameters: parameters.clone(),
+        scope: scope.clone(),
+        language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+        offset: None,
+    };
+    let effective_limits = limits.with_policy(&options.policy);
+    let (parsed, mut budget) =
+        parse_with_node_spans_and_budget(input, &effective_limits, effective_limits.budget())
+            .map_err(|error| structured_error(input, error))?;
+    let typed = check_parsed_with_options_and_budget(
+        parsed,
+        input,
+        &options,
+        &effective_limits,
+        &mut budget,
     )?;
     match optimization {
-        OptimizationLevel::Disabled => compiler::render(&typed, target),
+        OptimizationLevel::Disabled => compiler::render_with_budget(&typed, target, &mut budget),
         OptimizationLevel::Default => {
-            let optimized = optimize::optimize(&typed);
-            compiler::render(&optimized, target)
+            let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
+            compiler::render_with_budget(&optimized, target, &mut budget)
         }
     }
 }
-fn prepare_pipeline(
-    pipeline: &mut Pipeline,
+
+pub(crate) fn check_provided_parameter_keys(
     parameters: &serde_json::Value,
-    scope: &serde_json::Value,
     policy: &QueryPolicy,
-    input: &str,
-    token_spans: &[Span],
-) -> Result<Option<usize>, DiagnosticBundle> {
+    limits: &CompileLimits,
+) -> Result<(), DiagnosticBundle> {
+    let provided_keys = parameters
+        .as_object()
+        .map(|values| values.len())
+        .unwrap_or(0);
     if let Some(max_parameters) = policy.max_parameters {
-        let count = parameters
-            .as_object()
-            .map(|values| values.len())
-            .unwrap_or(0);
-        if count > max_parameters {
+        if provided_keys > max_parameters {
             return Err(DiagnosticBundle::one(Diagnostic::error(
                 "LQL122",
                 "parameter count exceeds policy limit",
@@ -564,7 +724,49 @@ fn prepare_pipeline(
             )));
         }
     }
-    bind_pipeline(pipeline, parameters, input, token_spans)?;
+    if provided_keys > limits.max_parameter_references {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL122",
+            format!(
+                "parameter count exceeds compile limit of {}",
+                limits.max_parameter_references
+            ),
+            Some(Span::empty(0)),
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_parameter_reference_count(
+    total_references: usize,
+    limits: &CompileLimits,
+) -> Result<(), DiagnosticBundle> {
+    if total_references > limits.max_parameter_references {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL122",
+            format!(
+                "parameter reference count ({total_references}) exceeds compile limit of {}",
+                limits.max_parameter_references
+            ),
+            Some(Span::empty(0)),
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_pipeline(
+    pipeline: &mut Pipeline,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    policy: &QueryPolicy,
+    limits: &CompileLimits,
+    budget: &mut CompileBudget,
+    input: &str,
+    token_spans: &[Span],
+) -> Result<Option<usize>, DiagnosticBundle> {
+    check_provided_parameter_keys(parameters, policy, limits)?;
+    bind_pipeline(pipeline, parameters, limits, budget, input, token_spans)?;
     apply_scope_filter(pipeline, scope)
 }
 
@@ -656,14 +858,18 @@ impl<'a> ParameterSpanCursor<'a> {
 fn bind_pipeline(
     pipeline: &mut Pipeline,
     parameters: &serde_json::Value,
+    limits: &CompileLimits,
+    budget: &mut CompileBudget,
     input: &str,
     token_spans: &[Span],
 ) -> Result<(), DiagnosticBundle> {
     let mut span_cursor = ParameterSpanCursor::new(input, token_spans);
     let mut used = HashSet::new();
+    let mut total_references = 0usize;
     for statement in &pipeline.statements {
-        collect_statement_parameters(statement, &mut used);
+        collect_statement_parameters(statement, &mut used, &mut total_references, budget)?;
     }
+    check_parameter_reference_count(total_references, limits)?;
     if let Some(values) = parameters.as_object() {
         if let Some(unknown) = values.keys().find(|name| !used.contains(*name)) {
             let unknown_parameter = format!("${unknown}");
@@ -681,32 +887,36 @@ fn bind_pipeline(
     }
     for statement in &mut pipeline.statements {
         match statement {
-            Statement::Where(expr) => bind_expr(expr, parameters, &mut span_cursor)?,
+            Statement::Where(expr) => bind_expr(expr, parameters, &mut span_cursor, budget)?,
             Statement::Summarize { aggregations, by } => {
                 for aggregation in aggregations {
                     if let Some(expr) = &mut aggregation.arg {
-                        bind_expr(expr, parameters, &mut span_cursor)?;
+                        bind_expr(expr, parameters, &mut span_cursor, budget)?;
                     }
                 }
                 for expr in by {
-                    bind_expr(expr, parameters, &mut span_cursor)?;
+                    bind_expr(expr, parameters, &mut span_cursor, budget)?;
                 }
             }
-            Statement::Sort { field, .. } => bind_expr(field, parameters, &mut span_cursor)?,
+            Statement::Sort { field, .. } => {
+                bind_expr(field, parameters, &mut span_cursor, budget)?
+            }
             Statement::SortBy { keys } => {
                 for (field, _, _) in keys {
-                    bind_expr(field, parameters, &mut span_cursor)?;
+                    bind_expr(field, parameters, &mut span_cursor, budget)?;
                 }
             }
             Statement::Distinct(exprs) | Statement::Project(exprs) => {
                 for expr in exprs {
-                    bind_expr(expr, parameters, &mut span_cursor)?;
+                    bind_expr(expr, parameters, &mut span_cursor, budget)?;
                 }
             }
-            Statement::Extend { expr, .. } => bind_expr(expr, parameters, &mut span_cursor)?,
+            Statement::Extend { expr, .. } => {
+                bind_expr(expr, parameters, &mut span_cursor, budget)?
+            }
             Statement::Top { by, .. } => {
                 for expr in by {
-                    bind_expr(expr, parameters, &mut span_cursor)?;
+                    bind_expr(expr, parameters, &mut span_cursor, budget)?;
                 }
             }
             Statement::From(_)
@@ -718,35 +928,42 @@ fn bind_pipeline(
     Ok(())
 }
 
-fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String>) {
+pub(crate) fn collect_statement_parameters(
+    statement: &Statement,
+    used: &mut HashSet<String>,
+    total_references: &mut usize,
+    budget: &mut CompileBudget,
+) -> Result<(), DiagnosticBundle> {
     match statement {
         Statement::Where(expr) | Statement::Sort { field: expr, .. } => {
-            collect_expr_parameters(expr, used)
+            collect_expr_parameters(expr, used, total_references, budget)?;
         }
         Statement::SortBy { keys } => {
             for (expr, _, _) in keys {
-                collect_expr_parameters(expr, used);
+                collect_expr_parameters(expr, used, total_references, budget)?;
             }
         }
         Statement::Summarize { aggregations, by } => {
             for aggregation in aggregations {
                 if let Some(expr) = &aggregation.arg {
-                    collect_expr_parameters(expr, used);
+                    collect_expr_parameters(expr, used, total_references, budget)?;
                 }
             }
             for expr in by {
-                collect_expr_parameters(expr, used);
+                collect_expr_parameters(expr, used, total_references, budget)?;
             }
         }
         Statement::Distinct(exprs) | Statement::Project(exprs) => {
             for expr in exprs {
-                collect_expr_parameters(expr, used);
+                collect_expr_parameters(expr, used, total_references, budget)?;
             }
         }
-        Statement::Extend { expr, .. } => collect_expr_parameters(expr, used),
+        Statement::Extend { expr, .. } => {
+            collect_expr_parameters(expr, used, total_references, budget)?;
+        }
         Statement::Top { by, .. } => {
             for expr in by {
-                collect_expr_parameters(expr, used);
+                collect_expr_parameters(expr, used, total_references, budget)?;
             }
         }
         Statement::From(_)
@@ -754,16 +971,24 @@ fn collect_statement_parameters(statement: &Statement, used: &mut HashSet<String
         | Statement::Offset(_)
         | Statement::Timeseries { .. } => {}
     }
+    Ok(())
 }
 
-fn collect_expr_parameters(root: &Expr, used: &mut HashSet<String>) {
+fn collect_expr_parameters(
+    root: &Expr,
+    used: &mut HashSet<String>,
+    total_references: &mut usize,
+    budget: &mut CompileBudget,
+) -> Result<(), DiagnosticBundle> {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
+        budget.check().map_err(|error| error.bundle())?;
         match expr {
             Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => {
                 stack.push(expr);
             }
             Expr::Parameter(name) => {
+                *total_references = total_references.saturating_add(1);
                 used.insert(name.clone());
             }
             Expr::BinaryOp { left, right, .. } => {
@@ -791,15 +1016,18 @@ fn collect_expr_parameters(root: &Expr, used: &mut HashSet<String>) {
             Expr::Column(_) | Expr::Literal(_) | Expr::Wildcard => {}
         }
     }
+    Ok(())
 }
 
 fn bind_expr(
     root: &mut Expr,
     parameters: &serde_json::Value,
     spans: &mut ParameterSpanCursor<'_>,
+    budget: &mut CompileBudget,
 ) -> Result<(), DiagnosticBundle> {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
+        budget.check().map_err(|error| error.bundle())?;
         match expr {
             Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => {
                 stack.push(expr.as_mut());
@@ -1031,14 +1259,35 @@ pub fn format(input: &str) -> Result<FormatResult, DiagnosticBundle> {
 }
 
 /// Return deterministically sorted, context-aware completion suggestions at
-/// `position` (UTF-8 byte offset).
+/// `position` (UTF-8 byte offset) under [`CompileLimits::default()`].
 pub fn complete(input: &str, position: usize, target: Target, schema: &Schema) -> CompletionResult {
     complete::complete(input, position, target, schema)
+}
+
+/// Return deterministically sorted, context-aware completion suggestions at
+/// `position` (UTF-8 byte offset) under explicit [`CompileLimits`].
+pub fn complete_with_limits(
+    input: &str,
+    position: usize,
+    target: Target,
+    schema: &Schema,
+    limits: &CompileLimits,
+) -> Result<CompletionResult, DiagnosticBundle> {
+    complete::complete_with_limits(input, position, target, schema, limits)
 }
 
 /// Produce a redacted logical explain plan for a query.
 pub fn explain(input: &str, options: &AnalysisOptions) -> Result<ExplainPlan, DiagnosticBundle> {
     explain::explain_query(input, options)
+}
+
+/// Produce a redacted logical explain plan for a query under explicit [`CompileLimits`].
+pub fn explain_with_limits(
+    input: &str,
+    options: &AnalysisOptions,
+    limits: &CompileLimits,
+) -> Result<ExplainPlan, DiagnosticBundle> {
+    explain::explain_query_with_limits(input, options, limits)
 }
 
 /// Produce a redacted logical explain plan with optional typed parameter declarations.
@@ -1048,6 +1297,17 @@ pub fn explain_with_parameters(
     parameters: &serde_json::Value,
 ) -> Result<ExplainPlan, DiagnosticBundle> {
     explain::explain_query_with_parameters(input, options, parameters)
+}
+
+/// Produce a redacted logical explain plan with optional typed parameter declarations
+/// under explicit [`CompileLimits`].
+pub fn explain_with_parameters_and_limits(
+    input: &str,
+    options: &AnalysisOptions,
+    parameters: &serde_json::Value,
+    limits: &CompileLimits,
+) -> Result<ExplainPlan, DiagnosticBundle> {
+    explain::explain_query_with_parameters_and_limits(input, options, parameters, limits)
 }
 
 /// Return structured metadata for all built-in scalar functions, sorted by name.
@@ -1090,14 +1350,126 @@ pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle
     DiagnosticBundle::one(diagnostic)
 }
 
+/// Target-independent adapter backing the WASM exports so input bounds,
+/// panic recovery, and uniform structured JSON diagnostic payloads can be
+/// exercised and tested on native targets as well as `wasm32`.
+pub mod wasm_adapter {
+    use crate::{
+        compiler, render_query_with_options_and_limits, CompileLimits, Diagnostic,
+        DiagnosticBundle, QueryPolicy, Schema, Target,
+    };
+
+    fn format_diagnostics(bundle: &DiagnosticBundle) -> String {
+        serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| {
+            r#"[{"code":"LQL900","severity":"error","message":"failed to serialize diagnostics","primary_span":null,"labels":[]}]"#
+                .to_string()
+        })
+    }
+
+    pub fn panic_diagnostic_bundle(payload: Box<dyn std::any::Any + Send>) -> DiagnosticBundle {
+        let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_string()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            "unknown panic".to_string()
+        };
+        DiagnosticBundle::one(Diagnostic::error(
+            "LQL900",
+            format!("internal compiler panic: {detail}"),
+            None,
+        ))
+    }
+
+    /// Execute a fallible compiler operation inside a `std::panic::catch_unwind`
+    /// boundary, converting any caught unwind panic into a structured `LQL900`
+    /// [`DiagnosticBundle`].
+    ///
+    /// Note: on `wasm32-unknown-unknown` with Rust's default `panic = "abort"`,
+    /// an actual Rust panic traps in WebAssembly rather than unwinding; this
+    /// boundary provides structured `LQL900` recovery whenever the binary is
+    /// compiled with unwind support (including native targets and
+    /// `panic = "unwind"` WebAssembly builds).
+    pub fn run_guarded_result<T, F>(f: F) -> Result<T, DiagnosticBundle>
+    where
+        F: FnOnce() -> Result<T, DiagnosticBundle> + std::panic::UnwindSafe,
+    {
+        match std::panic::catch_unwind(f) {
+            Ok(result) => result,
+            Err(payload) => Err(panic_diagnostic_bundle(payload)),
+        }
+    }
+
+    pub fn run_guarded<F>(f: F) -> Result<String, String>
+    where
+        F: FnOnce() -> Result<String, DiagnosticBundle> + std::panic::UnwindSafe,
+    {
+        run_guarded_result(f).map_err(|bundle| format_diagnostics(&bundle))
+    }
+
+    fn compile_for_target(
+        input: &str,
+        target: Target,
+        limits: &CompileLimits,
+    ) -> Result<String, String> {
+        let limits = *limits;
+        run_guarded(move || {
+            let plan = render_query_with_options_and_limits(
+                input,
+                target,
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+                Schema::default_for(target),
+                QueryPolicy::default(),
+                &limits,
+            )?;
+            Ok(compiler::inline_parameters(&plan))
+        })
+    }
+
+    pub fn compile_to_duckdb(input: &str, limits: &CompileLimits) -> Result<String, String> {
+        compile_for_target(input, Target::DuckDB, limits)
+    }
+
+    pub fn compile_to_clickhouse(input: &str, limits: &CompileLimits) -> Result<String, String> {
+        compile_for_target(input, Target::ClickHouse, limits)
+    }
+
+    pub fn validate(input: &str, limits: &CompileLimits) -> Result<String, String> {
+        let limits = *limits;
+        run_guarded(move || {
+            render_query_with_options_and_limits(
+                input,
+                Target::DuckDB,
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+                Schema::default_for(Target::DuckDB),
+                QueryPolicy::default(),
+                &limits,
+            )?;
+            Ok("{}".to_string())
+        })
+    }
+
+    pub fn known_fields() -> String {
+        match std::panic::catch_unwind(crate::known_fields) {
+            Ok(fields) => serde_json::to_string(&fields).unwrap_or_else(|_| "[]".to_string()),
+            Err(_) => "[]".to_string(),
+        }
+    }
+}
+
 /// Platform-neutral WASM adapter core used by the `wasm32` bindings and native
 /// cross-interface parity tests.
 pub fn wasm_compile_value(
     input: &str,
     options: &serde_json::Value,
 ) -> Result<CompiledQuery, Vec<Diagnostic>> {
-    let options = CompileOptions::from_value(options).map_err(|bundle| bundle.diagnostics)?;
-    compile_with_options(input, &options).map_err(|bundle| bundle.diagnostics)
+    wasm_adapter::run_guarded_result(std::panic::AssertUnwindSafe(|| {
+        let options = CompileOptions::from_value(options)?;
+        compile_with_options(input, &options)
+    }))
+    .map_err(|bundle| bundle.diagnostics)
 }
 
 /// Platform-neutral WASM check adapter core used by the `wasm32` bindings and
@@ -1106,16 +1478,18 @@ pub fn wasm_check_value(
     input: &str,
     options: &serde_json::Value,
 ) -> Result<CheckResult, Vec<Diagnostic>> {
-    let options = CompileOptions::from_value(options).map_err(|bundle| bundle.diagnostics)?;
-    check_with_options(input, &options)
-        .map(|typed| CheckResult::from_typed(&typed))
-        .map_err(|bundle| bundle.diagnostics)
+    wasm_adapter::run_guarded_result(std::panic::AssertUnwindSafe(|| {
+        let options = CompileOptions::from_value(options)?;
+        check_with_options(input, &options).map(|typed| CheckResult::from_typed(&typed))
+    }))
+    .map_err(|bundle| bundle.diagnostics)
 }
 
 // ── WASM bindings ──────────────────────────────────────────────────────────
 #[cfg(target_arch = "wasm32")]
 pub mod wasm {
     use serde::Serialize;
+    use std::panic::AssertUnwindSafe;
     use wasm_bindgen::prelude::*;
 
     fn to_js_value<T: Serialize>(value: &T) -> JsValue {
@@ -1128,26 +1502,23 @@ pub mod wasm {
         to_js_value(&diagnostics)
     }
 
-    fn parse_options_value(options: JsValue) -> Result<serde_json::Value, JsValue> {
+    fn parse_options_value(options: JsValue) -> Result<serde_json::Value, super::DiagnosticBundle> {
         if options.is_undefined() || options.is_null() {
             Ok(serde_json::Value::Null)
         } else {
             serde_wasm_bindgen::from_value(options).map_err(|error| {
-                let diagnostic = super::Diagnostic::error(
+                super::DiagnosticBundle::one(super::Diagnostic::error(
                     "LQL200",
                     format!("invalid compile options: {error}"),
                     None,
-                );
-                to_js_diagnostics(&[diagnostic])
+                ))
             })
         }
     }
 
-    fn parse_target_opt(target: Option<String>) -> Result<super::Target, JsValue> {
+    fn parse_target_opt(target: Option<String>) -> Result<super::Target, super::DiagnosticBundle> {
         super::Target::parse(target.as_deref().unwrap_or("duckdb")).map_err(|message| {
-            let diag =
-                super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", message, None));
-            diagnostics_error(&diag)
+            super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", message, None))
         })
     }
 
@@ -1160,50 +1531,84 @@ pub mod wasm {
     }
 
     fn diagnostics_error(bundle: &super::DiagnosticBundle) -> JsValue {
-        let message =
-            serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| bundle.to_string());
+        let message = serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| {
+            r#"[{"code":"LQL900","severity":"error","message":"failed to serialize diagnostics","primary_span":null,"labels":[]}]"#
+                .to_string()
+        });
         JsValue::from_str(&message)
     }
 
     fn to_json_result<T: serde::Serialize>(value: &T) -> Result<String, JsValue> {
-        serde_json::to_string(value).map_err(|err| JsValue::from_str(&err.to_string()))
+        serde_json::to_string(value).map_err(|err| {
+            let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
+                "LQL900",
+                format!("failed to serialize result: {err}"),
+                None,
+            ));
+            diagnostics_error(&diag)
+        })
+    }
+
+    fn run_js_guarded<T, F>(f: F) -> Result<T, JsValue>
+    where
+        F: FnOnce() -> Result<T, super::DiagnosticBundle> + std::panic::UnwindSafe,
+    {
+        super::wasm_adapter::run_guarded_result(f)
+            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+    }
+
+    fn run_json_guarded<T, F>(f: F) -> Result<String, JsValue>
+    where
+        T: Serialize,
+        F: FnOnce() -> Result<T, super::DiagnosticBundle> + std::panic::UnwindSafe,
+    {
+        let value = super::wasm_adapter::run_guarded_result(f)
+            .map_err(|bundle| diagnostics_error(&bundle))?;
+        to_json_result(&value)
     }
 
     #[wasm_bindgen]
     pub fn compile(input: &str, options: JsValue) -> Result<JsValue, JsValue> {
-        let options_value = parse_options_value(options)?;
-        super::wasm_compile_value(input, &options_value)
-            .map(|plan| to_js_value(&plan))
-            .map_err(|diagnostics| to_js_diagnostics(&diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let options_value = parse_options_value(options)?;
+            let plan = super::wasm_compile_value(input, &options_value)
+                .map_err(super::DiagnosticBundle::new)?;
+            Ok(to_js_value(&plan))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn check(input: &str, options: JsValue) -> Result<JsValue, JsValue> {
-        let options_value = parse_options_value(options)?;
-        super::wasm_check_value(input, &options_value)
-            .map(|result| to_js_value(&result))
-            .map_err(|diagnostics| to_js_diagnostics(&diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let options_value = parse_options_value(options)?;
+            let result = super::wasm_check_value(input, &options_value)
+                .map_err(super::DiagnosticBundle::new)?;
+            Ok(to_js_value(&result))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn compile_to_duckdb(input: &str) -> Result<String, JsValue> {
-        super::compile_with_options(input, &super::CompileOptions::duckdb())
-            .map(|plan| super::compiler::inline_parameters(&plan))
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let plan = super::compile_with_options(input, &super::CompileOptions::duckdb())?;
+            Ok(super::compiler::inline_parameters(&plan))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn compile_to_clickhouse(input: &str) -> Result<String, JsValue> {
-        super::compile_with_options(input, &super::CompileOptions::clickhouse())
-            .map(|plan| super::compiler::inline_parameters(&plan))
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let plan = super::compile_with_options(input, &super::CompileOptions::clickhouse())?;
+            Ok(super::compiler::inline_parameters(&plan))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn compile_to_postgres(input: &str) -> Result<String, JsValue> {
-        super::compile_with_options(input, &super::CompileOptions::postgres())
-            .map(|plan| super::compiler::inline_parameters(&plan))
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let plan = super::compile_with_options(input, &super::CompileOptions::postgres())?;
+            Ok(super::compiler::inline_parameters(&plan))
+        }))
     }
 
     #[wasm_bindgen]
@@ -1213,18 +1618,20 @@ pub mod wasm {
 
     #[wasm_bindgen]
     pub fn known_fields() -> JsValue {
-        to_js_value(&super::known_fields())
+        match std::panic::catch_unwind(super::known_fields) {
+            Ok(fields) => to_js_value(&fields),
+            Err(_) => to_js_value(&Vec::<String>::new()),
+        }
     }
 
     #[wasm_bindgen]
     pub fn language_catalog() -> String {
-        super::language_catalog_json()
+        std::panic::catch_unwind(super::language_catalog_json).unwrap_or_else(|_| "{}".to_string())
     }
 
     #[wasm_bindgen]
     pub fn parse(input: &str) -> Result<String, JsValue> {
-        let pipeline = super::ast(input).map_err(|bundle| diagnostics_error(&bundle))?;
-        to_json_result(&pipeline)
+        run_json_guarded(AssertUnwindSafe(|| super::ast(input)))
     }
 
     #[wasm_bindgen]
@@ -1234,16 +1641,15 @@ pub mod wasm {
 
     #[wasm_bindgen]
     pub fn analyze(input: &str, target: Option<String>) -> Result<String, JsValue> {
-        let target = parse_target_opt(target)?;
-        let typed = super::analyze_source(input, &analysis_options(target))
-            .map_err(|bundle| diagnostics_error(&bundle))?;
-        to_json_result(&typed)
+        run_json_guarded(AssertUnwindSafe(|| {
+            let target = parse_target_opt(target)?;
+            super::analyze_source(input, &analysis_options(target))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn format(input: &str) -> Result<String, JsValue> {
-        let formatted = super::format(input).map_err(|bundle| diagnostics_error(&bundle))?;
-        to_json_result(&formatted)
+        run_json_guarded(AssertUnwindSafe(|| super::format(input)))
     }
 
     #[wasm_bindgen]
@@ -1253,27 +1659,29 @@ pub mod wasm {
         target: Option<String>,
         schema_json: Option<String>,
     ) -> Result<String, JsValue> {
-        let target = parse_target_opt(target)?;
-        let schema = match schema_json {
-            Some(raw) if !raw.trim().is_empty() => {
-                let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
-                    let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
-                        "LQL200",
-                        format!("invalid schema json: {err}"),
-                        None,
-                    ));
-                    diagnostics_error(&diag)
-                })?;
-                super::protocol::schema_for_completion(input, &doc, target).map_err(|err| {
-                    let diag =
-                        super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", err, None));
-                    diagnostics_error(&diag)
-                })?
-            }
-            _ => super::Schema::default_for(target),
-        };
-        let result = super::complete(input, position, target, &schema);
-        to_json_result(&result)
+        run_json_guarded(AssertUnwindSafe(|| {
+            let limits = super::CompileLimits::default();
+            limits
+                .check_query_bytes(input)
+                .map_err(|error| super::structured_error(input, error))?;
+            let target = parse_target_opt(target)?;
+            let schema = match schema_json {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+                        super::DiagnosticBundle::one(super::Diagnostic::error(
+                            "LQL200",
+                            format!("invalid schema json: {err}"),
+                            None,
+                        ))
+                    })?;
+                    super::protocol::schema_for_completion(input, &doc, target).map_err(|err| {
+                        super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", err, None))
+                    })?
+                }
+                _ => super::Schema::default_for(target),
+            };
+            super::complete_with_limits(input, position, target, &schema, &limits)
+        }))
     }
 
     #[wasm_bindgen]
@@ -1282,26 +1690,30 @@ pub mod wasm {
         target: Option<String>,
         parameters_json: Option<String>,
     ) -> Result<String, JsValue> {
-        let target = parse_target_opt(target)?;
-        let parameters = match parameters_json {
-            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(|err| {
-                let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
-                    "LQL200",
-                    format!("invalid parameters json: {err}"),
-                    None,
-                ));
-                diagnostics_error(&diag)
-            })?,
-            _ => serde_json::Value::Null,
-        };
-        let plan = super::explain_with_parameters(input, &analysis_options(target), &parameters)
-            .map_err(|bundle| diagnostics_error(&bundle))?;
-        to_json_result(&plan)
+        run_json_guarded(AssertUnwindSafe(|| {
+            let target = parse_target_opt(target)?;
+            let parameters = match parameters_json {
+                Some(raw) if !raw.trim().is_empty() => {
+                    serde_json::from_str(&raw).map_err(|err| {
+                        super::DiagnosticBundle::one(super::Diagnostic::error(
+                            "LQL200",
+                            format!("invalid parameters json: {err}"),
+                            None,
+                        ))
+                    })?
+                }
+                _ => serde_json::Value::Null,
+            };
+            super::explain_with_parameters(input, &analysis_options(target), &parameters)
+        }))
     }
 
     #[wasm_bindgen]
     pub fn functions() -> String {
-        serde_json::to_string(&super::functions()).unwrap_or_else(|_| "[]".to_string())
+        match std::panic::catch_unwind(super::functions) {
+            Ok(fns) => serde_json::to_string(&fns).unwrap_or_else(|_| "[]".to_string()),
+            Err(_) => "[]".to_string(),
+        }
     }
 }
 
@@ -1955,5 +2367,56 @@ mod tests {
                 .sql
             );
         }
+    }
+
+    #[test]
+    fn compile_carries_single_budget_through_optimize_and_render() {
+        let query = r#"from events | where level = "error" and status_code = 500 | extend doubled = duration_ms * 2 | extend unused = duration_ms + 1 | project service, doubled | limit 10"#;
+        let options = CompileOptions::duckdb();
+        let limits = CompileLimits::default();
+
+        // Find the minimum step budget that passes lex -> parse -> bind -> analyze.
+        let mut check_pass_steps = None;
+        for steps in 1..2_000 {
+            let budget = CompileBudget::with_step_budget(5, steps);
+            if let Ok((parsed, mut budget)) =
+                parse_with_node_spans_and_budget(query, &limits, budget)
+            {
+                if check_parsed_with_options_and_budget(
+                    parsed,
+                    query,
+                    &options,
+                    &limits,
+                    &mut budget,
+                )
+                .is_ok()
+                {
+                    check_pass_steps = Some(steps);
+                    break;
+                }
+            }
+        }
+        let check_steps = check_pass_steps.expect("query should pass check within 2000 steps");
+
+        // With the exact budget that barely passes check, full compile must time out
+        // in optimize or SQL render with LQL124 using the same carried budget.
+        let err = compile_with_options_and_budget(
+            query,
+            &options,
+            &limits,
+            CompileBudget::with_step_budget(5, check_steps),
+        )
+        .expect_err("carried budget must expire during optimize or SQL render");
+        assert_eq!(err.diagnostics[0].code, "LQL124");
+
+        // With enough steps for optimize + render, compilation succeeds.
+        let compiled = compile_with_options_and_budget(
+            query,
+            &options,
+            &limits,
+            CompileBudget::with_step_budget(5, check_steps + 500),
+        )
+        .expect("sufficient budget should succeed");
+        assert!(compiled.sql.contains("SELECT"));
     }
 }

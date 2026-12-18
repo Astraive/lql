@@ -381,26 +381,119 @@ fn unified_field_policy_and_scan_pruning_match_across_entry_points_and_targets()
 }
 
 #[test]
-fn parameter_limit_rejects_repeated_param_references_above_cap() {
+fn policy_max_parameters_counts_supplied_keys_while_compile_limits_caps_references() {
     let policy = QueryPolicy::from_value(&json!({
-        "max_parameters": 2,
+        "max_parameters": 1,
     }))
     .expect("valid policy");
-    let result = render_query_with_options(
-        "from events | where event_id = $a or service = $a or level = $a",
-        Target::DuckDB,
-        &json!({
-            "a": {"type": "string", "value": "val"},
-        }),
-        &Value::Null,
-        Schema::default_for(Target::DuckDB),
-        policy,
-    );
-    let err = result.unwrap_err();
+    let reused_query = "from events | where event_id = $a or service = $a or level = $a";
+    let one_key_values = json!({
+        "a": {"type": "string", "value": "val"},
+    });
+    let one_key_types = json!({
+        "a": {"type": "string"},
+    });
+    let two_keys_values = json!({
+        "a": {"type": "string", "value": "x"},
+        "b": {"type": "string", "value": "y"},
+    });
+    let two_keys_types = json!({
+        "a": {"type": "string"},
+        "b": {"type": "string"},
+    });
+
+    // 1. One supplied key reused multiple times succeeds under QueryPolicy.max_parameters = 1
+    //    across compile, check, and explain.
+    let mut compile_opts = lql::CompileOptions::duckdb();
+    compile_opts.policy = policy.clone();
+    compile_opts.parameters = one_key_values.clone();
+
+    let compiled = lql::compile_with_options_and_limits(
+        reused_query,
+        &compile_opts,
+        &lql::CompileLimits::default(),
+    )
+    .expect("one supplied key reused should pass policy.max_parameters = 1 in compile");
+    assert_eq!(compiled.parameters.len(), 3);
+
+    lql::check_with_options_and_limits(reused_query, &compile_opts, &lql::CompileLimits::default())
+        .expect("one supplied key reused should pass policy.max_parameters = 1 in check");
+
+    let mut explain_opts = lql::AnalysisOptions::duckdb();
+    explain_opts.policy = policy.clone();
+    let plan = lql::explain_with_parameters_and_limits(
+        reused_query,
+        &explain_opts,
+        &one_key_types,
+        &lql::CompileLimits::default(),
+    )
+    .expect("one supplied key reused should pass policy.max_parameters = 1 in explain");
+    assert_eq!(plan.parameters.len(), 3);
+
+    // 2. Two distinct supplied keys exceed QueryPolicy.max_parameters = 1
+    //    across compile, check, and explain.
+    compile_opts.parameters = two_keys_values;
+    let err = lql::compile_with_options_and_limits(
+        "from events | where service = $a or level = $b",
+        &compile_opts,
+        &lql::CompileLimits::default(),
+    )
+    .expect_err("two supplied keys above policy.max_parameters must fail compile");
     assert_eq!(err.diagnostics[0].code, "LQL122");
     assert!(err
         .to_string()
         .contains("parameter count exceeds policy limit"));
+
+    let err = lql::check_with_options_and_limits(
+        "from events | where service = $a or level = $b",
+        &compile_opts,
+        &lql::CompileLimits::default(),
+    )
+    .expect_err("two supplied keys above policy.max_parameters must fail check");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err
+        .to_string()
+        .contains("parameter count exceeds policy limit"));
+
+    let err = lql::explain_with_parameters_and_limits(
+        "from events | where service = $a or level = $b",
+        &explain_opts,
+        &two_keys_types,
+        &lql::CompileLimits::default(),
+    )
+    .expect_err("two supplied keys above policy.max_parameters must fail explain");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err
+        .to_string()
+        .contains("parameter count exceeds policy limit"));
+
+    // 3. An explicit tight CompileLimits.max_parameter_references still rejects
+    //    repeated $param occurrences across compile, check, and explain.
+    let tight_limits = lql::CompileLimits {
+        max_parameter_references: 2,
+        ..lql::CompileLimits::default()
+    };
+    compile_opts.parameters = one_key_values;
+
+    let err = lql::compile_with_options_and_limits(reused_query, &compile_opts, &tight_limits)
+        .expect_err("repeated references above max_parameter_references must fail compile");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err.to_string().contains("exceeds compile limit of 2"));
+
+    let err = lql::check_with_options_and_limits(reused_query, &compile_opts, &tight_limits)
+        .expect_err("repeated references above max_parameter_references must fail check");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err.to_string().contains("exceeds compile limit of 2"));
+
+    let err = lql::explain_with_parameters_and_limits(
+        reused_query,
+        &explain_opts,
+        &one_key_types,
+        &tight_limits,
+    )
+    .expect_err("repeated references above max_parameter_references must fail explain");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert!(err.to_string().contains("exceeds compile limit of 2"));
 }
 
 #[test]

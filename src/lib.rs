@@ -738,20 +738,8 @@ pub(crate) fn check_provided_parameter_keys(
 
 pub(crate) fn check_parameter_reference_count(
     total_references: usize,
-    policy: &QueryPolicy,
     limits: &CompileLimits,
 ) -> Result<(), DiagnosticBundle> {
-    if let Some(max_parameters) = policy.max_parameters {
-        if total_references > max_parameters {
-            return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL122",
-                format!(
-                    "parameter count exceeds policy limit ({total_references} references > {max_parameters})"
-                ),
-                Some(Span::empty(0)),
-            )));
-        }
-    }
     if total_references > limits.max_parameter_references {
         return Err(DiagnosticBundle::one(Diagnostic::error(
             "LQL122",
@@ -777,15 +765,7 @@ fn prepare_pipeline(
     token_spans: &[Span],
 ) -> Result<Option<usize>, DiagnosticBundle> {
     check_provided_parameter_keys(parameters, policy, limits)?;
-    bind_pipeline(
-        pipeline,
-        parameters,
-        policy,
-        limits,
-        budget,
-        input,
-        token_spans,
-    )?;
+    bind_pipeline(pipeline, parameters, limits, budget, input, token_spans)?;
     apply_scope_filter(pipeline, scope)
 }
 
@@ -877,7 +857,6 @@ impl<'a> ParameterSpanCursor<'a> {
 fn bind_pipeline(
     pipeline: &mut Pipeline,
     parameters: &serde_json::Value,
-    policy: &QueryPolicy,
     limits: &CompileLimits,
     budget: &mut CompileBudget,
     input: &str,
@@ -889,7 +868,7 @@ fn bind_pipeline(
     for statement in &pipeline.statements {
         collect_statement_parameters(statement, &mut used, &mut total_references, budget)?;
     }
-    check_parameter_reference_count(total_references, policy, limits)?;
+    check_parameter_reference_count(total_references, limits)?;
     if let Some(values) = parameters.as_object() {
         if let Some(unknown) = values.keys().find(|name| !used.contains(*name)) {
             let unknown_parameter = format!("${unknown}");

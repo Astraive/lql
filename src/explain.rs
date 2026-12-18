@@ -194,7 +194,7 @@ pub(crate) fn explain_parsed_with_parameters_and_budget(
     for statement in &parsed.pipeline.statements {
         crate::collect_statement_parameters(statement, &mut used, &mut total_references, budget)?;
     }
-    crate::check_parameter_reference_count(total_references, &options.policy, limits)?;
+    crate::check_parameter_reference_count(total_references, limits)?;
     let param_types = extract_declared_parameter_types(parameters, budget)?;
     let typed = crate::ir::analyze_with_node_spans_and_budget(
         &parsed.pipeline,
@@ -882,9 +882,19 @@ mod tests {
 
     #[test]
     fn explain_enforces_parameter_key_and_reference_limits() {
-        // Legacy provided-key cap via policy.max_parameters
+        // One supplied key reused multiple times is allowed by policy.max_parameters = 1.
         let mut policy_options = AnalysisOptions::duckdb();
         policy_options.policy.max_parameters = Some(1);
+        let one_key = serde_json::json!({ "a": { "type": "string" } });
+        let plan = explain_query_with_parameters(
+            "from events | where service = $a or level = $a",
+            &policy_options,
+            &one_key,
+        )
+        .expect("one supplied key reused should pass policy.max_parameters = 1 in explain");
+        assert_eq!(plan.parameters.len(), 2);
+
+        // Legacy provided-key cap via policy.max_parameters
         let two_keys = serde_json::json!({
             "a": { "type": "string" },
             "b": { "type": "string" }
@@ -911,7 +921,6 @@ mod tests {
         assert_eq!(err.diagnostics[0].code, "LQL122");
 
         // CompileLimits.max_parameter_references on repeated $param references
-        let one_key = serde_json::json!({ "a": { "type": "string" } });
         let err = explain_query_with_parameters_and_limits(
             "from events | where service = $a or level = $a",
             &AnalysisOptions::duckdb(),

@@ -58,6 +58,10 @@ impl Default for CompileLimits {
 
 impl CompileLimits {
     /// Return a copy of `self` tightened with any stricter limits from `policy`.
+    ///
+    /// [`QueryPolicy::max_parameters`] caps supplied parameter keys independently
+    /// of [`CompileLimits::max_parameter_references`], so `max_parameter_references`
+    /// is preserved unchanged.
     pub fn with_policy(&self, policy: &QueryPolicy) -> Self {
         let max_time_ms = match (self.max_time_ms, policy.max_time_ms) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -65,13 +69,8 @@ impl CompileLimits {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let max_parameter_references = match policy.max_parameters {
-            Some(cap) => self.max_parameter_references.min(cap),
-            None => self.max_parameter_references,
-        };
         Self {
             max_time_ms,
-            max_parameter_references,
             ..*self
         }
     }
@@ -196,7 +195,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn with_policy_tightens_timeout_and_parameter_cap() {
+    fn with_policy_tightens_timeout_and_preserves_parameter_reference_cap() {
         let base = CompileLimits {
             max_parameter_references: 50,
             max_time_ms: Some(100),
@@ -208,7 +207,7 @@ mod tests {
             ..QueryPolicy::default()
         };
         let merged = base.with_policy(&stricter);
-        assert_eq!(merged.max_parameter_references, 10);
+        assert_eq!(merged.max_parameter_references, 50);
         assert_eq!(merged.max_time_ms, Some(25));
 
         let looser = QueryPolicy {

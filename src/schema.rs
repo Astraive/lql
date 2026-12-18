@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+/// Bundled canonical LOZA v1 event schema JSON document.
+pub const LOZA_V1_SCHEMA_JSON: &str = include_str!("../schemas/loza-v1.json");
+
 const LOZA_V1_SOURCE_REVISION: &str =
     "https://github.com/Astraive/loza/spec/schemas/json/event.schema.json";
 
@@ -573,8 +576,8 @@ fn postgres_raw_expr(column: &str, segments: &[String], field_type: &FieldType) 
 fn bundled_loza_v1_events() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
-        let document: Value = serde_json::from_str(include_str!("../schemas/loza-v1.json"))
-            .expect("valid bundled LOZA schema");
+        let document: Value =
+            serde_json::from_str(LOZA_V1_SCHEMA_JSON).expect("valid bundled LOZA schema");
         Schema::from_document(&document, "events").expect("valid bundled LOZA events schema")
     })
 }

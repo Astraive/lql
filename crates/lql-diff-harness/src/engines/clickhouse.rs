@@ -89,8 +89,6 @@ impl EngineDriver for ClickHouseDriver {
                 request_id Nullable(String),
                 trace_id Nullable(String),
                 span_id Nullable(String),
-                error_type Nullable(String),
-                error_stack Nullable(String),
                 raw String
             ) ENGINE = MergeTree()
             ORDER BY event_id
@@ -102,16 +100,6 @@ impl EngineDriver for ClickHouseDriver {
             let raw_json = serde_json::to_string(&row.raw)
                 .map_err(|e| format!("failed to serialize raw JSON: {}", e))?;
             let ts = row.timestamp.trim_end_matches('Z').replace('T', " ");
-            let error_type = row
-                .raw
-                .get("error")
-                .and_then(|e| e.get("type"))
-                .and_then(|v| v.as_str());
-            let error_stack = row
-                .raw
-                .get("error")
-                .and_then(|e| e.get("stack"))
-                .and_then(|v| v.as_str());
             let obj = json!({
                 "event_id": row.event_id,
                 "event_name": row.event_name,
@@ -131,8 +119,6 @@ impl EngineDriver for ClickHouseDriver {
                 "request_id": row.request_id,
                 "trace_id": row.trace_id,
                 "span_id": row.span_id,
-                "error_type": error_type,
-                "error_stack": error_stack,
                 "raw": raw_json,
             });
             ndjson.push_str(&obj.to_string());

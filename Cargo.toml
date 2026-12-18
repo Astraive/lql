@@ -1,7 +1,7 @@
 [workspace]
 members = [".", "crates/lql-diff-harness"]
 default-members = ["."]
-exclude = ["clients/rust"]
+exclude = ["clients/rust", "harness"]
 
 [package]
 name = "lql"
@@ -11,7 +11,7 @@ description = "LOZA Query Language compiler for DuckDB, ClickHouse, and PostgreS
 license = "MIT"
 repository = "https://github.com/Astraive/lql"
 readme = "README.md"
-exclude = ["crates/**", "target/**"]
+exclude = ["crates/**", "harness/**", "target/**"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

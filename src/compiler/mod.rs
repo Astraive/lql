@@ -1445,8 +1445,9 @@ fn write_expr_with_depth(
                 }
                 "substring" => {
                     match ctx.target {
+                        Target::DuckDB => out.push_str("SUBSTRING("),
                         Target::ClickHouse => out.push_str("substring("),
-                        Target::DuckDB | Target::PostgreSQL => out.push_str("SUBSTRING("),
+                        Target::PostgreSQL => out.push_str("SUBSTR("),
                     }
                     write_arg(&args[0], out, ctx)?;
                     out.push_str(", ");

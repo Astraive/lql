@@ -20,6 +20,7 @@ on:
       - "schemas/**"
       - "scripts/**"
       - "benches/**"
+      - "harness/**"
       - "tests/**"
       - "Dockerfile"
       - "docs/**"
@@ -47,6 +48,7 @@ on:
       - "schemas/**"
       - "scripts/**"
       - "benches/**"
+      - "harness/**"
       - "tests/**"
       - "Dockerfile"
       - "docs/**"
@@ -112,6 +114,8 @@ jobs:
         run: cargo test --manifest-path clients/rust/Cargo.toml
       - name: Test publish version-check logic
         run: bash scripts/test_publish_check.sh
+      - name: Compile benchmark smoke check
+        run: cargo bench --bench lql_bench -- --test
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Format
@@ -138,6 +142,81 @@ jobs:
           WASM_PACK_PROFILE: release
       - name: Test WASM
         run: wasm-pack test --node
+
+  equivalence:
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: lql
+          POSTGRES_PASSWORD: lql
+          POSTGRES_DB: lql
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U lql -d lql"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8-alpine
+        env:
+          CLICKHOUSE_DB: default
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+          CLICKHOUSE_PASSWORD: ""
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd="wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    env:
+      LQL_TEST_POSTGRES_URL: postgres://lql:lql@127.0.0.1:5432/lql
+      LQL_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
+      DUCKDB_LIB_DIR: /tmp/duckdb
+      DUCKDB_INCLUDE_DIR: /tmp/duckdb
+      LD_LIBRARY_PATH: /tmp/duckdb
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: harness
+      - name: Install prebuilt libduckdb v1.2.2
+        run: |
+          mkdir -p /tmp/duckdb
+          curl -fsSL https://github.com/duckdb/duckdb/releases/download/v1.2.2/libduckdb-linux-amd64.zip -o /tmp/duckdb/libduckdb.zip
+          unzip -o /tmp/duckdb/libduckdb.zip -d /tmp/duckdb
+      - name: Format harness
+        run: cargo fmt --manifest-path harness/Cargo.toml -- --check
+      - name: Clippy harness
+        run: cargo clippy --manifest-path harness/Cargo.toml --no-default-features --all-targets -- -D warnings
+      - name: Three-engine semantic equivalence suite
+        run: cargo test --manifest-path harness/Cargo.toml --no-default-features -- --nocapture
+      - name: Wide-event execution benchmark smoke check
+        run: |
+          cargo run --manifest-path harness/Cargo.toml --no-default-features --bin exec-bench -- \
+            --rows 2000 --warmup 1 --iterations 2 --output /tmp/exec-bench-smoke.json
+          python3 -c '
+          import json
+          with open("/tmp/exec-bench-smoke.json") as f:
+              data = json.load(f)
+          assert data["dataset_rows"] == 2000
+          assert len(data["targets"]) == 3
+          assert len(data["results"]) == 18
+          for r in data["results"]:
+              assert r["latency"]["p50_ms"] >= 0
+              assert r["query_plan"]
+          print("Execution benchmark smoke JSON verified:", len(data["results"]), "results")
+          '
 
   differential:
     runs-on: ubuntu-latest
@@ -205,9 +284,9 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
-    uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@269995989ea97083a298f4e13e530126e8097f5a # main
+    uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@5d3cbed0606521ec2dd8bb7288ec637ece3090e9 # main
     with:
-      loza_ref: 269995989ea97083a298f4e13e530126e8097f5a
+      loza_ref: 5d3cbed0606521ec2dd8bb7288ec637ece3090e9
       lql_ref: ${{ github.sha }}
       lozana_ref: 776248acd0ca6840778bd3018568f31fe0112f31
       build_lql_from_source: true

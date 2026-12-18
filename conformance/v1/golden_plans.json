@@ -1475,7 +1475,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT SUBSTRING(q.\"service\", $1, $2) AS \"sub\", REPLACE(q.\"event\", $3, $4) AS \"rep\" FROM (SELECT \"loza_events\".\"event_name\" AS \"event\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $5)",
+        "sql": "SELECT SUBSTR(q.\"service\", $1, $2) AS \"sub\", REPLACE(q.\"event\", $3, $4) AS \"rep\" FROM (SELECT \"loza_events\".\"event_name\" AS \"event\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $5)",
         "parameters": [
           {
             "logical_type": "int",

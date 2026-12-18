@@ -1794,6 +1794,27 @@ mod tests {
     }
 
     #[test]
+    fn unexpected_token_records_exact_utf8_byte_span() {
+        let input = "from events | where service = \"checkout\" | invalid_stage";
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens)
+            .parse_spanned()
+            .unwrap_err();
+        let expected = source_span(input, "invalid_stage");
+        assert_eq!(err.span(), Some(expected));
+        assert_eq!(&input[expected.start..expected.end], "invalid_stage");
+
+        let diagnostic = err.diagnostic();
+        assert_eq!(diagnostic.code, DiagnosticCode::UnexpectedToken);
+        assert_eq!(diagnostic.code.legacy_code(), "LQL003");
+        assert_eq!(diagnostic.primary_span, Some(expected));
+        assert_eq!(
+            crate::error::line_column(input, expected.start),
+            (1, input[..expected.start].chars().count() + 1)
+        );
+    }
+
+    #[test]
     fn unexpected_emits_exact_utf8_byte_span_after_multibyte_chars() {
         let input = "from events # café 日 💡\n| where service = \"é日💡\" | bogus_stage 123";
         let expected_start = input.find("bogus_stage").unwrap();
@@ -1870,6 +1891,34 @@ mod tests {
                 "expected at least one diagnostic for malformed input"
             );
         }
+    }
+
+    #[test]
+    fn unexpected_token_span_is_accurate_after_multibyte_utf8() {
+        let input = "# café 💡\nfrom events | where message = \"日本語\" | bad_keyword";
+        let tokens = Lexer::new(input).tokenize_spanned().unwrap();
+        let err = Parser::from_spanned_tokens(tokens)
+            .parse_spanned()
+            .unwrap_err();
+        let expected = source_span(input, "bad_keyword");
+        assert_eq!(err.span(), Some(expected));
+        assert_eq!(&input[expected.start..expected.end], "bad_keyword");
+
+        let line2_prefix = "from events | where message = \"日本語\" | ";
+        let expected_col = line2_prefix.chars().count() + 1;
+        assert_eq!(
+            crate::error::line_column(input, expected.start),
+            (2, expected_col)
+        );
+        let rendered = err.diagnostic().render(input);
+        assert!(
+            rendered.contains(&format!("--> 2:{expected_col}")),
+            "rendered: {rendered}"
+        );
+        assert!(
+            rendered.contains("'bad_keyword'") && rendered.contains("^^^^^^^^^^^"),
+            "rendered: {rendered}"
+        );
     }
 
     #[test]

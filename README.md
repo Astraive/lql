@@ -81,6 +81,7 @@ The `lql` binary (`src/bin/lql.rs`) supports offline compilation, validation, JS
 | `functions` | `lql functions [--json]` | List scalar function catalog metadata |
 | `ast` | `lql ast [--json] [<query>]` | Parse LQL and emit its serializable `Pipeline` AST |
 | `fields` | `lql fields [--json]` | List known fields from the default `loza-v1` schema |
+| `manifest` | `lql manifest [--json]` | Export compiler language metadata manifest JSON for editor integrations |
 | `catalog` | `lql catalog` | Print the structured LQL language catalog JSON |
 | `serve --stdio` | `lql serve --stdio` | Start the line-delimited JSON-RPC compiler service (`protocol_version = 1`, `language_version = "0.1"`) |
 | `query` | `lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value] [--limit N] [--format table\|json\|csv] [--json]` | Run a query against a Collector endpoint (reads stdin if `--query` is omitted) |
@@ -156,6 +157,23 @@ let pipeline = parse_with_max_depth(query, 64)?;    // custom budget
 level, and `lql::parse_diagnostics_with_max_depth` returns the limit violation
 as a structured diagnostic. All CLI, RPC, and WASM entry points use the safe
 default.
+
+## Diagnostic code compatibility & versioned rollout
+
+To keep existing CLI, JSON-RPC (`protocol_version: 1`), and WebAssembly
+consumers backward compatible while rolling out typed 4-digit `LQLxxxx`
+diagnostic codes:
+
+- **CLI**: defaults to `v1` (`LQLxxx`) codes while including `canonical_code`
+  (`LQLxxxx`) in `--json` output; pass `--diagnostic-codes v2` or set
+  `LQL_DIAGNOSTIC_CODES=v2` to emit 4-digit `code` values.
+- **JSON-RPC (`lql serve --stdio`)**: `protocol_version: 1` defaults to `v1`
+  codes (`LQLxxx` + `canonical_code`); `protocol_version: 2` (or per-request
+  `params.diagnostic_codes: "v2"`) emits `v2` codes (`LQLxxxx` + `legacy_code`).
+- **WebAssembly**: defaults to `v1` codes (`LQLxxx` + `canonical_code`); pass
+  `{ diagnostic_codes: "v2" }` in `compile` / `check` options to opt into `v2`.
+
+See `docs/semantics.md` and `docs/protocol.md` for the full `v1` ↔ `v2` mapping.
 
 ## Development
 

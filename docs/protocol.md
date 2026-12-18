@@ -28,7 +28,7 @@ lql serve --stdio
 }
 ```
 
-Every request must carry `protocol_version: 1` and `language_version: "0.1"`. Mismatches return `version_mismatch`.
+Every request must carry `protocol_version: 1` (default, v1 3-digit `LQLxxx` wire diagnostic codes) or `protocol_version: 2` (opt-in v2 4-digit `LQLxxxx` wire diagnostic codes) and `language_version: "0.1"`. Unsupported versions return `version_mismatch`.
 
 ### Response Envelope (`RpcResponse`)
 
@@ -52,40 +52,56 @@ Error (`RpcError`):
     "diagnostics": [
       {
         "code": "LQL102",
+        "canonical_code": "LQL1002",
+        "legacy_code": "LQL102",
         "severity": "error",
         "message": "unknown field 'bogus'; fields are resolved only from the current stage",
         "primary_span": { "start": 20, "end": 25 },
-        "labels": []
+        "line": 1,
+        "column": 21,
+        "labels": [],
+        "note": null,
+        "fix": null
       }
     ]
   }
 }
 ```
 
+> **Diagnostic code compatibility & versioned rollout:**
+> - `protocol_version: 1` preserves legacy 3-digit `LQLxxx` codes in `code` while always populating `canonical_code` (`LQLxxxx`) for incremental migration.
+> - `protocol_version: 2` (or passing `"diagnostic_codes": "v2"` in `params`) emits canonical 4-digit `LQLxxxx` codes in `code` while retaining `legacy_code` (`LQLxxx`).
+
 ## 2. JSON-RPC Methods
 
 ### `handshake`
 
-Returns compiler metadata and canonical supported target names (`Target::ALL`):
+Returns compiler metadata, negotiated protocol/diagnostic code versions, and canonical supported target names (`Target::ALL`):
 
 ```json
 {
   "compiler_version": "0.5.1",
   "language_version": "0.1",
   "protocol_version": 1,
+  "supported_protocol_versions": [1, 2],
+  "diagnostic_code_version": "v1",
+  "supported_diagnostic_code_versions": ["v1", "v2"],
   "targets": ["duckdb", "clickhouse", "postgresql"]
 }
 ```
 
 ### `version`
 
-Returns compiler, language, and protocol versions:
+Returns compiler, language, protocol, and diagnostic code versions:
 
 ```json
 {
   "compiler_version": "0.5.1",
   "language_version": "0.1",
-  "protocol_version": 1
+  "protocol_version": 1,
+  "supported_protocol_versions": [1, 2],
+  "diagnostic_code_version": "v1",
+  "supported_diagnostic_code_versions": ["v1", "v2"]
 }
 ```
 
@@ -103,6 +119,7 @@ Compiles an LQL query into a parameterized `CompiledQuery` plan.
 | `schema` | `object \| null` | `null` | Revisioned `v1` schema document (defaults to `Schema::loza_v1(target)`) |
 | `policy` | `object \| null` | `null` | `QueryPolicy` document (defaults to `QueryPolicy::default()`) |
 | `scope` | `object \| null` | `null` | Trusted scope (`{ "collector"?: string, "environment"?: string }`) injected after `from` |
+| `diagnostic_codes` | `string \| null` | `null` | Optional per-request diagnostic code format override (`"v1"` for legacy 3-digit `LQLxxx`, `"v2"` for canonical 4-digit `LQLxxxx`); defaults to `"v1"` on `protocol_version: 1` and `"v2"` on `protocol_version: 2` |
 
 **Result:**
 
@@ -198,7 +215,7 @@ Parses an LQL query and returns its serializable `Pipeline` AST via `lql::ast`.
 
 ## 4. WASM Exports
 
-When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), with `compile`, `check`, `compile_to_*`, `validate`, and `known_fields` serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`). All exported entry points enforce `CompileLimits` (including deterministic step-budget timeouts for `max_time_ms` on `wasm32`) and wrap execution in the shared `wasm_adapter::run_guarded_result` (`std::panic::catch_unwind` -> `LQL900`) boundary (note: under Rust's default `wasm32-unknown-unknown` `panic = "abort"`, an actual Rust panic traps in WebAssembly; `LQL900` recovery applies whenever compiled with unwind support):
+When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), with `compile`, `check`, `compile_to_*`, `validate`, and `known_fields` serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`). All WASM exports emit backward-compatible `v1` (`LQLxxx`) `code` values by default alongside `canonical_code` (`LQLxxxx`) and `legacy_code` (`LQLxxx`); pass `{ diagnostic_codes: "v2" }` in `options` to `compile` or `check` to opt into 4-digit `LQLxxxx` `code` values. All exported entry points enforce `CompileLimits` (including deterministic step-budget timeouts for `max_time_ms` on `wasm32`) and wrap execution in the shared `wasm_adapter::run_guarded_result` (`std::panic::catch_unwind` -> `LQL900` / `LQL9000`) boundary (note: under Rust's default `wasm32-unknown-unknown` `panic = "abort"`, an actual Rust panic traps in WebAssembly; `LQL900` recovery applies whenever compiled with unwind support):
 
 | Export | Signature | Success Return | Error Return (`JsValue`) |
 | --- | --- | --- | --- |

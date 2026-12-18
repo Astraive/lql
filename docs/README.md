@@ -33,6 +33,7 @@ The `lql` binary (`src/bin/lql.rs`) provides both offline compiler commands and 
 | `lql functions` | `[--json]` | List scalar function catalog metadata |
 | `lql ast` | `[--json] [<query>]` | Parse a query and emit its serializable `Pipeline` AST |
 | `lql fields` | `[--json]` | Print sorted known field names from the default `loza-v1` schema |
+| `lql manifest` | `[--json]` | Export compiler language metadata manifest JSON for editor integrations |
 | `lql catalog` | _(none)_ | Print the structured LQL language catalog JSON |
 | `lql serve --stdio` | `--stdio` (required) | Run the persistent line-delimited JSON-RPC compiler service over stdin/stdout |
 | `lql query` | `--dsn <loza://...>` \| `--endpoint <url>`, `--query <source>`, `[--database-connection NAME]`, `[--param name=value]`, `[--param-string name=value]`, `[--limit N]`, `[--format table\|json\|csv]`, `[--json]` | Execute a query through a Collector endpoint |

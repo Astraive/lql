@@ -724,6 +724,7 @@ fn format_duration_unit(d: &Duration) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DiagnosticCode;
     use serde_json::json;
 
     #[test]
@@ -812,14 +813,16 @@ mod tests {
             ..CompileLimits::default()
         };
         let err = explain_query_with_limits(query, &AnalysisOptions::duckdb(), &limits)
-            .expect_err("oversized query must fail explain with LQL005");
-        assert_eq!(err.diagnostics[0].code, "LQL005");
+            .expect_err("oversized query must fail explain with LQL0007/LQL005");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::InputTooLarge);
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL005");
 
         let mut options = AnalysisOptions::duckdb();
         options.policy.max_time_ms = Some(0);
         let err = explain_query(query, &options)
-            .expect_err("zero policy timeout must fail explain with LQL124");
-        assert_eq!(err.diagnostics[0].code, "LQL124");
+            .expect_err("zero policy timeout must fail explain with LQL1205/LQL124");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::CompileTimeout);
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL124");
     }
 
     #[test]
@@ -866,7 +869,8 @@ mod tests {
             CompileBudget::with_step_budget(5, analyze_steps),
         )
         .expect_err("carried budget must expire inside ExplainCollector");
-        assert_eq!(err.diagnostics[0].code, "LQL124");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::CompileTimeout);
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL124");
 
         // With a generous budget, the same query succeeds.
         let plan = explain_query_with_parameters_and_budget(
@@ -901,7 +905,11 @@ mod tests {
         });
         let err = explain_query_with_parameters("from events", &policy_options, &two_keys)
             .expect_err("provided keys above policy.max_parameters must fail explain");
-        assert_eq!(err.diagnostics[0].code, "LQL122");
+        assert_eq!(
+            err.diagnostics[0].code,
+            DiagnosticCode::ParameterLimitExceeded
+        );
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
         assert!(err
             .to_string()
             .contains("parameter count exceeds policy limit"));
@@ -918,7 +926,11 @@ mod tests {
             &tight_limits,
         )
         .expect_err("provided keys above CompileLimits.max_parameter_references must fail explain");
-        assert_eq!(err.diagnostics[0].code, "LQL122");
+        assert_eq!(
+            err.diagnostics[0].code,
+            DiagnosticCode::ParameterLimitExceeded
+        );
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
 
         // CompileLimits.max_parameter_references on repeated $param references
         let err = explain_query_with_parameters_and_limits(
@@ -928,6 +940,10 @@ mod tests {
             &tight_limits,
         )
         .expect_err("repeated $param references above max_parameter_references must fail explain");
-        assert_eq!(err.diagnostics[0].code, "LQL122");
+        assert_eq!(
+            err.diagnostics[0].code,
+            DiagnosticCode::ParameterLimitExceeded
+        );
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
     }
 }

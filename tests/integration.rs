@@ -2090,7 +2090,7 @@ fn deeply_nested_input_returns_diagnostic_instead_of_crashing() {
     // Structured diagnostics carry a dedicated, actionable code.
     let bundle = lql::parse_diagnostics(&input).unwrap_err();
     assert_eq!(bundle.diagnostics.len(), 1);
-    assert_eq!(bundle.diagnostics[0].code, "LQL004");
+    assert_eq!(bundle.diagnostics[0].code, "LQL0004");
     assert!(bundle.diagnostics[0].message.contains("nesting depth"));
 
     // The nesting budget is configurable through the public API.
@@ -2525,7 +2525,7 @@ fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_ta
             policy,
         )
         .expect_err("explicit reference to non-allowlisted scope column must fail");
-        assert_eq!(err.diagnostics[0].code, "LQL121", "{target:?}: {err}");
+        assert_eq!(err.diagnostics[0].code, "LQL1201", "{target:?}: {err}");
     }
 }
 
@@ -2538,7 +2538,8 @@ fn ambiguous_duplicate_columns_are_rejected_after_project_and_distinct() {
         &options,
     )
     .expect_err("referencing duplicate projected column must fail");
-    assert_eq!(project_err.diagnostics[0].code, "LQL102");
+    assert_eq!(project_err.diagnostics[0].code, "LQL1007");
+    assert_eq!(project_err.diagnostics[0].code.legacy_code(), "LQL102");
     assert!(
         project_err.diagnostics[0]
             .message
@@ -2551,7 +2552,8 @@ fn ambiguous_duplicate_columns_are_rejected_after_project_and_distinct() {
         &options,
     )
     .expect_err("referencing duplicate distinct column must fail");
-    assert_eq!(distinct_err.diagnostics[0].code, "LQL102");
+    assert_eq!(distinct_err.diagnostics[0].code, "LQL1007");
+    assert_eq!(distinct_err.diagnostics[0].code.legacy_code(), "LQL102");
     assert!(
         distinct_err.diagnostics[0]
             .message
@@ -2564,7 +2566,8 @@ fn ambiguous_duplicate_columns_are_rejected_after_project_and_distinct() {
         &options,
     )
     .expect_err("extend must reject duplicate output columns without wildcard pass-through");
-    assert_eq!(extend_err.diagnostics[0].code, "LQL103");
+    assert_eq!(extend_err.diagnostics[0].code, "LQL1008");
+    assert_eq!(extend_err.diagnostics[0].code.legacy_code(), "LQL103");
     assert!(
         extend_err.diagnostics[0]
             .message
@@ -2723,7 +2726,7 @@ fn adversarial_queries_return_structured_diagnostics_on_two_mib_stack() {
             );
             assert!(nested_in.len() > 17_500);
             let err = lql::render_query(&nested_in, Target::DuckDB).unwrap_err();
-            assert_eq!(err.diagnostics[0].code, "LQL004");
+            assert_eq!(err.diagnostics[0].code, lql::DiagnosticCode::RecursionLimitExceeded);
 
             let or_chain = format!(
                 "from events | where {}",
@@ -2734,7 +2737,7 @@ fn adversarial_queries_return_structured_diagnostics_on_two_mib_stack() {
             );
             assert!(or_chain.len() > 32_000);
             let err = lql::render_query(&or_chain, Target::DuckDB).unwrap_err();
-            assert_eq!(err.diagnostics[0].code, "LQL004");
+            assert_eq!(err.diagnostics[0].code, lql::DiagnosticCode::RecursionLimitExceeded);
 
             let pipe_chain = format!("from events{}", " | limit 10".repeat(4_000));
             assert!(pipe_chain.len() > 44_000);
@@ -2789,8 +2792,16 @@ fn adversarial_queries_return_structured_diagnostics_on_two_mib_stack() {
             assert_eq!(responses.len(), 4);
             assert!(responses[0]["error"].is_object());
             assert_eq!(responses[0]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert_eq!(
+                responses[0]["error"]["diagnostics"][0]["canonical_code"],
+                "LQL0004"
+            );
             assert!(responses[1]["error"].is_object());
             assert_eq!(responses[1]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert_eq!(
+                responses[1]["error"]["diagnostics"][0]["canonical_code"],
+                "LQL0004"
+            );
             assert!(responses[2]["error"].is_object());
             assert!(responses[3]["result"]["plan"]["sql"].is_string());
             assert!(responses[3]["error"].is_null());
@@ -2964,12 +2975,12 @@ fn overflowing_durations_and_invalid_percentiles_are_rejected() {
         // u64 overflow in lexer
         let err = render_query("from events | timeseries 999999999999999999999999s", target)
             .expect_err("u64 overflowing duration must fail");
-        assert_eq!(err.diagnostics[0].code, "LQL104");
+        assert_eq!(err.diagnostics[0].code, "LQL1004");
 
         // > i64::MAX in IR/compiler
         let err = render_query("from events | timeseries 9223372036854775808s", target)
             .expect_err("duration > i64::MAX must fail");
-        assert_eq!(err.diagnostics[0].code, "LQL104");
+        assert_eq!(err.diagnostics[0].code, "LQL1004");
 
         // Non-numeric percentile argument
         let err = render_query("from events | summarize p95(service)", target)

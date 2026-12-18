@@ -1,6 +1,6 @@
 use crate::{
-    CompileLimits, CompileOptions, Diagnostic, DiagnosticBundle, QueryPolicy, Schema, SchemaSource,
-    Source, Target,
+    CompileLimits, CompileOptions, DiagnosticBundle, DiagnosticCodeVersion, QueryPolicy, Schema,
+    SchemaSource, Source, Target, WireDiagnostic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,6 +8,8 @@ use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION_V2: u32 = 2;
+pub const SUPPORTED_PROTOCOL_VERSIONS: [u32; 2] = [PROTOCOL_VERSION, PROTOCOL_VERSION_V2];
 pub const LANGUAGE_VERSION: &str = "0.1";
 
 /// Maximum number of bytes in a single stdio JSON-RPC request line, excluding
@@ -42,7 +44,7 @@ pub struct RpcError {
     pub code: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diagnostics: Option<Vec<Diagnostic>>,
+    pub diagnostics: Option<Vec<WireDiagnostic>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +62,8 @@ pub struct CompileParams {
     pub scope: Value,
     #[serde(default)]
     pub offset: Option<usize>,
+    #[serde(default)]
+    pub diagnostic_codes: Option<DiagnosticCodeVersion>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -67,6 +71,8 @@ struct FormatParams {
     query: String,
     #[serde(default)]
     check: bool,
+    #[serde(default)]
+    diagnostic_codes: Option<DiagnosticCodeVersion>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -91,11 +97,15 @@ struct ExplainParams {
     schema: Value,
     #[serde(default)]
     policy: Value,
+    #[serde(default)]
+    diagnostic_codes: Option<DiagnosticCodeVersion>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct AstParams {
     query: String,
+    #[serde(default)]
+    diagnostic_codes: Option<DiagnosticCodeVersion>,
 }
 fn default_target() -> String {
     "duckdb".to_string()
@@ -104,7 +114,8 @@ fn default_target() -> String {
 fn parse_compile_request(
     id: Value,
     params: Value,
-) -> Result<(String, CompileOptions), Box<RpcResponse>> {
+    default_code_version: DiagnosticCodeVersion,
+) -> Result<(String, CompileOptions, DiagnosticCodeVersion), Box<RpcResponse>> {
     let params = match serde_json::from_value::<CompileParams>(params) {
         Ok(params) => params,
         Err(error) => {
@@ -113,9 +124,11 @@ fn parse_compile_request(
                 "invalid_params",
                 &error.to_string(),
                 None,
+                default_code_version,
             )))
         }
     };
+    let code_version = params.diagnostic_codes.unwrap_or(default_code_version);
     let target = match Target::parse(&params.target) {
         Ok(target) => target,
         Err(_) => {
@@ -124,12 +137,21 @@ fn parse_compile_request(
                 "invalid_target",
                 "unsupported target",
                 None,
+                code_version,
             )))
         }
     };
     let policy = match QueryPolicy::from_value(&params.policy) {
         Ok(policy) => policy,
-        Err(error) => return Err(Box::new(failure(id, "invalid_policy", &error, None))),
+        Err(error) => {
+            return Err(Box::new(failure(
+                id,
+                "invalid_policy",
+                &error,
+                None,
+                code_version,
+            )))
+        }
     };
     let schema = if params.schema.is_null() {
         SchemaSource::Default
@@ -147,6 +169,7 @@ fn parse_compile_request(
             language_version: LANGUAGE_VERSION.to_string(),
             offset: params.offset,
         },
+        code_version,
     ))
 }
 
@@ -226,6 +249,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> io::Result
                         "line_too_long",
                         &format!("request line exceeds {MAX_LINE_BYTES} bytes"),
                         None,
+                        DiagnosticCodeVersion::V1,
                     ),
                 )?;
             }
@@ -240,6 +264,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> io::Result
                                 "invalid_utf8",
                                 "request line is not valid UTF-8",
                                 None,
+                                DiagnosticCodeVersion::V1,
                             ),
                         )?;
                         continue;
@@ -277,15 +302,29 @@ fn handle(request: RpcRequest) -> RpcResponse {
             "invalid_request",
             &format!("request id exceeds {MAX_ID_BYTES} bytes"),
             None,
+            DiagnosticCodeVersion::V1,
         );
     }
-    if request.protocol_version != PROTOCOL_VERSION || request.language_version != LANGUAGE_VERSION
-    {
+    let default_code_version = match request.protocol_version {
+        PROTOCOL_VERSION => DiagnosticCodeVersion::V1,
+        PROTOCOL_VERSION_V2 => DiagnosticCodeVersion::V2,
+        _ => {
+            return failure(
+                request.id,
+                "version_mismatch",
+                "protocol or language version mismatch",
+                None,
+                DiagnosticCodeVersion::V1,
+            );
+        }
+    };
+    if request.language_version != LANGUAGE_VERSION {
         return failure(
             request.id,
             "version_mismatch",
             "protocol or language version mismatch",
             None,
+            default_code_version,
         );
     }
     match request.method.as_str() {
@@ -294,7 +333,13 @@ fn handle(request: RpcRequest) -> RpcResponse {
             json!({
                 "compiler_version": env!("CARGO_PKG_VERSION"),
                 "language_version": LANGUAGE_VERSION,
-                "protocol_version": PROTOCOL_VERSION,
+                "protocol_version": request.protocol_version,
+                "supported_protocol_versions": SUPPORTED_PROTOCOL_VERSIONS,
+                "diagnostic_code_version": default_code_version.as_str(),
+                "supported_diagnostic_code_versions": [
+                    DiagnosticCodeVersion::V1.as_str(),
+                    DiagnosticCodeVersion::V2.as_str(),
+                ],
                 "targets": Target::ALL.map(Target::canonical_name)
             }),
         ),
@@ -303,34 +348,48 @@ fn handle(request: RpcRequest) -> RpcResponse {
             json!({
                 "compiler_version": env!("CARGO_PKG_VERSION"),
                 "language_version": LANGUAGE_VERSION,
-                "protocol_version": PROTOCOL_VERSION
+                "protocol_version": request.protocol_version,
+                "supported_protocol_versions": SUPPORTED_PROTOCOL_VERSIONS,
+                "diagnostic_code_version": default_code_version.as_str(),
+                "supported_diagnostic_code_versions": [
+                    DiagnosticCodeVersion::V1.as_str(),
+                    DiagnosticCodeVersion::V2.as_str(),
+                ]
             }),
         ),
-        "compile" => compile(request.id, request.params),
-        "check" => check(request.id, request.params),
-        "format" => format_rpc(request.id, request.params),
-        "complete" => complete_rpc(request.id, request.params),
-        "explain" => explain_rpc(request.id, request.params),
+        "compile" => compile(request.id, request.params, default_code_version),
+        "check" => check(request.id, request.params, default_code_version),
+        "format" => format_rpc(request.id, request.params, default_code_version),
+        "complete" => complete_rpc(request.id, request.params, default_code_version),
+        "explain" => explain_rpc(request.id, request.params, default_code_version),
         "functions" => success(request.id, json!({ "functions": crate::functions() })),
-        "ast" => ast_rpc(request.id, request.params),
+        "ast" => ast_rpc(request.id, request.params, default_code_version),
         _ => failure(
             request.id,
             "method_not_found",
             "unsupported protocol method",
             None,
+            default_code_version,
         ),
     }
 }
 
-fn compile(id: Value, params: Value) -> RpcResponse {
-    let (query, options) = match parse_compile_request(id.clone(), params) {
-        Ok(parsed) => parsed,
-        Err(response) => return *response,
-    };
+fn compile(id: Value, params: Value, default_code_version: DiagnosticCodeVersion) -> RpcResponse {
+    let (query, options, code_version) =
+        match parse_compile_request(id.clone(), params, default_code_version) {
+            Ok(parsed) => parsed,
+            Err(response) => return *response,
+        };
     let effective_limits = CompileLimits::default().with_policy(&options.policy);
     match crate::compile_with_options_and_limits(&query, &options, &effective_limits) {
         Ok(plan) => success(id, json!({ "plan": plan })),
-        Err(bundle) => failure(id, "compile_failed", "LQL compilation failed", Some(bundle)),
+        Err(bundle) => failure(
+            id,
+            "compile_failed",
+            "LQL compilation failed",
+            Some(bundle),
+            code_version,
+        ),
     }
 }
 
@@ -392,11 +451,24 @@ pub(crate) fn schema_for_completion(
     Schema::from_document(document, "events")
 }
 
-fn format_rpc(id: Value, params: Value) -> RpcResponse {
+fn format_rpc(
+    id: Value,
+    params: Value,
+    default_code_version: DiagnosticCodeVersion,
+) -> RpcResponse {
     let params = match serde_json::from_value::<FormatParams>(params) {
         Ok(params) => params,
-        Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
+        Err(error) => {
+            return failure(
+                id,
+                "invalid_params",
+                &error.to_string(),
+                None,
+                default_code_version,
+            )
+        }
     };
+    let code_version = params.diagnostic_codes.unwrap_or(default_code_version);
     match crate::format(&params.query) {
         Ok(result) => success(
             id,
@@ -406,11 +478,21 @@ fn format_rpc(id: Value, params: Value) -> RpcResponse {
                 "check": params.check,
             }),
         ),
-        Err(bundle) => failure(id, "format_failed", "LQL format failed", Some(bundle)),
+        Err(bundle) => failure(
+            id,
+            "format_failed",
+            "LQL format failed",
+            Some(bundle),
+            code_version,
+        ),
     }
 }
 
-fn complete_rpc(id: Value, params: Value) -> RpcResponse {
+fn complete_rpc(
+    id: Value,
+    params: Value,
+    default_code_version: DiagnosticCodeVersion,
+) -> RpcResponse {
     let params = if params.is_null() {
         CompleteParams {
             query: String::new(),
@@ -421,21 +503,43 @@ fn complete_rpc(id: Value, params: Value) -> RpcResponse {
     } else {
         match serde_json::from_value::<CompleteParams>(params) {
             Ok(params) => params,
-            Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
+            Err(error) => {
+                return failure(
+                    id,
+                    "invalid_params",
+                    &error.to_string(),
+                    None,
+                    default_code_version,
+                )
+            }
         }
     };
     let target = match Target::parse(&params.target) {
         Ok(target) => target,
-        Err(_) => return failure(id, "invalid_target", "unsupported target", None),
+        Err(_) => {
+            return failure(
+                id,
+                "invalid_target",
+                "unsupported target",
+                None,
+                default_code_version,
+            )
+        }
     };
     let limits = CompileLimits::default();
     if let Err(error) = limits.check_query_bytes(&params.query) {
         let bundle = crate::structured_error(&params.query, error);
-        return failure(id, "complete_failed", "LQL completion failed", Some(bundle));
+        return failure(
+            id,
+            "complete_failed",
+            "LQL completion failed",
+            Some(bundle),
+            default_code_version,
+        );
     }
     let schema = match schema_for_completion(&params.query, &params.schema, target) {
         Ok(schema) => schema,
-        Err(error) => return failure(id, "invalid_schema", &error, None),
+        Err(error) => return failure(id, "invalid_schema", &error, None, default_code_version),
     };
     let position = params.position.unwrap_or(params.query.len());
     match crate::complete_with_limits(&params.query, position, target, &schema, &limits) {
@@ -443,22 +547,49 @@ fn complete_rpc(id: Value, params: Value) -> RpcResponse {
             id,
             serde_json::to_value(result).unwrap_or_else(|_| json!({"items": []})),
         ),
-        Err(bundle) => failure(id, "complete_failed", "LQL completion failed", Some(bundle)),
+        Err(bundle) => failure(
+            id,
+            "complete_failed",
+            "LQL completion failed",
+            Some(bundle),
+            default_code_version,
+        ),
     }
 }
 
-fn explain_rpc(id: Value, params: Value) -> RpcResponse {
+fn explain_rpc(
+    id: Value,
+    params: Value,
+    default_code_version: DiagnosticCodeVersion,
+) -> RpcResponse {
     let params = match serde_json::from_value::<ExplainParams>(params) {
         Ok(params) => params,
-        Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
+        Err(error) => {
+            return failure(
+                id,
+                "invalid_params",
+                &error.to_string(),
+                None,
+                default_code_version,
+            )
+        }
     };
+    let code_version = params.diagnostic_codes.unwrap_or(default_code_version);
     let target = match Target::parse(&params.target) {
         Ok(target) => target,
-        Err(_) => return failure(id, "invalid_target", "unsupported target", None),
+        Err(_) => {
+            return failure(
+                id,
+                "invalid_target",
+                "unsupported target",
+                None,
+                code_version,
+            )
+        }
     };
     let policy = match QueryPolicy::from_value(&params.policy) {
         Ok(policy) => policy,
-        Err(error) => return failure(id, "invalid_policy", &error, None),
+        Err(error) => return failure(id, "invalid_policy", &error, None, code_version),
     };
     let effective_limits = CompileLimits::default().with_policy(&policy);
     let (parsed, mut budget) = match crate::parse_with_node_spans_and_budget(
@@ -469,12 +600,18 @@ fn explain_rpc(id: Value, params: Value) -> RpcResponse {
         Ok(parsed) => parsed,
         Err(error) => {
             let bundle = crate::structured_error(&params.query, error);
-            return failure(id, "explain_failed", "LQL explain failed", Some(bundle));
+            return failure(
+                id,
+                "explain_failed",
+                "LQL explain failed",
+                Some(bundle),
+                code_version,
+            );
         }
     };
     let schema = match schema_for_query(&parsed.pipeline, &params.schema, target) {
         Ok(schema) => schema,
-        Err(error) => return failure(id, "invalid_schema", &error, None),
+        Err(error) => return failure(id, "invalid_schema", &error, None, code_version),
     };
     let options = crate::AnalysisOptions {
         schema: schema.into_owned(),
@@ -492,28 +629,56 @@ fn explain_rpc(id: Value, params: Value) -> RpcResponse {
         &mut budget,
     ) {
         Ok(plan) => success(id, json!({ "plan": plan })),
-        Err(bundle) => failure(id, "explain_failed", "LQL explain failed", Some(bundle)),
+        Err(bundle) => failure(
+            id,
+            "explain_failed",
+            "LQL explain failed",
+            Some(bundle),
+            code_version,
+        ),
     }
 }
 
-fn ast_rpc(id: Value, params: Value) -> RpcResponse {
+fn ast_rpc(id: Value, params: Value, default_code_version: DiagnosticCodeVersion) -> RpcResponse {
     let params = match serde_json::from_value::<AstParams>(params) {
         Ok(params) => params,
-        Err(error) => return failure(id, "invalid_params", &error.to_string(), None),
+        Err(error) => {
+            return failure(
+                id,
+                "invalid_params",
+                &error.to_string(),
+                None,
+                default_code_version,
+            )
+        }
     };
+    let code_version = params.diagnostic_codes.unwrap_or(default_code_version);
     match crate::ast(&params.query) {
         Ok(pipeline) => success(id, json!({ "ast": pipeline })),
-        Err(bundle) => failure(id, "ast_failed", "LQL parse failed", Some(bundle)),
+        Err(bundle) => failure(
+            id,
+            "ast_failed",
+            "LQL parse failed",
+            Some(bundle),
+            code_version,
+        ),
     }
 }
-fn check(id: Value, params: Value) -> RpcResponse {
-    let (query, options) = match parse_compile_request(id.clone(), params) {
-        Ok(parsed) => parsed,
-        Err(response) => return *response,
-    };
+fn check(id: Value, params: Value, default_code_version: DiagnosticCodeVersion) -> RpcResponse {
+    let (query, options, code_version) =
+        match parse_compile_request(id.clone(), params, default_code_version) {
+            Ok(parsed) => parsed,
+            Err(response) => return *response,
+        };
     match crate::check_with_options(&query, &options) {
         Ok(_) => success(id, json!({ "ok": true })),
-        Err(bundle) => failure(id, "check_failed", "LQL check failed", Some(bundle)),
+        Err(bundle) => failure(
+            id,
+            "check_failed",
+            "LQL check failed",
+            Some(bundle),
+            code_version,
+        ),
     }
 }
 fn success(id: Value, result: Value) -> RpcResponse {
@@ -528,6 +693,7 @@ fn failure(
     code: &str,
     message: &str,
     diagnostics: Option<DiagnosticBundle>,
+    code_version: DiagnosticCodeVersion,
 ) -> RpcResponse {
     RpcResponse {
         id,
@@ -535,7 +701,7 @@ fn failure(
         error: Some(RpcError {
             code: code.to_string(),
             message: message.to_string(),
-            diagnostics: diagnostics.map(|b| b.diagnostics),
+            diagnostics: diagnostics.map(|b| b.to_wire(code_version)),
         }),
     }
 }
@@ -840,6 +1006,10 @@ mod tests {
         let response: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(response["error"]["code"], "compile_failed");
         assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL110");
+        assert_eq!(
+            response["error"]["diagnostics"][0]["canonical_code"],
+            "LQL1100"
+        );
         assert!(response["error"]["diagnostics"][0]["message"]
             .as_str()
             .unwrap()
@@ -886,16 +1056,24 @@ mod tests {
             json!({"query": "from events", "target": 99}),
         ] {
             assert_eq!(
-                check(json!(14), params).error.unwrap().code,
+                check(json!(14), params, DiagnosticCodeVersion::V1)
+                    .error
+                    .unwrap()
+                    .code,
                 "invalid_params"
             );
         }
-        assert!(check(json!(15), json!({"query": "from events"}))
-            .error
-            .is_none());
+        assert!(check(
+            json!(15),
+            json!({"query": "from events"}),
+            DiagnosticCodeVersion::V1
+        )
+        .error
+        .is_none());
         assert!(check(
             json!(16),
-            json!({"query": "from events", "target": "postgres"})
+            json!({"query": "from events", "target": "postgres"}),
+            DiagnosticCodeVersion::V1,
         )
         .error
         .is_none());
@@ -919,6 +1097,7 @@ mod tests {
             let response = compile(
                 json!(21),
                 json!({"query": "from events | project service", "target": target}),
+                DiagnosticCodeVersion::V1,
             );
             assert!(
                 response.error.is_none(),
@@ -1029,6 +1208,7 @@ mod tests {
         );
         assert_eq!(err["error"]["code"], "explain_failed");
         assert_eq!(err["error"]["diagnostics"][0]["code"], "LQL102");
+        assert_eq!(err["error"]["diagnostics"][0]["canonical_code"], "LQL1002");
     }
 
     #[test]
@@ -1183,6 +1363,7 @@ mod tests {
                     "max_result_rows": 100
                 }
             }),
+            DiagnosticCodeVersion::V1,
         );
         assert!(
             allowed.error.is_none(),
@@ -1201,6 +1382,7 @@ mod tests {
                     "max_result_rows": 100
                 }
             }),
+            DiagnosticCodeVersion::V1,
         );
         let err = disallowed
             .error
@@ -1230,6 +1412,7 @@ mod tests {
                     "max_complexity": 2
                 }
             }),
+            DiagnosticCodeVersion::V1,
         );
         let complexity_err = too_complex
             .error
@@ -1257,6 +1440,7 @@ mod tests {
                     "sensitive_fields": ["message"]
                 }
             }),
+            DiagnosticCodeVersion::V1,
         );
         let sensitive_err = sensitive
             .error
@@ -1285,6 +1469,7 @@ mod tests {
                     "max_result_rows": 100
                 }
             }),
+            DiagnosticCodeVersion::V1,
         );
         assert!(
             with_param.error.is_none(),
@@ -1300,6 +1485,7 @@ mod tests {
                 "target": "duckdb",
                 "parameters": {}
             }),
+            DiagnosticCodeVersion::V1,
         );
         let missing_err = missing_param
             .error
@@ -1321,7 +1507,11 @@ mod tests {
     #[test]
     fn stdio_check_reports_exact_byte_span_for_double_equals() {
         let query = r#"from events | where service == "api""#;
-        let response = check(json!(33), json!({"query": query, "target": "duckdb"}));
+        let response = check(
+            json!(33),
+            json!({"query": query, "target": "duckdb"}),
+            DiagnosticCodeVersion::V1,
+        );
         let err = response.error.expect("invalid query must fail check");
         assert_eq!(err.code, "check_failed");
         let diags = err.diagnostics.expect("diagnostics must be present");
@@ -1333,14 +1523,24 @@ mod tests {
     #[test]
     fn rpc_compile_and_check_reject_syntax_errors_with_diagnostics() {
         let query = "from events | where @#$%";
-        let expected = crate::parse_diagnostics(query).unwrap_err().diagnostics;
+        let expected = crate::parse_diagnostics(query)
+            .unwrap_err()
+            .to_wire(DiagnosticCodeVersion::V1);
 
-        let compile_resp = compile(json!(30), json!({"query": query, "target": "duckdb"}));
+        let compile_resp = compile(
+            json!(30),
+            json!({"query": query, "target": "duckdb"}),
+            DiagnosticCodeVersion::V1,
+        );
         let compile_err = compile_resp.error.expect("compile error");
         assert_eq!(compile_err.code, "compile_failed");
         assert_eq!(compile_err.diagnostics.unwrap(), expected);
 
-        let check_resp = check(json!(31), json!({"query": query, "target": "duckdb"}));
+        let check_resp = check(
+            json!(31),
+            json!({"query": query, "target": "duckdb"}),
+            DiagnosticCodeVersion::V1,
+        );
         let check_err = check_resp.error.expect("check error");
         assert_eq!(check_err.code, "check_failed");
         assert_eq!(check_err.diagnostics.unwrap(), expected);
@@ -1401,11 +1601,76 @@ mod tests {
         assert_eq!(response["error"]["code"], "check_failed");
         let diag = &response["error"]["diagnostics"][0];
         assert_eq!(diag["code"], "LQL003");
+        assert_eq!(diag["canonical_code"], "LQL0003");
+        assert_eq!(diag["legacy_code"], "LQL003");
         assert_eq!(diag["severity"], "error");
         assert_eq!(diag["message"], "unexpected token 'where', expected |");
         assert_eq!(diag["primary_span"]["start"], expected_start);
         assert_eq!(diag["primary_span"]["end"], expected_end);
         assert!(diag["labels"].is_array());
+    }
+
+    #[test]
+    fn stdio_protocol_v1_and_v2_negotiate_diagnostic_code_versions() {
+        let query = "from events | where nonexistent_field = 1";
+        let input = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "id": 100, "method": "handshake", "protocol_version": PROTOCOL_VERSION,
+                "language_version": LANGUAGE_VERSION, "params": Value::Null
+            }),
+            json!({
+                "id": 101, "method": "handshake", "protocol_version": PROTOCOL_VERSION_V2,
+                "language_version": LANGUAGE_VERSION, "params": Value::Null
+            }),
+            json!({
+                "id": 102, "method": "compile", "protocol_version": PROTOCOL_VERSION,
+                "language_version": LANGUAGE_VERSION,
+                "params": { "query": query, "target": "duckdb" }
+            }),
+            json!({
+                "id": 103, "method": "compile", "protocol_version": PROTOCOL_VERSION_V2,
+                "language_version": LANGUAGE_VERSION,
+                "params": { "query": query, "target": "duckdb" }
+            }),
+        );
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let responses: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 4);
+
+        assert_eq!(responses[0]["result"]["protocol_version"], 1);
+        assert_eq!(responses[0]["result"]["diagnostic_code_version"], "v1");
+        assert_eq!(
+            responses[0]["result"]["supported_protocol_versions"],
+            json!([1, 2])
+        );
+
+        assert_eq!(responses[1]["result"]["protocol_version"], 2);
+        assert_eq!(responses[1]["result"]["diagnostic_code_version"], "v2");
+
+        let v1_diag = &responses[2]["error"]["diagnostics"][0];
+        assert_eq!(v1_diag["code"], "LQL102");
+        assert_eq!(v1_diag["canonical_code"], "LQL1002");
+        assert_eq!(v1_diag["legacy_code"], "LQL102");
+
+        let v2_diag = &responses[3]["error"]["diagnostics"][0];
+        assert_eq!(v2_diag["code"], "LQL1002");
+        assert_eq!(v2_diag["canonical_code"], "LQL1002");
+        assert_eq!(v2_diag["legacy_code"], "LQL102");
+
+        // v1 client can also opt into v2 diagnostic codes per request
+        let opt_in = rpc_call(
+            104,
+            "compile",
+            json!({ "query": query, "target": "duckdb", "diagnostic_codes": "v2" }),
+        );
+        assert_eq!(opt_in["error"]["diagnostics"][0]["code"], "LQL1002");
+        assert_eq!(opt_in["error"]["diagnostics"][0]["legacy_code"], "LQL102");
     }
 
     #[test]

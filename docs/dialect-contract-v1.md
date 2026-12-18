@@ -54,11 +54,11 @@ Unsupported functions, invalid arities, unknown schema fields, and unbound `$par
 
 | Diagnostic Code | Meaning |
 | --- | --- |
-| `LQL101` | Unknown or disallowed scalar function |
-| `LQL102` | Unknown column/field in current pipeline stage |
-| `LQL103` | Missing or incompatible named `$parameter` binding |
-| `LQL104` | Invalid function arity or unknown supplied parameter |
-| `LQL122` | Policy limit violation (e.g., `max_parameters`) |
+| `LQL1001` | Unknown or disallowed scalar function |
+| `LQL1002` | Unknown column/field in current pipeline stage |
+| `LQL1006` | Invalid function arity |
+| `LQL1009` | Missing named `$parameter` binding |
+| `LQL1202` | Policy limit violation (e.g., `max_parameters`) |
 
 ---
 

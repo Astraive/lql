@@ -35,7 +35,10 @@ pub use catalog::{
 };
 pub use compiler::{BoundValue, CompiledQuery, Target};
 pub use complete::{CompletionItem, CompletionKind, CompletionResult};
-pub use error::{Diagnostic, DiagnosticBundle, LqlError, Severity, Span};
+pub use error::{
+    Diagnostic, DiagnosticBundle, DiagnosticCode, DiagnosticCodeVersion, LineIndex, LqlError,
+    Severity, Span, WireDiagnostic,
+};
 pub use explain::{CapabilityDecision, ExplainPlan, ExplainStage, RedactedParameter};
 pub use format::FormatResult;
 pub use functions::FunctionMetadata;
@@ -75,6 +78,7 @@ pub fn parse_with_limits(input: &str, limits: &CompileLimits) -> Result<Pipeline
     let tokens = lexer.tokenize_spanned()?;
     let budget = lexer.into_budget();
     parser::Parser::from_spanned_tokens_with_budget(tokens, limits.max_expression_depth, budget)
+        .with_source_len(input.len())
         .parse()
 }
 
@@ -133,9 +137,68 @@ pub(crate) fn parse_with_node_spans_and_budget(
         tokens,
         limits.max_expression_depth,
         budget,
-    );
+    )
+    .with_source_len(input.len());
     let parsed = parser.parse_spanned()?;
     Ok((parsed, parser.into_budget()))
+}
+
+fn parse_recovering_with_max_depth(
+    input: &str,
+    max_depth: usize,
+) -> (ast::SpannedParsedPipeline, DiagnosticBundle) {
+    let limits = CompileLimits {
+        max_expression_depth: max_depth,
+        ..CompileLimits::default()
+    };
+    let (parsed, bundle, _) =
+        parse_recovering_with_limits_and_budget(input, &limits, limits.budget());
+    (parsed, bundle)
+}
+
+fn parse_recovering_with_limits_and_budget(
+    input: &str,
+    limits: &CompileLimits,
+    budget: CompileBudget,
+) -> (ast::SpannedParsedPipeline, DiagnosticBundle, CompileBudget) {
+    let mut lexer = lexer::Lexer::with_limits_and_budget(input, *limits, budget);
+    let lexed = lexer.tokenize_recovering();
+    let budget = lexer.into_budget();
+    let lex_had_errors = !lexed.diagnostics.is_empty();
+    let lex_tokens_empty = lexed.tokens.is_empty();
+    let lex_hit_resource_limit = lexed.diagnostics.iter().any(|d| {
+        matches!(
+            d.code,
+            DiagnosticCode::InputTooLarge
+                | DiagnosticCode::TokenLimitExceeded
+                | DiagnosticCode::CompileTimeout
+        )
+    });
+    let mut parser = parser::Parser::from_spanned_tokens_with_budget(
+        lexed.tokens,
+        limits.max_expression_depth,
+        budget,
+    )
+    .with_source_len(input.len());
+    let parsed = if lex_hit_resource_limit || (lex_tokens_empty && lex_had_errors) {
+        parser::RecoveringParseResult {
+            parsed: ast::SpannedParsedPipeline {
+                pipeline: Pipeline {
+                    statements: Vec::new(),
+                },
+                token_spans: Vec::new(),
+                statement_spans: Vec::new(),
+                node_spans: ast::NodeSpans::default(),
+            },
+            diagnostics: Vec::new(),
+        }
+    } else {
+        parser.parse_recovering()
+    };
+    let mut diagnostics = lexed.diagnostics;
+    diagnostics.extend(parsed.diagnostics);
+    let bundle = DiagnosticBundle::new(diagnostics).with_locations(input);
+    (parsed.parsed, bundle, parser.into_budget())
 }
 
 /// Parse and return structured diagnostics with source-relative byte spans,
@@ -149,9 +212,12 @@ pub fn parse_diagnostics_with_max_depth(
     input: &str,
     max_depth: usize,
 ) -> Result<Pipeline, DiagnosticBundle> {
-    parse_spanned_with_max_depth(input, max_depth)
-        .map(|parsed| parsed.pipeline)
-        .map_err(|error| structured_error(input, error))
+    let (parsed, bundle) = parse_recovering_with_max_depth(input, max_depth);
+    if bundle.has_errors() {
+        Err(bundle)
+    } else {
+        Ok(parsed.pipeline)
+    }
 }
 
 /// Analyze an AST against explicit schema, target and policy options.
@@ -272,18 +338,20 @@ impl CompileOptions {
         }
         let raw: RawCompileOptions = serde_json::from_value(value.clone()).map_err(|error| {
             DiagnosticBundle::one(Diagnostic::error(
-                "LQL200",
+                DiagnosticCode::CompileError,
                 format!("invalid compile options: {error}"),
                 None,
             ))
         })?;
         let target = match raw.target.as_deref() {
-            Some(name) => Target::parse(name)
-                .map_err(|error| DiagnosticBundle::one(Diagnostic::error("LQL200", error, None)))?,
+            Some(name) => Target::parse(name).map_err(|error| {
+                DiagnosticBundle::one(Diagnostic::error(DiagnosticCode::CompileError, error, None))
+            })?,
             None => Target::DuckDB,
         };
-        let policy = QueryPolicy::from_value(&raw.policy)
-            .map_err(|error| DiagnosticBundle::one(Diagnostic::error("LQL200", error, None)))?;
+        let policy = QueryPolicy::from_value(&raw.policy).map_err(|error| {
+            DiagnosticBundle::one(Diagnostic::error(DiagnosticCode::CompileError, error, None))
+        })?;
         let schema = if raw.schema.is_null() {
             SchemaSource::Default
         } else {
@@ -346,7 +414,7 @@ fn resolve_schema<'a>(
                 .map_or_else(|| Span::empty(0), |statement| statement.span);
             let Some(Statement::From(source)) = pipeline.statements.first() else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL100",
+                    DiagnosticCode::MissingSource,
                     "query must start with a source",
                     Some(first_statement_span),
                 )));
@@ -365,7 +433,11 @@ fn resolve_schema<'a>(
             Schema::from_document(document, source_name)
                 .map(std::borrow::Cow::Owned)
                 .map_err(|error| {
-                    DiagnosticBundle::one(Diagnostic::error("LQL110", error, Some(source_span)))
+                    DiagnosticBundle::one(Diagnostic::error(
+                        DiagnosticCode::DisallowedSource,
+                        error,
+                        Some(source_span),
+                    ))
                 })
         }
     }
@@ -388,9 +460,49 @@ pub fn check_with_options_and_limits(
     limits: &CompileLimits,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     let effective_limits = limits.with_policy(&options.policy);
-    let (parsed, mut budget) =
-        parse_with_node_spans_and_budget(input, &effective_limits, effective_limits.budget())
-            .map_err(|error| structured_error(input, error))?;
+    let (parsed, mut parse_bundle, mut budget) = parse_recovering_with_limits_and_budget(
+        input,
+        &effective_limits,
+        effective_limits.budget(),
+    );
+    if parse_bundle.has_errors() {
+        let hit_resource_limit = parse_bundle.diagnostics.iter().any(|d| {
+            matches!(
+                d.code,
+                DiagnosticCode::InputTooLarge
+                    | DiagnosticCode::TokenLimitExceeded
+                    | DiagnosticCode::CompileTimeout
+            )
+        });
+        if !hit_resource_limit
+            && matches!(parsed.pipeline.statements.first(), Some(Statement::From(_)))
+        {
+            if let Ok(schema) = resolve_schema(
+                &parsed.pipeline,
+                &parsed.node_spans,
+                &options.schema,
+                options.target,
+            ) {
+                if let Err(analysis_bundle) = ir::analyze_with_node_spans_and_schema(
+                    &parsed.pipeline,
+                    schema.as_ref(),
+                    options.target,
+                    &options.policy,
+                    &options.language_version,
+                    options.offset,
+                    input,
+                    &parsed.token_spans,
+                    &parsed.node_spans,
+                    None,
+                    &mut budget,
+                ) {
+                    parse_bundle.diagnostics.extend(analysis_bundle.diagnostics);
+                    parse_bundle.populate_locations(input);
+                }
+            }
+        }
+        return Err(parse_bundle);
+    }
     check_parsed_with_options_and_budget(parsed, input, options, &effective_limits, &mut budget)
 }
 
@@ -403,7 +515,8 @@ pub(crate) fn check_parsed_with_options_and_budget(
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     let mut pipeline = parsed.pipeline;
     let mut node_spans = parsed.node_spans;
-    let schema = resolve_schema(&pipeline, &node_spans, &options.schema, options.target)?;
+    let schema = resolve_schema(&pipeline, &node_spans, &options.schema, options.target)
+        .map_err(|bundle| bundle.with_locations(input))?;
     let synthetic_statement_index = prepare_pipeline(
         &mut pipeline,
         &options.parameters,
@@ -413,7 +526,8 @@ pub(crate) fn check_parsed_with_options_and_budget(
         budget,
         input,
         &parsed.token_spans,
-    )?;
+    )
+    .map_err(|bundle| bundle.with_locations(input))?;
     if let Some(index) = synthetic_statement_index {
         node_spans
             .statements
@@ -462,8 +576,46 @@ pub(crate) fn compile_with_options_and_budget(
     budget: CompileBudget,
 ) -> Result<CompiledQuery, DiagnosticBundle> {
     let effective_limits = limits.with_policy(&options.policy);
-    let (parsed, mut budget) = parse_with_node_spans_and_budget(input, &effective_limits, budget)
-        .map_err(|error| structured_error(input, error))?;
+    let (parsed, mut parse_bundle, mut budget) =
+        parse_recovering_with_limits_and_budget(input, &effective_limits, budget);
+    if parse_bundle.has_errors() {
+        let hit_resource_limit = parse_bundle.diagnostics.iter().any(|d| {
+            matches!(
+                d.code,
+                DiagnosticCode::InputTooLarge
+                    | DiagnosticCode::TokenLimitExceeded
+                    | DiagnosticCode::CompileTimeout
+            )
+        });
+        if !hit_resource_limit
+            && matches!(parsed.pipeline.statements.first(), Some(Statement::From(_)))
+        {
+            if let Ok(schema) = resolve_schema(
+                &parsed.pipeline,
+                &parsed.node_spans,
+                &options.schema,
+                options.target,
+            ) {
+                if let Err(analysis_bundle) = ir::analyze_with_node_spans_and_schema(
+                    &parsed.pipeline,
+                    schema.as_ref(),
+                    options.target,
+                    &options.policy,
+                    &options.language_version,
+                    options.offset,
+                    input,
+                    &parsed.token_spans,
+                    &parsed.node_spans,
+                    None,
+                    &mut budget,
+                ) {
+                    parse_bundle.diagnostics.extend(analysis_bundle.diagnostics);
+                    parse_bundle.populate_locations(input);
+                }
+            }
+        }
+        return Err(parse_bundle);
+    }
     let typed = check_parsed_with_options_and_budget(
         parsed,
         input,
@@ -473,6 +625,7 @@ pub(crate) fn compile_with_options_and_budget(
     )?;
     let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
     compiler::render_with_budget(&optimized, options.target, &mut budget)
+        .map_err(|bundle| bundle.with_locations(input))
 }
 
 /// Parse and analyze source using structurally retained semantic spans.
@@ -697,13 +850,14 @@ pub fn render_query_with_compile_options_and_limits(
         &effective_limits,
         &mut budget,
     )?;
-    match optimization {
+    let rendered = match optimization {
         OptimizationLevel::Disabled => compiler::render_with_budget(&typed, target, &mut budget),
         OptimizationLevel::Default => {
             let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
             compiler::render_with_budget(&optimized, target, &mut budget)
         }
-    }
+    };
+    rendered.map_err(|bundle| bundle.with_locations(input))
 }
 
 pub(crate) fn check_provided_parameter_keys(
@@ -718,7 +872,7 @@ pub(crate) fn check_provided_parameter_keys(
     if let Some(max_parameters) = policy.max_parameters {
         if provided_keys > max_parameters {
             return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL122",
+                DiagnosticCode::ParameterLimitExceeded,
                 "parameter count exceeds policy limit",
                 Some(Span::empty(0)),
             )));
@@ -726,7 +880,7 @@ pub(crate) fn check_provided_parameter_keys(
     }
     if provided_keys > limits.max_parameter_references {
         return Err(DiagnosticBundle::one(Diagnostic::error(
-            "LQL122",
+            DiagnosticCode::ParameterLimitExceeded,
             format!(
                 "parameter count exceeds compile limit of {}",
                 limits.max_parameter_references
@@ -743,7 +897,7 @@ pub(crate) fn check_parameter_reference_count(
 ) -> Result<(), DiagnosticBundle> {
     if total_references > limits.max_parameter_references {
         return Err(DiagnosticBundle::one(Diagnostic::error(
-            "LQL122",
+            DiagnosticCode::ParameterLimitExceeded,
             format!(
                 "parameter reference count ({total_references}) exceeds compile limit of {}",
                 limits.max_parameter_references
@@ -879,7 +1033,7 @@ fn bind_pipeline(
                 .find(|span| input.get(span.start..span.end) == Some(unknown_parameter.as_str()))
                 .unwrap_or_else(|| Span::empty(0));
             return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL104",
+                DiagnosticCode::UnknownParameter,
                 format!("unknown parameter '${unknown}'"),
                 Some(span),
             )));
@@ -1036,7 +1190,7 @@ fn bind_expr(
                 let span = spans.next_parameter(name);
                 let Some(value) = parameters.get(name.as_str()) else {
                     return Err(DiagnosticBundle::one(Diagnostic::error(
-                        "LQL103",
+                        DiagnosticCode::MissingParameter,
                         format!("missing parameter '${name}'"),
                         Some(span),
                     )));
@@ -1106,7 +1260,7 @@ fn parameter_literal(
     };
     literal.map(Expr::Literal).ok_or_else(|| {
         DiagnosticBundle::one(Diagnostic::error(
-            "LQL103",
+            DiagnosticCode::InvalidParameterValue,
             format!("parameter '${name}' has an invalid or incompatible value"),
             Some(span),
         ))
@@ -1333,21 +1487,48 @@ pub fn known_fields() -> Vec<String> {
 }
 
 pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle {
-    let mut diagnostic = error.diagnostic();
-    let needle = match &error {
-        LqlError::UnknownField { name, .. } => Some(name.as_str()),
-        LqlError::UnknownFunction { name, .. } => Some(name.as_str()),
-        _ => None,
+    DiagnosticBundle::one(error.diagnostic()).with_locations(input)
+}
+
+fn extract_wasm_options(
+    options: &serde_json::Value,
+) -> Result<(CompileOptions, DiagnosticCodeVersion), Vec<WireDiagnostic>> {
+    if options.is_null() {
+        return Ok((CompileOptions::default(), DiagnosticCodeVersion::V1));
+    }
+    let Some(map) = options.as_object() else {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            DiagnosticCode::CompileError,
+            "invalid compile options: expected a JSON object",
+            None,
+        ))
+        .to_wire(DiagnosticCodeVersion::V1));
     };
-    if let Some(needle) = needle {
-        if let Some(start) = input.find(needle) {
-            diagnostic.primary_span = Some(Span::new(start, start + needle.len()));
+    let mut cleaned = map.clone();
+    let code_version = match cleaned.remove("diagnostic_codes") {
+        None | Some(serde_json::Value::Null) => DiagnosticCodeVersion::V1,
+        Some(serde_json::Value::String(raw)) => {
+            raw.parse::<DiagnosticCodeVersion>().map_err(|message| {
+                DiagnosticBundle::one(Diagnostic::error(
+                    DiagnosticCode::CompileError,
+                    format!("invalid compile options: {message}"),
+                    None,
+                ))
+                .to_wire(DiagnosticCodeVersion::V1)
+            })?
         }
-    }
-    if let Some(span) = diagnostic.primary_span {
-        diagnostic.primary_span = Some(span.clamp_to(input));
-    }
-    DiagnosticBundle::one(diagnostic)
+        Some(_) => {
+            return Err(DiagnosticBundle::one(Diagnostic::error(
+                DiagnosticCode::CompileError,
+                "invalid compile options: 'diagnostic_codes' must be 'v1' or 'v2'",
+                None,
+            ))
+            .to_wire(DiagnosticCodeVersion::V1));
+        }
+    };
+    let compile_options = CompileOptions::from_value(&serde_json::Value::Object(cleaned))
+        .map_err(|bundle| bundle.to_wire(code_version))?;
+    Ok((compile_options, code_version))
 }
 
 /// Target-independent adapter backing the WASM exports so input bounds,
@@ -1356,12 +1537,13 @@ pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle
 pub mod wasm_adapter {
     use crate::{
         compiler, render_query_with_options_and_limits, CompileLimits, Diagnostic,
-        DiagnosticBundle, QueryPolicy, Schema, Target,
+        DiagnosticBundle, DiagnosticCode, DiagnosticCodeVersion, QueryPolicy, Schema, Target,
     };
 
     fn format_diagnostics(bundle: &DiagnosticBundle) -> String {
-        serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| {
-            r#"[{"code":"LQL900","severity":"error","message":"failed to serialize diagnostics","primary_span":null,"labels":[]}]"#
+        let wire = bundle.to_wire(DiagnosticCodeVersion::V1);
+        serde_json::to_string(&wire).unwrap_or_else(|_| {
+            r#"[{"code":"LQL900","canonical_code":"LQL9000","legacy_code":"LQL900","severity":"error","message":"failed to serialize diagnostics","primary_span":null,"line":null,"column":null,"labels":[],"note":null,"fix":null}]"#
                 .to_string()
         })
     }
@@ -1375,7 +1557,7 @@ pub mod wasm_adapter {
             "unknown panic".to_string()
         };
         DiagnosticBundle::one(Diagnostic::error(
-            "LQL900",
+            DiagnosticCode::InternalError,
             format!("internal compiler panic: {detail}"),
             None,
         ))
@@ -1461,15 +1643,24 @@ pub mod wasm_adapter {
 
 /// Platform-neutral WASM adapter core used by the `wasm32` bindings and native
 /// cross-interface parity tests.
+///
+/// Emits `v1` (legacy 3-digit `LQLxxx`) wire diagnostic codes by default for
+/// backward compatibility, or `v2` (canonical 4-digit `LQLxxxx`) when
+/// `options.diagnostic_codes == "v2"`. Both `canonical_code` and `legacy_code`
+/// are always populated on every returned [`WireDiagnostic`].
 pub fn wasm_compile_value(
     input: &str,
     options: &serde_json::Value,
-) -> Result<CompiledQuery, Vec<Diagnostic>> {
-    wasm_adapter::run_guarded_result(std::panic::AssertUnwindSafe(|| {
-        let options = CompileOptions::from_value(options)?;
-        compile_with_options(input, &options)
-    }))
-    .map_err(|bundle| bundle.diagnostics)
+) -> Result<CompiledQuery, Vec<WireDiagnostic>> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (options, code_version) = extract_wasm_options(options)?;
+        compile_with_options(input, &options).map_err(|bundle| bundle.to_wire(code_version))
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            Err(wasm_adapter::panic_diagnostic_bundle(payload).to_wire(DiagnosticCodeVersion::V1))
+        }
+    }
 }
 
 /// Platform-neutral WASM check adapter core used by the `wasm32` bindings and
@@ -1477,12 +1668,18 @@ pub fn wasm_compile_value(
 pub fn wasm_check_value(
     input: &str,
     options: &serde_json::Value,
-) -> Result<CheckResult, Vec<Diagnostic>> {
-    wasm_adapter::run_guarded_result(std::panic::AssertUnwindSafe(|| {
-        let options = CompileOptions::from_value(options)?;
-        check_with_options(input, &options).map(|typed| CheckResult::from_typed(&typed))
-    }))
-    .map_err(|bundle| bundle.diagnostics)
+) -> Result<CheckResult, Vec<WireDiagnostic>> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (options, code_version) = extract_wasm_options(options)?;
+        check_with_options(input, &options)
+            .map(|typed| CheckResult::from_typed(&typed))
+            .map_err(|bundle| bundle.to_wire(code_version))
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            Err(wasm_adapter::panic_diagnostic_bundle(payload).to_wire(DiagnosticCodeVersion::V1))
+        }
+    }
 }
 
 // ── WASM bindings ──────────────────────────────────────────────────────────
@@ -1498,7 +1695,7 @@ pub mod wasm {
             .unwrap_or(JsValue::NULL)
     }
 
-    fn to_js_diagnostics(diagnostics: &[super::Diagnostic]) -> JsValue {
+    fn to_js_diagnostics(diagnostics: &[super::WireDiagnostic]) -> JsValue {
         to_js_value(&diagnostics)
     }
 
@@ -1508,7 +1705,7 @@ pub mod wasm {
         } else {
             serde_wasm_bindgen::from_value(options).map_err(|error| {
                 super::DiagnosticBundle::one(super::Diagnostic::error(
-                    "LQL200",
+                    super::DiagnosticCode::CompileError,
                     format!("invalid compile options: {error}"),
                     None,
                 ))
@@ -1518,7 +1715,11 @@ pub mod wasm {
 
     fn parse_target_opt(target: Option<String>) -> Result<super::Target, super::DiagnosticBundle> {
         super::Target::parse(target.as_deref().unwrap_or("duckdb")).map_err(|message| {
-            super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", message, None))
+            super::DiagnosticBundle::one(super::Diagnostic::error(
+                super::DiagnosticCode::CompileError,
+                message,
+                None,
+            ))
         })
     }
 
@@ -1531,8 +1732,9 @@ pub mod wasm {
     }
 
     fn diagnostics_error(bundle: &super::DiagnosticBundle) -> JsValue {
-        let message = serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| {
-            r#"[{"code":"LQL900","severity":"error","message":"failed to serialize diagnostics","primary_span":null,"labels":[]}]"#
+        let wire = bundle.to_wire(super::DiagnosticCodeVersion::V1);
+        let message = serde_json::to_string(&wire).unwrap_or_else(|_| {
+            r#"[{"code":"LQL900","canonical_code":"LQL9000","legacy_code":"LQL900","severity":"error","message":"failed to serialize diagnostics","primary_span":null,"line":null,"column":null,"labels":[],"note":null,"fix":null}]"#
                 .to_string()
         });
         JsValue::from_str(&message)
@@ -1541,7 +1743,7 @@ pub mod wasm {
     fn to_json_result<T: serde::Serialize>(value: &T) -> Result<String, JsValue> {
         serde_json::to_string(value).map_err(|err| {
             let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
-                "LQL900",
+                super::DiagnosticCode::InternalError,
                 format!("failed to serialize result: {err}"),
                 None,
             ));
@@ -1554,7 +1756,7 @@ pub mod wasm {
         F: FnOnce() -> Result<T, super::DiagnosticBundle> + std::panic::UnwindSafe,
     {
         super::wasm_adapter::run_guarded_result(f)
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+            .map_err(|bundle| to_js_diagnostics(&bundle.to_wire(super::DiagnosticCodeVersion::V1)))
     }
 
     fn run_json_guarded<T, F>(f: F) -> Result<String, JsValue>
@@ -1569,22 +1771,22 @@ pub mod wasm {
 
     #[wasm_bindgen]
     pub fn compile(input: &str, options: JsValue) -> Result<JsValue, JsValue> {
-        run_js_guarded(AssertUnwindSafe(|| {
-            let options_value = parse_options_value(options)?;
-            let plan = super::wasm_compile_value(input, &options_value)
-                .map_err(super::DiagnosticBundle::new)?;
-            Ok(to_js_value(&plan))
-        }))
+        let options_value = parse_options_value(options).map_err(|bundle| {
+            to_js_diagnostics(&bundle.to_wire(super::DiagnosticCodeVersion::V1))
+        })?;
+        super::wasm_compile_value(input, &options_value)
+            .map(|plan| to_js_value(&plan))
+            .map_err(|diagnostics| to_js_diagnostics(&diagnostics))
     }
 
     #[wasm_bindgen]
     pub fn check(input: &str, options: JsValue) -> Result<JsValue, JsValue> {
-        run_js_guarded(AssertUnwindSafe(|| {
-            let options_value = parse_options_value(options)?;
-            let result = super::wasm_check_value(input, &options_value)
-                .map_err(super::DiagnosticBundle::new)?;
-            Ok(to_js_value(&result))
-        }))
+        let options_value = parse_options_value(options).map_err(|bundle| {
+            to_js_diagnostics(&bundle.to_wire(super::DiagnosticCodeVersion::V1))
+        })?;
+        super::wasm_check_value(input, &options_value)
+            .map(|result| to_js_value(&result))
+            .map_err(|diagnostics| to_js_diagnostics(&diagnostics))
     }
 
     #[wasm_bindgen]
@@ -1669,13 +1871,17 @@ pub mod wasm {
                 Some(raw) if !raw.trim().is_empty() => {
                     let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
                         super::DiagnosticBundle::one(super::Diagnostic::error(
-                            "LQL200",
+                            super::DiagnosticCode::CompileError,
                             format!("invalid schema json: {err}"),
                             None,
                         ))
                     })?;
                     super::protocol::schema_for_completion(input, &doc, target).map_err(|err| {
-                        super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", err, None))
+                        super::DiagnosticBundle::one(super::Diagnostic::error(
+                            super::DiagnosticCode::CompileError,
+                            err,
+                            None,
+                        ))
                     })?
                 }
                 _ => super::Schema::default_for(target),
@@ -1696,7 +1902,7 @@ pub mod wasm {
                 Some(raw) if !raw.trim().is_empty() => {
                     serde_json::from_str(&raw).map_err(|err| {
                         super::DiagnosticBundle::one(super::Diagnostic::error(
-                            "LQL200",
+                            super::DiagnosticCode::CompileError,
                             format!("invalid parameters json: {err}"),
                             None,
                         ))
@@ -2007,6 +2213,90 @@ mod tests {
     }
 
     #[test]
+    fn multi_error_query_collects_syntax_and_semantic_diagnostics() {
+        let input = "from events\n| where unknown_a = 1\n| bogus_stage 42\n| where unknown_b = 2";
+        let bundle = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        assert_eq!(bundle.diagnostics.len(), 3);
+        assert_eq!(bundle.diagnostics[0].code, DiagnosticCode::UnexpectedToken);
+        assert_eq!(bundle.diagnostics[0].line, Some(3));
+        assert_eq!(bundle.diagnostics[1].code, DiagnosticCode::UnknownField);
+        assert_eq!(bundle.diagnostics[1].line, Some(2));
+        assert_eq!(bundle.diagnostics[2].code, DiagnosticCode::UnknownField);
+        assert_eq!(bundle.diagnostics[2].line, Some(4));
+    }
+
+    #[test]
+    fn unknown_field_and_function_highlight_exact_offending_occurrence() {
+        let field_query = "# ghost\nfrom events | where message = \"ghost\" | where ghost = 1";
+        let err = analyze_source(field_query, &AnalysisOptions::duckdb()).unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1);
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::UnknownField);
+        let span = err.diagnostics[0].primary_span.unwrap();
+        assert_eq!(span.start, field_query.rfind("ghost").unwrap());
+        assert_eq!(&field_query[span.start..span.end], "ghost");
+        assert_eq!(err.diagnostics[0].line, Some(2));
+
+        let fn_query =
+            "# magic\nfrom events | where message = \"magic\" | where magic(service) = 1";
+        let err = analyze_source(fn_query, &AnalysisOptions::duckdb()).unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1);
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::UnknownFunction);
+        let span = err.diagnostics[0].primary_span.unwrap();
+        assert_eq!(span.start, fn_query.rfind("magic").unwrap());
+        assert_eq!(&fn_query[span.start..span.end], "magic");
+        assert_eq!(err.diagnostics[0].line, Some(2));
+    }
+
+    #[test]
+    fn strict_compilation_fails_closed_on_recovery_errors() {
+        let input = "from events | bogus_stage 1 | where missing_field = 1 | take 5";
+        let render_err = render_query(input, Target::DuckDB).unwrap_err();
+        assert!(render_err.has_errors());
+        assert_eq!(render_err.diagnostics.len(), 2);
+
+        let policy_err = compile_with_policy(
+            input,
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            Schema::default_for(Target::DuckDB),
+            QueryPolicy::default(),
+        );
+        assert!(policy_err.is_err());
+    }
+
+    #[test]
+    fn rpc_and_rust_expose_consistent_enriched_diagnostic_schema() {
+        let input = "from events\n| where unknown_field = 1";
+        let rust_bundle = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
+        let rust_diag =
+            serde_json::to_value(rust_bundle.diagnostics[0].to_wire(DiagnosticCodeVersion::V1))
+                .unwrap();
+
+        let request = serde_json::json!({
+            "id": 1,
+            "protocol_version": protocol::PROTOCOL_VERSION,
+            "language_version": protocol::LANGUAGE_VERSION,
+            "method": "check",
+            "params": {
+                "query": input,
+                "target": "duckdb"
+            }
+        });
+        let req_line = format!("{request}\n");
+        let mut output = Vec::new();
+        protocol::serve_stdio(std::io::Cursor::new(req_line.as_bytes()), &mut output).unwrap();
+        let rpc_response: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let rpc_diag = &rpc_response["error"]["diagnostics"][0];
+        assert_eq!(rpc_diag, &rust_diag);
+        assert_eq!(rpc_diag["code"], "LQL102");
+        assert_eq!(rpc_diag["canonical_code"], "LQL1002");
+        assert_eq!(rpc_diag["legacy_code"], "LQL102");
+        assert_eq!(rpc_diag["line"], 2);
+        assert_eq!(rpc_diag["column"], 9);
+    }
+
+    #[test]
     fn wasm_adapters_return_structured_diagnostics_with_utf8_spans() {
         let semantic_query = "from events | summarize count() by servce";
         let semantic_start = semantic_query.find("servce").unwrap();
@@ -2060,7 +2350,7 @@ mod tests {
         let bundle = parse_diagnostics(input).unwrap_err();
         assert_eq!(bundle.diagnostics.len(), 1);
         let diag = &bundle.diagnostics[0];
-        assert_eq!(diag.code, "LQL003");
+        assert_eq!(diag.code, DiagnosticCode::UnexpectedToken);
         let span = diag.primary_span.expect("expected primary_span");
         assert_eq!(&input[span.start..span.end], "invalid_limit");
     }
@@ -2073,9 +2363,23 @@ mod tests {
                 wasm_compile_value(input, &serde_json::json!({ "target": target })).unwrap_err();
             assert_eq!(diagnostics.len(), 1);
             assert_eq!(diagnostics[0].code, "LQL102");
+            assert_eq!(diagnostics[0].canonical_code, DiagnosticCode::UnknownField);
+            assert_eq!(diagnostics[0].legacy_code, "LQL102");
             assert_eq!(diagnostics[0].severity, Severity::Error);
             let span = diagnostics[0].primary_span.expect("expected primary_span");
             assert_eq!(&input[span.start..span.end], "servce");
+
+            let v2_diagnostics = wasm_compile_value(
+                input,
+                &serde_json::json!({ "target": target, "diagnostic_codes": "v2" }),
+            )
+            .unwrap_err();
+            assert_eq!(v2_diagnostics[0].code, "LQL1002");
+            assert_eq!(
+                v2_diagnostics[0].canonical_code,
+                DiagnosticCode::UnknownField
+            );
+            assert_eq!(v2_diagnostics[0].legacy_code, "LQL102");
         }
     }
 
@@ -2087,6 +2391,10 @@ mod tests {
                 wasm_compile_value(input, &serde_json::json!({ "target": target })).unwrap_err();
             assert_eq!(diagnostics.len(), 1);
             assert_eq!(diagnostics[0].code, "LQL003");
+            assert_eq!(
+                diagnostics[0].canonical_code,
+                DiagnosticCode::UnexpectedToken
+            );
             let span = diagnostics[0].primary_span.expect("expected primary_span");
             assert_eq!(&input[span.start..span.end], "not_a_number");
         }
@@ -2210,16 +2518,15 @@ mod tests {
             render_query(missing_pipe, Target::DuckDB).unwrap_err(),
         ] {
             let diag = &bundle.diagnostics[0];
-            assert_eq!(diag.code, "LQL003");
+            assert_eq!(diag.code, DiagnosticCode::UnexpectedToken);
             assert_eq!(diag.primary_span, Some(expected_span));
             assert_eq!(diag.message, "unexpected token 'where', expected |");
             assert!(!diag.message.contains("Pipe"));
             assert!(!diag.message.contains("Where"));
             assert!(!diag.message.contains("at position"));
-            assert_eq!(
-                diag.render(missing_pipe),
-                "error[LQL003] at 2:1: unexpected token 'where', expected | (\"where\")"
-            );
+            let rendered = diag.render(missing_pipe);
+            assert!(rendered.contains("error[LQL0003]: unexpected token 'where', expected |"));
+            assert!(rendered.contains("--> 2:1"));
         }
 
         // Missing `)` before `|`: expected symbol must be `)` instead of `RParen`.
@@ -2227,7 +2534,7 @@ mod tests {
         let pipe_start = missing_rparen.rfind('|').unwrap();
         let bundle = parse_diagnostics(missing_rparen).unwrap_err();
         let diag = &bundle.diagnostics[0];
-        assert_eq!(diag.code, "LQL003");
+        assert_eq!(diag.code, DiagnosticCode::UnexpectedToken);
         assert_eq!(
             diag.primary_span,
             Some(Span::new(pipe_start, pipe_start + 1))
@@ -2235,10 +2542,9 @@ mod tests {
         assert_eq!(diag.message, "unexpected token '|', expected )");
         assert!(!diag.message.contains("RParen"));
         assert!(!diag.message.contains("Pipe"));
-        assert_eq!(
-            diag.render(missing_rparen),
-            "error[LQL003] at 2:24: unexpected token '|', expected ) (\"|\")"
-        );
+        let rendered = diag.render(missing_rparen);
+        assert!(rendered.contains("error[LQL0003]: unexpected token '|', expected )"));
+        assert!(rendered.contains("--> 2:24"));
     }
 
     #[test]
@@ -2246,12 +2552,11 @@ mod tests {
         let input = "from events # café\n| where level =";
         let bundle = parse_diagnostics(input).unwrap_err();
         let diag = &bundle.diagnostics[0];
-        assert_eq!(diag.code, "LQL002");
+        assert_eq!(diag.code, DiagnosticCode::UnexpectedEof);
         assert_eq!(diag.primary_span, Some(Span::empty(input.len())));
-        assert_eq!(
-            diag.render(input),
-            "error[LQL002] at 2:16: unexpected end of input"
-        );
+        let rendered = diag.render(input);
+        assert!(rendered.contains("error[LQL0002]: unexpected end of input"));
+        assert!(rendered.contains("--> 2:16"));
     }
 
     #[test]
@@ -2260,32 +2565,30 @@ mod tests {
         let quote_offset = unclosed_double.find('"').unwrap();
         let bundle = render_query(unclosed_double, Target::DuckDB).unwrap_err();
         let diag = &bundle.diagnostics[0];
-        assert_eq!(diag.code, "LQL002");
+        assert_eq!(diag.code, DiagnosticCode::UnterminatedString);
         assert_eq!(
             diag.primary_span,
             Some(Span::new(quote_offset, quote_offset + 1))
         );
-        assert_eq!(
-            diag.render(unclosed_double),
-            "error[LQL002] at 2:19: unclosed string literal (\"\\\"\")"
-        );
+        let rendered = diag.render(unclosed_double);
+        assert!(rendered.contains("error[LQL0005]: unclosed string literal"));
+        assert!(rendered.contains("--> 2:19"));
 
         let huge = "999999999999999999999999999999";
         let overflowing = format!("from events | where message = \"café\" and status = {huge}");
         let huge_offset = overflowing.find(huge).unwrap();
         let bundle = analyze_source(&overflowing, &AnalysisOptions::duckdb()).unwrap_err();
         let diag = &bundle.diagnostics[0];
-        assert_eq!(diag.code, "LQL001");
+        assert_eq!(diag.code, DiagnosticCode::InvalidNumber);
         assert_eq!(
             diag.primary_span,
             Some(Span::new(huge_offset, huge_offset + huge.len()))
         );
         assert!(!diag.message.contains("'0'"));
         assert!(!diag.message.contains("'.'"));
-        assert_eq!(
-            diag.render(&overflowing),
-            format!("error[LQL001] at 1:51: invalid numeric literal '{huge}' (\"{huge}\")")
-        );
+        let rendered = diag.render(&overflowing);
+        assert!(rendered.contains(&format!("error[LQL0006]: invalid numeric literal '{huge}'")));
+        assert!(rendered.contains("--> 1:51"));
     }
 
     #[test]
@@ -2407,7 +2710,8 @@ mod tests {
             CompileBudget::with_step_budget(5, check_steps),
         )
         .expect_err("carried budget must expire during optimize or SQL render");
-        assert_eq!(err.diagnostics[0].code, "LQL124");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::CompileTimeout);
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL124");
 
         // With enough steps for optimize + render, compilation succeeds.
         let compiled = compile_with_options_and_budget(

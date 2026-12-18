@@ -1425,27 +1425,27 @@
     {
       "id": "error_unknown_function",
       "category": "capability_error",
-      "description": "Unknown scalar function is rejected with LQL101 on all targets",
+      "description": "Unknown scalar function is rejected with LQL1001 on all targets",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | project pg_sleep(1)",
       "ordering": "ordered",
       "expect": {
         "kind": "compile_error",
-        "code": "LQL101"
+        "code": "LQL1001"
       }
     },
     {
       "id": "error_invalid_arity",
       "category": "capability_error",
-      "description": "Invalid built-in function arity is rejected with LQL104 on all targets",
+      "description": "Invalid built-in function arity is rejected with LQL1006 on all targets",
       "schema": "loza-v1",
       "dataset": "loza_events_v1",
       "lql": "from events | project tolower(service, \"extra\")",
       "ordering": "ordered",
       "expect": {
         "kind": "compile_error",
-        "code": "LQL104"
+        "code": "LQL1006"
       }
     },
     {
@@ -1458,7 +1458,7 @@
       "ordering": "ordered",
       "expect": {
         "kind": "compile_error",
-        "code": "LQL102"
+        "code": "LQL1002"
       }
     },
     {
@@ -1472,7 +1472,7 @@
       "ordering": "ordered",
       "expect": {
         "kind": "compile_error",
-        "code": "LQL103"
+        "code": "LQL1009"
       }
     },
     {

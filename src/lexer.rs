@@ -1,5 +1,5 @@
 use crate::ast::{Duration, DurationUnit};
-use crate::error::{LqlError, Span};
+use crate::error::{Diagnostic, DiagnosticCode, LqlError, Span};
 use crate::limits::{CompileBudget, CompileLimits};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +87,13 @@ pub enum Token {
 pub struct SpannedToken {
     pub token: Token,
     pub span: Span,
+}
+
+/// Output of error-collecting tokenization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LexResult {
+    pub tokens: Vec<SpannedToken>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl std::fmt::Display for Token {
@@ -678,6 +685,205 @@ impl<'a> Lexer<'a> {
             .collect())
     }
 
+    /// Tokenize input to the end, recording diagnostics for invalid characters,
+    /// invalid numbers, and unterminated strings instead of aborting early.
+    pub fn tokenize_recovering(&mut self) -> LexResult {
+        let mut tokens = Vec::new();
+        let mut diagnostics = Vec::new();
+        if let Err(err) = self.limits.check_query_bytes(self.input) {
+            diagnostics.push(err.diagnostic());
+            return LexResult {
+                tokens,
+                diagnostics,
+            };
+        }
+        let len = self.input.len();
+        while self.pos < len {
+            if let Err(err) = self.budget.check() {
+                diagnostics.push(err.diagnostic());
+                break;
+            }
+            self.skip_whitespace();
+            if self.pos >= len {
+                break;
+            }
+            let token_start = self.pos;
+            let token_count = tokens.len();
+            let byte = self.bytes()[self.pos];
+            if self.matches_str(LINE_COMMENT_PREFIX) {
+                let mut timed_out = false;
+                while self.pos < len && self.bytes()[self.pos] != b'\n' {
+                    self.pos += 1;
+                    if (self.pos - token_start).is_multiple_of(1024) {
+                        if let Err(err) = self.budget.check() {
+                            diagnostics.push(err.diagnostic());
+                            timed_out = true;
+                            break;
+                        }
+                    }
+                }
+                if timed_out {
+                    break;
+                }
+            } else if self.matches_str(PARAMETER_PREFIX) {
+                self.pos += PARAMETER_PREFIX.len();
+                let start = self.pos;
+                while self.pos < len {
+                    let b = self.bytes()[self.pos];
+                    if b.is_ascii_alphanumeric() || b == b'_' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if start == self.pos {
+                    let ch = self.input[token_start..].chars().next().unwrap_or('$');
+                    diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticCode::UnexpectedChar,
+                            format!("unexpected character '{ch}'"),
+                            Some(Span::new(token_start, self.pos)),
+                        )
+                        .with_note("named parameters must start with '$' followed by a name"),
+                    );
+                } else {
+                    let name = self.input[start..self.pos].to_string();
+                    tokens.push(SpannedToken {
+                        token: Token::Parameter(name),
+                        span: Span::new(token_start, self.pos),
+                    });
+                }
+            } else if byte == b'-' && Self::can_start_unary_minus(tokens.last().map(|t| &t.token)) {
+                match self.try_read_unary_min_or_overflow(token_start) {
+                    Ok(Some(neg_int)) => {
+                        tokens.push(SpannedToken {
+                            token: neg_int,
+                            span: Span::new(token_start, self.pos),
+                        });
+                    }
+                    Ok(None) => {
+                        if let Some(spec) = self.match_symbolic_operator() {
+                            self.pos += spec.symbol.len();
+                            tokens.push(SpannedToken {
+                                token: (spec.token)(),
+                                span: Span::new(token_start, self.pos),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        diagnostics.push(Diagnostic::error(
+                            err.code(),
+                            err.to_string(),
+                            err.span()
+                                .or_else(|| Some(Span::new(token_start, self.pos))),
+                        ));
+                    }
+                }
+            } else if let Some(spec) = self.match_symbolic_operator() {
+                self.pos += spec.symbol.len();
+                tokens.push(SpannedToken {
+                    token: (spec.token)(),
+                    span: Span::new(token_start, self.pos),
+                });
+            } else {
+                match byte {
+                    b'(' => {
+                        self.pos += 1;
+                        tokens.push(SpannedToken {
+                            token: Token::LParen,
+                            span: Span::new(token_start, self.pos),
+                        });
+                    }
+                    b')' => {
+                        self.pos += 1;
+                        tokens.push(SpannedToken {
+                            token: Token::RParen,
+                            span: Span::new(token_start, self.pos),
+                        });
+                    }
+                    b',' => {
+                        self.pos += 1;
+                        tokens.push(SpannedToken {
+                            token: Token::Comma,
+                            span: Span::new(token_start, self.pos),
+                        });
+                    }
+                    b'.' => {
+                        self.pos += 1;
+                        tokens.push(SpannedToken {
+                            token: Token::Dot,
+                            span: Span::new(token_start, self.pos),
+                        });
+                    }
+                    b'"' | b'\'' => match self.read_string() {
+                        Ok(value) => tokens.push(SpannedToken {
+                            token: Token::StringLit(value),
+                            span: Span::new(token_start, self.pos),
+                        }),
+                        Err(err) => {
+                            let opening_end = token_start.saturating_add(1).min(len);
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    DiagnosticCode::UnterminatedString,
+                                    err.to_string(),
+                                    Some(Span::new(token_start, opening_end)),
+                                )
+                                .with_note("string literal was not closed before end of input"),
+                            );
+                        }
+                    },
+                    _ if byte.is_ascii_digit() => match self.read_number() {
+                        Ok(token) => tokens.push(SpannedToken {
+                            token,
+                            span: Span::new(token_start, self.pos),
+                        }),
+                        Err(err) => {
+                            diagnostics.push(Diagnostic::error(
+                                err.code(),
+                                err.to_string(),
+                                err.span()
+                                    .or_else(|| Some(Span::new(token_start, self.pos))),
+                            ));
+                        }
+                    },
+                    _ if byte.is_ascii_alphabetic() || byte == b'_' => {
+                        let token = self.read_ident_or_keyword();
+                        tokens.push(SpannedToken {
+                            token,
+                            span: Span::new(token_start, self.pos),
+                        });
+                    }
+                    _ => {
+                        let ch = self.next_char().unwrap_or('\u{FFFD}');
+                        diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::UnexpectedChar,
+                            format!("unexpected character '{ch}'"),
+                            Some(Span::new(token_start, self.pos)),
+                        ));
+                    }
+                }
+            }
+            if tokens.len() != token_count && tokens.len() > self.limits.max_tokens {
+                tokens.pop();
+                diagnostics.push(
+                    LqlError::TokenLimitExceeded {
+                        max_tokens: self.limits.max_tokens,
+                    }
+                    .diagnostic(),
+                );
+                break;
+            }
+            debug_assert!(
+                self.pos > token_start,
+                "lexer must make forward progress on every iteration"
+            );
+        }
+        LexResult {
+            tokens,
+            diagnostics,
+        }
+    }
+
     /// Compatibility API returning tokens and a parallel span vector.
     pub fn tokenize_with_spans(&mut self) -> Result<(Vec<Token>, Vec<Span>), LqlError> {
         self.tokenize_internal(true)
@@ -1114,6 +1320,71 @@ mod tests {
     }
 
     #[test]
+    fn read_number_errors_report_utf8_byte_offsets_after_multibyte_chars() {
+        let overflow = "99999999999999999999999999999";
+        let input = format!("from events # café 日 💡\n| take {overflow}");
+        let expected_start = input.find(overflow).unwrap();
+        let expected_end = expected_start + overflow.len();
+
+        // Fail-fast tokenize() must report the exact UTF-8 byte span, not char index.
+        let err = Lexer::new(&input).tokenize().unwrap_err();
+        match err {
+            LqlError::InvalidNumber { span, .. } => {
+                assert_eq!(span, Span::new(expected_start, expected_end));
+                assert!(input.is_char_boundary(span.start));
+                assert_eq!(&input[span.start..span.end], overflow);
+            }
+            other => panic!("expected InvalidNumber, got {other:?}"),
+        }
+
+        // Recovering mode must report the full offending number span.
+        let lexed = Lexer::new(&input).tokenize_recovering();
+        assert_eq!(lexed.diagnostics.len(), 1);
+        let span = lexed.diagnostics[0].primary_span.unwrap();
+        assert_eq!(span, Span::new(expected_start, expected_end));
+        assert_eq!(&input[span.start..span.end], overflow);
+    }
+
+    #[test]
+    fn tokenize_recovering_collects_multiple_errors_and_continues_to_eof() {
+        let input =
+            "from events | @ where service = \"ok\" | ~ take 5 | where msg = \"unterminated";
+        let lexed = Lexer::new(input).tokenize_recovering();
+        assert_eq!(lexed.diagnostics.len(), 3);
+
+        // 1. Invalid '@'
+        let at_pos = input.find('@').unwrap();
+        assert_eq!(lexed.diagnostics[0].code, DiagnosticCode::UnexpectedChar);
+        assert_eq!(
+            lexed.diagnostics[0].primary_span,
+            Some(Span::new(at_pos, at_pos + 1))
+        );
+
+        // 2. Invalid '~'
+        let tilde_pos = input.find('~').unwrap();
+        assert_eq!(lexed.diagnostics[1].code, DiagnosticCode::UnexpectedChar);
+        assert_eq!(
+            lexed.diagnostics[1].primary_span,
+            Some(Span::new(tilde_pos, tilde_pos + 1))
+        );
+
+        // 3. Unterminated string with opening quote span
+        let quote_pos = input.rfind('"').unwrap();
+        assert_eq!(
+            lexed.diagnostics[2].code,
+            DiagnosticCode::UnterminatedString
+        );
+        assert_eq!(
+            lexed.diagnostics[2].primary_span,
+            Some(Span::new(quote_pos, quote_pos + 1))
+        );
+
+        // Valid tokens between and after errors are still produced.
+        assert!(lexed.tokens.iter().any(|t| t.token == Token::Limit));
+        assert!(lexed.tokens.iter().any(|t| t.token == Token::IntegerLit(5)));
+    }
+
+    #[test]
     fn streaming_lexer_handles_multibyte_escapes_and_error_offsets() {
         let input = "from events | where message = \"hé\\n💡\" # こんにちは\n| where @";
         let err = Lexer::new(input).tokenize_spanned().unwrap_err();
@@ -1143,7 +1414,8 @@ mod tests {
             .tokenize()
             .unwrap_err();
         assert!(matches!(err, LqlError::InputTooLarge { max_bytes: 10, .. }));
-        assert_eq!(err.code(), "LQL005");
+        assert_eq!(err.code(), DiagnosticCode::InputTooLarge);
+        assert_eq!(err.code().legacy_code(), "LQL005");
 
         let token_limits = CompileLimits {
             max_tokens: 3,
@@ -1156,7 +1428,8 @@ mod tests {
             err,
             LqlError::TokenLimitExceeded { max_tokens: 3 }
         ));
-        assert_eq!(err.code(), "LQL006");
+        assert_eq!(err.code(), DiagnosticCode::TokenLimitExceeded);
+        assert_eq!(err.code().legacy_code(), "LQL006");
 
         let budget = CompileBudget::with_step_budget(5, 2);
         let err = Lexer::with_limits_and_budget(
@@ -1167,7 +1440,8 @@ mod tests {
         .tokenize()
         .unwrap_err();
         assert!(matches!(err, LqlError::CompileTimeout { max_time_ms: 5 }));
-        assert_eq!(err.code(), "LQL124");
+        assert_eq!(err.code(), DiagnosticCode::CompileTimeout);
+        assert_eq!(err.code().legacy_code(), "LQL124");
     }
 
     #[test]
@@ -1473,7 +1747,7 @@ mod tests {
         ] {
             let err = Lexer::new(input).tokenize_spanned().unwrap_err();
             let diag = err.diagnostic();
-            assert_eq!(diag.code, "LQL002");
+            assert_eq!(diag.code, DiagnosticCode::UnterminatedString);
             assert!(
                 diag.message.contains("unclosed string"),
                 "expected unclosed string message, got: {}",
@@ -1492,7 +1766,7 @@ mod tests {
         let input = format!("from events # café\n| where status = {huge}");
         let err = Lexer::new(&input).tokenize_spanned().unwrap_err();
         let diag = err.diagnostic();
-        assert_eq!(diag.code, "LQL001");
+        assert_eq!(diag.code, DiagnosticCode::InvalidNumber);
         assert!(
             diag.message.contains("invalid numeric literal"),
             "unexpected message: {}",
@@ -1511,7 +1785,7 @@ mod tests {
         let input = "from events # café\n| where status = €";
         let err = Lexer::new(input).tokenize_spanned().unwrap_err();
         let diag = err.diagnostic();
-        assert_eq!(diag.code, "LQL001");
+        assert_eq!(diag.code, DiagnosticCode::UnexpectedChar);
         let span = diag.primary_span.expect("unexpected char must have a span");
         let expected_start = input.find('€').unwrap();
         assert_eq!(
@@ -1520,9 +1794,8 @@ mod tests {
         );
         assert_eq!(&input[span.start..span.end], "€");
         let rendered = diag.render(input);
-        assert_eq!(
-            rendered,
-            "error[LQL001] at 2:18: unexpected character '€' (\"€\")"
-        );
+        assert!(rendered.contains("error[LQL0001]: unexpected character '€'"));
+        assert!(rendered.contains("--> 2:18"));
+        assert!(rendered.contains("| where status = €"));
     }
 }

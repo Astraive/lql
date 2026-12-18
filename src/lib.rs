@@ -34,7 +34,8 @@ pub use catalog::{
 pub use compiler::{BoundValue, CompiledQuery, Target};
 pub use complete::{CompletionItem, CompletionKind, CompletionResult};
 pub use error::{
-    Diagnostic, DiagnosticBundle, DiagnosticCode, LineIndex, LqlError, Severity, Span,
+    Diagnostic, DiagnosticBundle, DiagnosticCode, DiagnosticCodeVersion, LineIndex, LqlError,
+    Severity, Span, WireDiagnostic,
 };
 pub use explain::{CapabilityDecision, ExplainPlan, ExplainStage, RedactedParameter};
 pub use format::FormatResult;
@@ -1127,14 +1128,60 @@ pub(crate) fn structured_error(input: &str, error: LqlError) -> DiagnosticBundle
     DiagnosticBundle::one(error.diagnostic()).with_locations(input)
 }
 
+fn extract_wasm_options(
+    options: &serde_json::Value,
+) -> Result<(CompileOptions, DiagnosticCodeVersion), Vec<WireDiagnostic>> {
+    if options.is_null() {
+        return Ok((CompileOptions::default(), DiagnosticCodeVersion::V1));
+    }
+    let Some(map) = options.as_object() else {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            DiagnosticCode::CompileError,
+            "invalid compile options: expected a JSON object",
+            None,
+        ))
+        .to_wire(DiagnosticCodeVersion::V1));
+    };
+    let mut cleaned = map.clone();
+    let code_version = match cleaned.remove("diagnostic_codes") {
+        None | Some(serde_json::Value::Null) => DiagnosticCodeVersion::V1,
+        Some(serde_json::Value::String(raw)) => {
+            raw.parse::<DiagnosticCodeVersion>().map_err(|message| {
+                DiagnosticBundle::one(Diagnostic::error(
+                    DiagnosticCode::CompileError,
+                    format!("invalid compile options: {message}"),
+                    None,
+                ))
+                .to_wire(DiagnosticCodeVersion::V1)
+            })?
+        }
+        Some(_) => {
+            return Err(DiagnosticBundle::one(Diagnostic::error(
+                DiagnosticCode::CompileError,
+                "invalid compile options: 'diagnostic_codes' must be 'v1' or 'v2'",
+                None,
+            ))
+            .to_wire(DiagnosticCodeVersion::V1));
+        }
+    };
+    let compile_options = CompileOptions::from_value(&serde_json::Value::Object(cleaned))
+        .map_err(|bundle| bundle.to_wire(code_version))?;
+    Ok((compile_options, code_version))
+}
+
 /// Platform-neutral WASM adapter core used by the `wasm32` bindings and native
 /// cross-interface parity tests.
+///
+/// Emits `v1` (legacy 3-digit `LQLxxx`) wire diagnostic codes by default for
+/// backward compatibility, or `v2` (canonical 4-digit `LQLxxxx`) when
+/// `options.diagnostic_codes == "v2"`. Both `canonical_code` and `legacy_code`
+/// are always populated on every returned [`WireDiagnostic`].
 pub fn wasm_compile_value(
     input: &str,
     options: &serde_json::Value,
-) -> Result<CompiledQuery, Vec<Diagnostic>> {
-    let options = CompileOptions::from_value(options).map_err(|bundle| bundle.diagnostics)?;
-    compile_with_options(input, &options).map_err(|bundle| bundle.diagnostics)
+) -> Result<CompiledQuery, Vec<WireDiagnostic>> {
+    let (options, code_version) = extract_wasm_options(options)?;
+    compile_with_options(input, &options).map_err(|bundle| bundle.to_wire(code_version))
 }
 
 /// Platform-neutral WASM check adapter core used by the `wasm32` bindings and
@@ -1142,11 +1189,11 @@ pub fn wasm_compile_value(
 pub fn wasm_check_value(
     input: &str,
     options: &serde_json::Value,
-) -> Result<CheckResult, Vec<Diagnostic>> {
-    let options = CompileOptions::from_value(options).map_err(|bundle| bundle.diagnostics)?;
+) -> Result<CheckResult, Vec<WireDiagnostic>> {
+    let (options, code_version) = extract_wasm_options(options)?;
     check_with_options(input, &options)
         .map(|typed| CheckResult::from_typed(&typed))
-        .map_err(|bundle| bundle.diagnostics)
+        .map_err(|bundle| bundle.to_wire(code_version))
 }
 
 // ── WASM bindings ──────────────────────────────────────────────────────────
@@ -1161,7 +1208,7 @@ pub mod wasm {
             .unwrap_or(JsValue::NULL)
     }
 
-    fn to_js_diagnostics(diagnostics: &[super::Diagnostic]) -> JsValue {
+    fn to_js_diagnostics(diagnostics: &[super::WireDiagnostic]) -> JsValue {
         to_js_value(&diagnostics)
     }
 
@@ -1174,7 +1221,8 @@ pub mod wasm {
                     super::DiagnosticCode::CompileError,
                     format!("invalid compile options: {error}"),
                     None,
-                );
+                )
+                .to_wire(super::DiagnosticCodeVersion::V1);
                 to_js_diagnostics(&[diagnostic])
             })
         }
@@ -1200,8 +1248,8 @@ pub mod wasm {
     }
 
     fn diagnostics_error(bundle: &super::DiagnosticBundle) -> JsValue {
-        let message =
-            serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| bundle.to_string());
+        let wire = bundle.to_wire(super::DiagnosticCodeVersion::V1);
+        let message = serde_json::to_string(&wire).unwrap_or_else(|_| bundle.to_string());
         JsValue::from_str(&message)
     }
 
@@ -1229,21 +1277,21 @@ pub mod wasm {
     pub fn compile_to_duckdb(input: &str) -> Result<String, JsValue> {
         super::compile_with_options(input, &super::CompileOptions::duckdb())
             .map(|plan| super::compiler::inline_parameters(&plan))
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+            .map_err(|bundle| to_js_diagnostics(&bundle.to_wire(super::DiagnosticCodeVersion::V1)))
     }
 
     #[wasm_bindgen]
     pub fn compile_to_clickhouse(input: &str) -> Result<String, JsValue> {
         super::compile_with_options(input, &super::CompileOptions::clickhouse())
             .map(|plan| super::compiler::inline_parameters(&plan))
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+            .map_err(|bundle| to_js_diagnostics(&bundle.to_wire(super::DiagnosticCodeVersion::V1)))
     }
 
     #[wasm_bindgen]
     pub fn compile_to_postgres(input: &str) -> Result<String, JsValue> {
         super::compile_with_options(input, &super::CompileOptions::postgres())
             .map(|plan| super::compiler::inline_parameters(&plan))
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+            .map_err(|bundle| to_js_diagnostics(&bundle.to_wire(super::DiagnosticCodeVersion::V1)))
     }
 
     #[wasm_bindgen]
@@ -1694,7 +1742,9 @@ mod tests {
     fn rpc_and_rust_expose_consistent_enriched_diagnostic_schema() {
         let input = "from events\n| where unknown_field = 1";
         let rust_bundle = analyze_source(input, &AnalysisOptions::duckdb()).unwrap_err();
-        let rust_diag = serde_json::to_value(&rust_bundle.diagnostics[0]).unwrap();
+        let rust_diag =
+            serde_json::to_value(rust_bundle.diagnostics[0].to_wire(DiagnosticCodeVersion::V1))
+                .unwrap();
 
         let request = serde_json::json!({
             "id": 1,
@@ -1712,7 +1762,9 @@ mod tests {
         let rpc_response: serde_json::Value = serde_json::from_slice(&output).unwrap();
         let rpc_diag = &rpc_response["error"]["diagnostics"][0];
         assert_eq!(rpc_diag, &rust_diag);
-        assert_eq!(rpc_diag["code"], "LQL1002");
+        assert_eq!(rpc_diag["code"], "LQL102");
+        assert_eq!(rpc_diag["canonical_code"], "LQL1002");
+        assert_eq!(rpc_diag["legacy_code"], "LQL102");
         assert_eq!(rpc_diag["line"], 2);
         assert_eq!(rpc_diag["column"], 9);
     }
@@ -1735,10 +1787,24 @@ mod tests {
             let diagnostics =
                 wasm_compile_value(input, &serde_json::json!({ "target": target })).unwrap_err();
             assert_eq!(diagnostics.len(), 1);
-            assert_eq!(diagnostics[0].code, DiagnosticCode::UnknownField);
+            assert_eq!(diagnostics[0].code, "LQL102");
+            assert_eq!(diagnostics[0].canonical_code, DiagnosticCode::UnknownField);
+            assert_eq!(diagnostics[0].legacy_code, "LQL102");
             assert_eq!(diagnostics[0].severity, Severity::Error);
             let span = diagnostics[0].primary_span.expect("expected primary_span");
             assert_eq!(&input[span.start..span.end], "servce");
+
+            let v2_diagnostics = wasm_compile_value(
+                input,
+                &serde_json::json!({ "target": target, "diagnostic_codes": "v2" }),
+            )
+            .unwrap_err();
+            assert_eq!(v2_diagnostics[0].code, "LQL1002");
+            assert_eq!(
+                v2_diagnostics[0].canonical_code,
+                DiagnosticCode::UnknownField
+            );
+            assert_eq!(v2_diagnostics[0].legacy_code, "LQL102");
         }
     }
 
@@ -1749,7 +1815,11 @@ mod tests {
             let diagnostics =
                 wasm_compile_value(input, &serde_json::json!({ "target": target })).unwrap_err();
             assert_eq!(diagnostics.len(), 1);
-            assert_eq!(diagnostics[0].code, DiagnosticCode::UnexpectedToken);
+            assert_eq!(diagnostics[0].code, "LQL003");
+            assert_eq!(
+                diagnostics[0].canonical_code,
+                DiagnosticCode::UnexpectedToken
+            );
             let span = diagnostics[0].primary_span.expect("expected primary_span");
             assert_eq!(&input[span.start..span.end], "not_a_number");
         }

@@ -42,12 +42,25 @@ mod cli {
             _ => {}
         }
         let json_output = args.iter().skip(1).any(|arg| arg == "--json");
-        let command_index = args
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, arg)| !arg.starts_with('-'))
-            .map(|(index, _)| index);
+        let code_version = resolve_diagnostic_code_version(&args[1..], json_output);
+        let mut command_index = None;
+        let mut idx = 1;
+        while idx < args.len() {
+            let arg = args[idx].as_str();
+            if arg == "--diagnostic-codes" {
+                idx += 2;
+                continue;
+            }
+            if arg.starts_with("--diagnostic-codes=") {
+                idx += 1;
+                continue;
+            }
+            if !arg.starts_with('-') {
+                command_index = Some(idx);
+                break;
+            }
+            idx += 1;
+        }
         let Some(command_index) = command_index else {
             print_usage();
             std::process::exit(1);
@@ -55,20 +68,67 @@ mod cli {
         let command = args[command_index].as_str();
         match command {
             "serve" => run_serve(&args, command_index),
-            "compile" | "compile-ch" | "check" => {
-                run_offline(command, &args[command_index + 1..], json_output)
-            }
-            "format" => run_format(&args[command_index + 1..], json_output),
+            "compile" | "compile-ch" | "check" => run_offline(
+                command,
+                &args[command_index + 1..],
+                json_output,
+                code_version,
+            ),
+            "format" => run_format(&args[command_index + 1..], json_output, code_version),
             "complete" => run_complete(&args[command_index + 1..], json_output),
-            "explain" => run_explain(&args[command_index + 1..], json_output),
+            "explain" => run_explain(&args[command_index + 1..], json_output, code_version),
             "functions" => run_functions(json_output),
-            "ast" => run_ast(&args[command_index + 1..], json_output),
+            "ast" => run_ast(&args[command_index + 1..], json_output, code_version),
             "fields" => run_fields(json_output),
             "catalog" => println!("{}", lql::language_catalog_json()),
             "query" => run_query(&args[command_index + 1..], json_output),
             "connect" | "shell" => run_shell(&args[command_index + 1..]),
             _ => emit_message_error(json_output, &format!("unknown command: {}", command)),
         }
+    }
+
+    fn resolve_diagnostic_code_version(
+        args: &[String],
+        json_output: bool,
+    ) -> lql::DiagnosticCodeVersion {
+        let mut i = 0usize;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                break;
+            }
+            if arg == "--diagnostic-codes" {
+                let Some(raw) = args.get(i + 1) else {
+                    emit_message_error(
+                        json_output,
+                        "--diagnostic-codes requires a value (v1 or v2)",
+                    );
+                };
+                return raw
+                    .parse::<lql::DiagnosticCodeVersion>()
+                    .unwrap_or_else(|err| {
+                        emit_message_error(json_output, &err);
+                    });
+            }
+            if let Some(raw) = arg.strip_prefix("--diagnostic-codes=") {
+                return raw
+                    .parse::<lql::DiagnosticCodeVersion>()
+                    .unwrap_or_else(|err| {
+                        emit_message_error(json_output, &err);
+                    });
+            }
+            i += 1;
+        }
+        if let Ok(raw) = std::env::var("LQL_DIAGNOSTIC_CODES") {
+            if !raw.trim().is_empty() {
+                return raw
+                    .parse::<lql::DiagnosticCodeVersion>()
+                    .unwrap_or_else(|err| {
+                        emit_message_error(json_output, &err);
+                    });
+            }
+        }
+        lql::DiagnosticCodeVersion::V1
     }
 
     fn run_serve(args: &[String], command_index: usize) {
@@ -107,11 +167,14 @@ mod cli {
         let mut i = 0usize;
         while i < command_args.len() {
             let arg = command_args[i].as_str();
-            if arg == "--json" || bool_flags.contains(&arg) {
+            if arg == "--json"
+                || arg.starts_with("--diagnostic-codes=")
+                || bool_flags.contains(&arg)
+            {
                 i += 1;
                 continue;
             }
-            if value_flags.contains(&arg) {
+            if arg == "--diagnostic-codes" || value_flags.contains(&arg) {
                 if i + 1 >= command_args.len() {
                     emit_message_error(json_output, &format!("{arg} requires a value"));
                 }
@@ -139,7 +202,12 @@ mod cli {
         input
     }
 
-    fn run_offline(command: &str, command_args: &[String], json_output: bool) {
+    fn run_offline(
+        command: &str,
+        command_args: &[String],
+        json_output: bool,
+        code_version: lql::DiagnosticCodeVersion,
+    ) {
         let default_target = if command == "compile-ch" {
             lql::Target::ClickHouse
         } else {
@@ -167,12 +235,12 @@ mod cli {
                     value["ok"] = json!(true);
                     emit_success(json_output, value, &plan.sql);
                 }
-                Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+                Err(bundle) => emit_diagnostics(json_output, code_version, &bundle, &input),
             },
             "check" => match lql::check_with_options(&input, &options) {
                 Ok(_) if json_output => println!("{}", json!({"ok": true, "valid": true})),
                 Ok(_) => println!("ok"),
-                Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+                Err(bundle) => emit_diagnostics(json_output, code_version, &bundle, &input),
             },
             _ => unreachable!(),
         }
@@ -201,6 +269,15 @@ mod cli {
                     index += 1;
                 }
                 "--json" => {
+                    index += 1;
+                }
+                "--diagnostic-codes" => {
+                    let _ = args.get(index + 1).ok_or_else(|| {
+                        "--diagnostic-codes requires a value (v1 or v2)".to_string()
+                    })?;
+                    index += 2;
+                }
+                flag if flag.starts_with("--diagnostic-codes=") => {
                     index += 1;
                 }
                 "--target" => {
@@ -305,7 +382,11 @@ mod cli {
         Ok((name.to_string(), value))
     }
 
-    fn run_format(command_args: &[String], json_output: bool) {
+    fn run_format(
+        command_args: &[String],
+        json_output: bool,
+        code_version: lql::DiagnosticCodeVersion,
+    ) {
         let check_mode = command_args.iter().any(|arg| arg == "--check");
         let input =
             collect_positional_query(command_args, &[], &["--check"], false, false, json_output);
@@ -348,7 +429,7 @@ mod cli {
                     );
                 }
             }
-            Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+            Err(bundle) => emit_diagnostics(json_output, code_version, &bundle, &input),
         }
     }
 
@@ -383,7 +464,11 @@ mod cli {
         }
     }
 
-    fn run_explain(command_args: &[String], json_output: bool) {
+    fn run_explain(
+        command_args: &[String],
+        json_output: bool,
+        code_version: lql::DiagnosticCodeVersion,
+    ) {
         let target = flag_value(command_args, "--target")
             .map(|value| parse_cli_target(&value, json_output))
             .unwrap_or(lql::Target::DuckDB);
@@ -396,7 +481,7 @@ mod cli {
                 value["ok"] = json!(true);
                 emit_success(json_output, value, &plan.render_text());
             }
-            Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+            Err(bundle) => emit_diagnostics(json_output, code_version, &bundle, &input),
         }
     }
 
@@ -411,7 +496,11 @@ mod cli {
         }
     }
 
-    fn run_ast(command_args: &[String], json_output: bool) {
+    fn run_ast(
+        command_args: &[String],
+        json_output: bool,
+        code_version: lql::DiagnosticCodeVersion,
+    ) {
         let input = collect_positional_query(command_args, &[], &[], true, false, json_output);
         match lql::ast(&input) {
             Ok(pipeline) => {
@@ -423,7 +512,7 @@ mod cli {
                     println!("{}", pretty);
                 }
             }
-            Err(bundle) => emit_diagnostics(json_output, &bundle, &input),
+            Err(bundle) => emit_diagnostics(json_output, code_version, &bundle, &input),
         }
     }
 
@@ -905,20 +994,29 @@ mod cli {
         std::process::exit(1);
     }
 
-    fn emit_diagnostics(json_output: bool, bundle: &lql::DiagnosticBundle, source: &str) -> ! {
+    fn emit_diagnostics(
+        json_output: bool,
+        code_version: lql::DiagnosticCodeVersion,
+        bundle: &lql::DiagnosticBundle,
+        source: &str,
+    ) -> ! {
         if json_output {
             println!(
                 "{}",
-                json!({"ok": false, "diagnostics": bundle.diagnostics})
+                json!({
+                    "ok": false,
+                    "diagnostic_code_version": code_version.as_str(),
+                    "diagnostics": bundle.to_wire(code_version)
+                })
             );
         } else {
-            eprintln!("{}", bundle.render(source));
+            eprintln!("{}", bundle.render_with_code_version(source, code_version));
         }
         std::process::exit(1);
     }
 
     fn print_usage() {
-        println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql compile-ch [--json] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql check [--json] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql format [--check] [--json] <query>\n  lql complete [--position <offset>] [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql explain [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql ast [--json] <query>\n  lql functions [--json]\n  lql fields [--json]\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio");
+        println!("Loza Query Language (LQL) compiler and live client\n\nUsage:\n  lql compile [--json] [--diagnostic-codes v1|v2] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql compile-ch [--json] [--diagnostic-codes v1|v2] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql check [--json] [--diagnostic-codes v1|v2] [--target duckdb|clickhouse|postgres] [--param name=value] [--param-string name=value] [--schema JSON|PATH] [--policy JSON|PATH] [--scope JSON|PATH] <query>\n  lql format [--check] [--json] [--diagnostic-codes v1|v2] <query>\n  lql complete [--position <offset>] [--target duckdb|clickhouse|postgres] [--json] <query>\n  lql explain [--target duckdb|clickhouse|postgres] [--json] [--diagnostic-codes v1|v2] <query>\n  lql ast [--json] [--diagnostic-codes v1|v2] <query>\n  lql functions [--json]\n  lql fields [--json]\n  lql query --dsn <loza://...> --query <source> [--database-connection NAME] [--param name=value] [--param-string name=value]\n    Use --param-string name=value to force a parameter to remain text.\n  lql connect [<dsn>] [--database-connection NAME]\n  lql shell [<dsn>] [--database-connection NAME]\n  lql serve --stdio");
     }
 
     #[cfg(test)]

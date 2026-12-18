@@ -160,11 +160,56 @@ fn invalid_json_query_returns_structured_diagnostics() {
     assert!(!output.status.success());
     let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(body["ok"], false);
+    assert_eq!(body["diagnostic_code_version"], "v1");
     assert!(body["diagnostics"][0]["message"]
         .as_str()
         .unwrap()
         .contains("unknown field"));
-    assert_eq!(body["diagnostics"][0]["code"], "LQL1002");
+    assert_eq!(body["diagnostics"][0]["code"], "LQL102");
+    assert_eq!(body["diagnostics"][0]["canonical_code"], "LQL1002");
+    assert_eq!(body["diagnostics"][0]["legacy_code"], "LQL102");
+
+    // Opt-in v2 4-digit diagnostic codes via --diagnostic-codes v2
+    let v2_output = run(&[
+        "check",
+        "--json",
+        "--diagnostic-codes",
+        "v2",
+        "from events | where missing = 1",
+    ]);
+    assert!(!v2_output.status.success());
+    let v2_body: serde_json::Value = serde_json::from_slice(&v2_output.stdout).unwrap();
+    assert_eq!(v2_body["ok"], false);
+    assert_eq!(v2_body["diagnostic_code_version"], "v2");
+    assert_eq!(v2_body["diagnostics"][0]["code"], "LQL1002");
+    assert_eq!(v2_body["diagnostics"][0]["canonical_code"], "LQL1002");
+    assert_eq!(v2_body["diagnostics"][0]["legacy_code"], "LQL102");
+
+    // Text rendering also respects v1 default and --diagnostic-codes v2
+    let text_v1 = run(&["check", "from events | where missing = 1"]);
+    assert!(!text_v1.status.success());
+    let stderr_v1 = String::from_utf8_lossy(&text_v1.stderr);
+    assert!(stderr_v1.contains("error[LQL102]:"), "{stderr_v1}");
+
+    let text_v2 = run(&[
+        "check",
+        "--diagnostic-codes=v2",
+        "from events | where missing = 1",
+    ]);
+    assert!(!text_v2.status.success());
+    let stderr_v2 = String::from_utf8_lossy(&text_v2.stderr);
+    assert!(stderr_v2.contains("error[LQL1002]:"), "{stderr_v2}");
+
+    // Opt-in via LQL_DIAGNOSTIC_CODES=v2 environment variable
+    let env_output = Command::new(env!("CARGO_BIN_EXE_lql"))
+        .env("LQL_DIAGNOSTIC_CODES", "v2")
+        .args(["check", "--json", "from events | where missing = 1"])
+        .output()
+        .expect("lql CLI should execute");
+    assert!(!env_output.status.success());
+    let env_body: serde_json::Value = serde_json::from_slice(&env_output.stdout).unwrap();
+    assert_eq!(env_body["diagnostic_code_version"], "v2");
+    assert_eq!(env_body["diagnostics"][0]["code"], "LQL1002");
 }
 
 #[test]
@@ -428,16 +473,19 @@ fn command_option_value_matching_action_flag_does_not_intercept_dispatch() {
 #[test]
 fn check_json_returns_multiple_enriched_diagnostics_with_four_digit_codes() {
     let query = "from events\n| where missing_a = 1\n| bogus_stage x\n| where missing_b = 2";
-    let output = run(&["check", "--json", query]);
+    let output = run(&["check", "--json", "--diagnostic-codes", "v2", query]);
     assert!(!output.status.success());
     let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(body["ok"], false);
+    assert_eq!(body["diagnostic_code_version"], "v2");
     let diags = body["diagnostics"].as_array().unwrap();
     assert_eq!(diags.len(), 3);
     for diag in diags {
         let obj = diag.as_object().unwrap();
         for key in [
             "code",
+            "canonical_code",
+            "legacy_code",
             "severity",
             "message",
             "primary_span",
@@ -451,6 +499,11 @@ fn check_json_returns_multiple_enriched_diagnostics_with_four_digit_codes() {
         }
         let code = diag["code"].as_str().unwrap();
         assert!(code.starts_with("LQL") && code.len() == 7, "code={code}");
+        let legacy = diag["legacy_code"].as_str().unwrap();
+        assert!(
+            legacy.starts_with("LQL") && legacy.len() == 6,
+            "legacy={legacy}"
+        );
         assert!(diag["line"].as_u64().unwrap() >= 2);
         assert!(diag["column"].as_u64().unwrap() >= 1);
     }

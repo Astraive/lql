@@ -157,6 +157,23 @@ level, and `lql::parse_diagnostics_with_max_depth` returns the limit violation
 as a structured diagnostic. All CLI, RPC, and WASM entry points use the safe
 default.
 
+## Diagnostic code compatibility & versioned rollout
+
+To keep existing CLI, JSON-RPC (`protocol_version: 1`), and WebAssembly
+consumers backward compatible while rolling out typed 4-digit `LQLxxxx`
+diagnostic codes:
+
+- **CLI**: defaults to `v1` (`LQLxxx`) codes while including `canonical_code`
+  (`LQLxxxx`) in `--json` output; pass `--diagnostic-codes v2` or set
+  `LQL_DIAGNOSTIC_CODES=v2` to emit 4-digit `code` values.
+- **JSON-RPC (`lql serve --stdio`)**: `protocol_version: 1` defaults to `v1`
+  codes (`LQLxxx` + `canonical_code`); `protocol_version: 2` (or per-request
+  `params.diagnostic_codes: "v2"`) emits `v2` codes (`LQLxxxx` + `legacy_code`).
+- **WebAssembly**: defaults to `v1` codes (`LQLxxx` + `canonical_code`); pass
+  `{ diagnostic_codes: "v2" }` in `compile` / `check` options to opt into `v2`.
+
+See `docs/semantics.md` and `docs/protocol.md` for the full `v1` ↔ `v2` mapping.
+
 ## Development
 
 ```bash

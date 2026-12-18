@@ -2667,9 +2667,17 @@ fn adversarial_queries_return_structured_diagnostics_on_two_mib_stack() {
                 .collect();
             assert_eq!(responses.len(), 4);
             assert!(responses[0]["error"].is_object());
-            assert_eq!(responses[0]["error"]["diagnostics"][0]["code"], "LQL0004");
+            assert_eq!(responses[0]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert_eq!(
+                responses[0]["error"]["diagnostics"][0]["canonical_code"],
+                "LQL0004"
+            );
             assert!(responses[1]["error"].is_object());
-            assert_eq!(responses[1]["error"]["diagnostics"][0]["code"], "LQL0004");
+            assert_eq!(responses[1]["error"]["diagnostics"][0]["code"], "LQL004");
+            assert_eq!(
+                responses[1]["error"]["diagnostics"][0]["canonical_code"],
+                "LQL0004"
+            );
             assert!(responses[2]["error"].is_object());
             assert!(responses[3]["result"]["plan"]["sql"].is_string());
             assert!(responses[3]["error"].is_null());

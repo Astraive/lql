@@ -340,7 +340,14 @@ fn unified_field_policy_and_scan_pruning_match_across_entry_points_and_targets()
             let rpc =
                 rpc_compile_with_schema(query, rpc_target, None, Some(schema_doc.clone()), None);
             assert!(!rpc_accepted(&rpc), "{target:?} {query}: {rpc}");
-            assert_eq!(rpc["error"]["diagnostics"][0]["code"], expected_code);
+            assert_eq!(
+                rpc["error"]["diagnostics"][0]["code"],
+                validated.diagnostics[0].legacy_code()
+            );
+            assert_eq!(
+                rpc["error"]["diagnostics"][0]["canonical_code"],
+                expected_code
+            );
         }
 
         // Unprojected query under schema sensitivity prunes user, user.email, and raw consistently.

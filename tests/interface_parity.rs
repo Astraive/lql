@@ -4,12 +4,13 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use lql::protocol::{serve_stdio, LANGUAGE_VERSION, PROTOCOL_VERSION};
+use lql::protocol::{serve_stdio, LANGUAGE_VERSION, PROTOCOL_VERSION, PROTOCOL_VERSION_V2};
 use lql::{
     analyze_source, check_with_options, compile_to_clickhouse, compile_to_duckdb,
     compile_to_postgres, compile_with_options, render_query, validate_query,
     validate_query_diagnostics, wasm_check_value, wasm_compile_value, AnalysisOptions,
-    CompileOptions, CompiledQuery, Diagnostic, QueryPolicy, SchemaSource, Target,
+    CompileOptions, CompiledQuery, Diagnostic, DiagnosticCodeVersion, QueryPolicy, SchemaSource,
+    Target, WireDiagnostic,
 };
 use serde_json::{json, Value};
 use std::io::Cursor;
@@ -64,20 +65,39 @@ impl<'a> ParityCase<'a> {
     }
 
     fn wasm_options_json(&self) -> Value {
-        json!({
+        self.wasm_options_json_with_version(None)
+    }
+
+    fn wasm_options_json_with_version(&self, code_version: Option<DiagnosticCodeVersion>) -> Value {
+        let mut obj = json!({
             "target": self.cli_target,
             "schema": self.schema,
             "policy": self.policy,
             "parameters": self.parameters,
             "scope": self.scope,
             "language_version": LANGUAGE_VERSION,
-        })
+        });
+        if let Some(version) = code_version {
+            obj["diagnostic_codes"] = json!(version.as_str());
+        }
+        obj
     }
 }
 
 fn run_cli_json(subcommand: &str, case: &ParityCase<'_>) -> (bool, Value) {
+    run_cli_json_with_version(subcommand, case, None)
+}
+
+fn run_cli_json_with_version(
+    subcommand: &str,
+    case: &ParityCase<'_>,
+    code_version: Option<DiagnosticCodeVersion>,
+) -> (bool, Value) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_lql"));
     cmd.arg(subcommand).arg("--json");
+    if let Some(version) = code_version {
+        cmd.arg("--diagnostic-codes").arg(version.as_str());
+    }
     if subcommand != "compile-ch" {
         cmd.arg("--target").arg(case.cli_target);
     }
@@ -109,10 +129,14 @@ fn run_cli_json(subcommand: &str, case: &ParityCase<'_>) -> (bool, Value) {
 }
 
 fn run_rpc(method: &str, case: &ParityCase<'_>) -> Value {
+    run_rpc_with_version(method, case, PROTOCOL_VERSION)
+}
+
+fn run_rpc_with_version(method: &str, case: &ParityCase<'_>, protocol_version: u32) -> Value {
     let request = json!({
         "id": 1,
         "method": method,
-        "protocol_version": PROTOCOL_VERSION,
+        "protocol_version": protocol_version,
         "language_version": LANGUAGE_VERSION,
         "params": {
             "query": case.query,
@@ -254,75 +278,93 @@ fn assert_failure_parity(case: &ParityCase<'_>, expected_code: &str) -> Vec<Diag
         case.name, rust_compile_err.diagnostics
     );
 
-    // 2. CLI compile + check
-    let (cli_compile_ok, cli_compile_body) = run_cli_json("compile", case);
-    assert!(!cli_compile_ok, "CLI compile should fail for {}", case.name);
-    assert_eq!(cli_compile_body["ok"], false);
-    let cli_compile_diags: Vec<Diagnostic> =
-        serde_json::from_value(cli_compile_body["diagnostics"].clone()).unwrap();
-    assert_eq!(
-        cli_compile_diags, rust_compile_err.diagnostics,
-        "CLI compile diagnostic drift for {}",
-        case.name
-    );
+    // 2. Verify both v1 (default compatibility) and v2 (versioned opt-in) wire parity
+    for (code_version, rpc_proto, cli_flag, wasm_flag) in [
+        (DiagnosticCodeVersion::V1, PROTOCOL_VERSION, None, None),
+        (
+            DiagnosticCodeVersion::V2,
+            PROTOCOL_VERSION_V2,
+            Some(DiagnosticCodeVersion::V2),
+            Some(DiagnosticCodeVersion::V2),
+        ),
+    ] {
+        let expected_wire = rust_compile_err.to_wire(code_version);
 
-    let (cli_check_ok, cli_check_body) = run_cli_json("check", case);
-    assert!(!cli_check_ok, "CLI check should fail for {}", case.name);
-    assert_eq!(cli_check_body["ok"], false);
-    let cli_check_diags: Vec<Diagnostic> =
-        serde_json::from_value(cli_check_body["diagnostics"].clone()).unwrap();
-    assert_eq!(
-        cli_check_diags, rust_compile_err.diagnostics,
-        "CLI check diagnostic drift for {}",
-        case.name
-    );
+        // CLI compile + check
+        let (cli_compile_ok, cli_compile_body) =
+            run_cli_json_with_version("compile", case, cli_flag);
+        assert!(!cli_compile_ok, "CLI compile should fail for {}", case.name);
+        assert_eq!(cli_compile_body["ok"], false);
+        assert_eq!(
+            cli_compile_body["diagnostic_code_version"],
+            code_version.as_str()
+        );
+        let cli_compile_diags: Vec<WireDiagnostic> =
+            serde_json::from_value(cli_compile_body["diagnostics"].clone()).unwrap();
+        assert_eq!(
+            cli_compile_diags, expected_wire,
+            "CLI compile diagnostic drift ({code_version}) for {}",
+            case.name
+        );
 
-    // 3. JSON-RPC compile + check
-    let rpc_compile = run_rpc("compile", case);
-    assert_eq!(
-        rpc_compile["error"]["code"], "compile_failed",
-        "RPC compile error code mismatch for {}: {rpc_compile}",
-        case.name
-    );
-    let rpc_compile_diags: Vec<Diagnostic> =
-        serde_json::from_value(rpc_compile["error"]["diagnostics"].clone()).unwrap();
-    assert_eq!(
-        rpc_compile_diags, rust_compile_err.diagnostics,
-        "RPC compile diagnostic drift for {}",
-        case.name
-    );
+        let (cli_check_ok, cli_check_body) = run_cli_json_with_version("check", case, cli_flag);
+        assert!(!cli_check_ok, "CLI check should fail for {}", case.name);
+        assert_eq!(cli_check_body["ok"], false);
+        let cli_check_diags: Vec<WireDiagnostic> =
+            serde_json::from_value(cli_check_body["diagnostics"].clone()).unwrap();
+        assert_eq!(
+            cli_check_diags, expected_wire,
+            "CLI check diagnostic drift ({code_version}) for {}",
+            case.name
+        );
 
-    let rpc_check = run_rpc("check", case);
-    assert_eq!(
-        rpc_check["error"]["code"], "check_failed",
-        "RPC check error code mismatch for {}: {rpc_check}",
-        case.name
-    );
-    let rpc_check_diags: Vec<Diagnostic> =
-        serde_json::from_value(rpc_check["error"]["diagnostics"].clone()).unwrap();
-    assert_eq!(
-        rpc_check_diags, rust_compile_err.diagnostics,
-        "RPC check diagnostic drift for {}",
-        case.name
-    );
+        // JSON-RPC compile + check
+        let rpc_compile = run_rpc_with_version("compile", case, rpc_proto);
+        assert_eq!(
+            rpc_compile["error"]["code"], "compile_failed",
+            "RPC compile error code mismatch for {}: {rpc_compile}",
+            case.name
+        );
+        let rpc_compile_diags: Vec<WireDiagnostic> =
+            serde_json::from_value(rpc_compile["error"]["diagnostics"].clone()).unwrap();
+        assert_eq!(
+            rpc_compile_diags, expected_wire,
+            "RPC compile diagnostic drift ({code_version}) for {}",
+            case.name
+        );
 
-    // 4. WASM adapter compile + check
-    let wasm_opts = case.wasm_options_json();
-    let wasm_compile_diags = wasm_compile_value(case.query, &wasm_opts)
-        .expect_err(&format!("WASM compile should fail for {}", case.name));
-    assert_eq!(
-        wasm_compile_diags, rust_compile_err.diagnostics,
-        "WASM compile diagnostic drift for {}",
-        case.name
-    );
+        let rpc_check = run_rpc_with_version("check", case, rpc_proto);
+        assert_eq!(
+            rpc_check["error"]["code"], "check_failed",
+            "RPC check error code mismatch for {}: {rpc_check}",
+            case.name
+        );
+        let rpc_check_diags: Vec<WireDiagnostic> =
+            serde_json::from_value(rpc_check["error"]["diagnostics"].clone()).unwrap();
+        assert_eq!(
+            rpc_check_diags, expected_wire,
+            "RPC check diagnostic drift ({code_version}) for {}",
+            case.name
+        );
 
-    let wasm_check_diags = wasm_check_value(case.query, &wasm_opts)
-        .expect_err(&format!("WASM check should fail for {}", case.name));
-    assert_eq!(
-        wasm_check_diags, rust_compile_err.diagnostics,
-        "WASM check diagnostic drift for {}",
-        case.name
-    );
+        // WASM adapter compile + check
+        let wasm_opts = case.wasm_options_json_with_version(wasm_flag);
+        let wasm_compile_diags = wasm_compile_value(case.query, &wasm_opts)
+            .expect_err(&format!("WASM compile should fail for {}", case.name));
+        assert_eq!(
+            wasm_compile_diags, expected_wire,
+            "WASM compile diagnostic drift ({code_version}) for {}",
+            case.name
+        );
+
+        let wasm_check_diags = wasm_check_value(case.query, &wasm_opts)
+            .expect_err(&format!("WASM check should fail for {}", case.name));
+        assert_eq!(
+            wasm_check_diags, expected_wire,
+            "WASM check diagnostic drift ({code_version}) for {}",
+            case.name
+        );
+    }
 
     rust_compile_err.diagnostics
 }

@@ -64,7 +64,19 @@ fn wasm_validate_valid_and_invalid_queries() {
 
     let invalid = "from events | where nonexistent_field = 1";
     let err = lql::wasm::validate(invalid).expect_err("unknown field should fail validation");
-    assert_diagnostic_js_spans_valid(invalid, err);
+    assert_diagnostic_js_spans_valid(invalid, err.clone());
+    let v1_parsed: Value = serde_wasm_bindgen::from_value(err).unwrap();
+    assert_eq!(v1_parsed[0]["code"], "LQL102");
+    assert_eq!(v1_parsed[0]["canonical_code"], "LQL1002");
+    assert_eq!(v1_parsed[0]["legacy_code"], "LQL102");
+
+    let v2_opts = serde_wasm_bindgen::to_value(&serde_json::json!({"diagnostic_codes": "v2"}))
+        .expect("serialize options");
+    let v2_err = lql::wasm::check(invalid, v2_opts).expect_err("unknown field should fail check");
+    let v2_parsed: Value = serde_wasm_bindgen::from_value(v2_err).unwrap();
+    assert_eq!(v2_parsed[0]["code"], "LQL1002");
+    assert_eq!(v2_parsed[0]["canonical_code"], "LQL1002");
+    assert_eq!(v2_parsed[0]["legacy_code"], "LQL102");
 }
 
 #[wasm_bindgen_test]

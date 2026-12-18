@@ -113,32 +113,79 @@ impl LineIndex {
     }
 }
 
+/// Wire format version for serialized diagnostic codes across CLI, JSON-RPC,
+/// and WebAssembly boundaries.
+///
+/// - [`DiagnosticCodeVersion::V1`] preserves legacy 3-digit `LQLxxx` codes in
+///   `code` for backward compatibility, while emitting the 4-digit code in
+///   `canonical_code`.
+/// - [`DiagnosticCodeVersion::V2`] emits canonical 4-digit `LQLxxxx` codes in
+///   `code`, while retaining the 3-digit code in `legacy_code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticCodeVersion {
+    /// Legacy 3-digit `LQLxxx` wire codes (`LQL001`, `LQL102`, ...).
+    #[default]
+    V1,
+    /// Canonical 4-digit `LQLxxxx` wire codes (`LQL0001`, `LQL1002`, ...).
+    V2,
+}
+
+impl DiagnosticCodeVersion {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+}
+
+impl std::fmt::Display for DiagnosticCodeVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DiagnosticCodeVersion {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "v1" | "1" | "legacy" => Ok(Self::V1),
+            "v2" | "2" | "canonical" => Ok(Self::V2),
+            _ => Err(format!(
+                "unsupported diagnostic code version '{s}'; expected 'v1' or 'v2'"
+            )),
+        }
+    }
+}
+
 /// Stable 4-digit diagnostic codes serialized as `LQLxxxx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiagnosticCode {
-    #[serde(rename = "LQL0001")]
+    #[serde(rename = "LQL0001", alias = "LQL001")]
     UnexpectedChar,
-    #[serde(rename = "LQL0002")]
+    #[serde(rename = "LQL0002", alias = "LQL002")]
     UnexpectedEof,
-    #[serde(rename = "LQL0003")]
+    #[serde(rename = "LQL0003", alias = "LQL003")]
     UnexpectedToken,
-    #[serde(rename = "LQL0004")]
+    #[serde(rename = "LQL0004", alias = "LQL004")]
     RecursionLimitExceeded,
     #[serde(rename = "LQL0005")]
     UnterminatedString,
     #[serde(rename = "LQL0006")]
     InvalidNumber,
-    #[serde(rename = "LQL1000")]
+    #[serde(rename = "LQL1000", alias = "LQL100")]
     MissingSource,
-    #[serde(rename = "LQL1001")]
+    #[serde(rename = "LQL1001", alias = "LQL101")]
     UnknownFunction,
-    #[serde(rename = "LQL1002")]
+    #[serde(rename = "LQL1002", alias = "LQL102")]
     UnknownField,
-    #[serde(rename = "LQL1003")]
+    #[serde(rename = "LQL1003", alias = "LQL103")]
     TypeMismatch,
-    #[serde(rename = "LQL1004")]
+    #[serde(rename = "LQL1004", alias = "LQL104")]
     InvalidDuration,
-    #[serde(rename = "LQL1005")]
+    #[serde(rename = "LQL1005", alias = "LQL105")]
     InvalidAggregation,
     #[serde(rename = "LQL1006")]
     InvalidArity,
@@ -152,21 +199,21 @@ pub enum DiagnosticCode {
     UnknownParameter,
     #[serde(rename = "LQL1011")]
     InvalidParameterValue,
-    #[serde(rename = "LQL1100")]
+    #[serde(rename = "LQL1100", alias = "LQL110")]
     DisallowedSource,
-    #[serde(rename = "LQL1200")]
+    #[serde(rename = "LQL1200", alias = "LQL120")]
     SensitiveField,
-    #[serde(rename = "LQL1201")]
+    #[serde(rename = "LQL1201", alias = "LQL121")]
     DisallowedField,
-    #[serde(rename = "LQL1202")]
+    #[serde(rename = "LQL1202", alias = "LQL122")]
     ParameterLimitExceeded,
-    #[serde(rename = "LQL1203")]
+    #[serde(rename = "LQL1203", alias = "LQL123")]
     WildcardDisallowed,
     #[serde(rename = "LQL1204")]
     ComplexityLimitExceeded,
-    #[serde(rename = "LQL2000")]
+    #[serde(rename = "LQL2000", alias = "LQL200")]
     CompileError,
-    #[serde(rename = "LQL2001")]
+    #[serde(rename = "LQL2001", alias = "LQL201")]
     MissingAggregateArgument,
     #[serde(rename = "LQL2002")]
     UnsupportedFunction,
@@ -210,6 +257,50 @@ impl DiagnosticCode {
             Self::InvalidBindIndex => "LQL2004",
         }
     }
+
+    /// Return the legacy v1 3-digit `LQLxxx` compatibility code corresponding to
+    /// this canonical diagnostic code.
+    pub const fn legacy_code(self) -> &'static str {
+        match self {
+            Self::UnexpectedChar => "LQL001",
+            Self::UnexpectedEof => "LQL002",
+            Self::UnexpectedToken => "LQL003",
+            Self::RecursionLimitExceeded => "LQL004",
+            Self::UnterminatedString => "LQL002",
+            Self::InvalidNumber => "LQL001",
+            Self::MissingSource => "LQL100",
+            Self::UnknownFunction => "LQL101",
+            Self::UnknownField => "LQL102",
+            Self::TypeMismatch => "LQL103",
+            Self::InvalidDuration => "LQL104",
+            Self::InvalidAggregation => "LQL105",
+            Self::InvalidArity => "LQL104",
+            Self::AmbiguousField => "LQL102",
+            Self::DuplicateOutputColumn => "LQL103",
+            Self::MissingParameter => "LQL103",
+            Self::UnknownParameter => "LQL104",
+            Self::InvalidParameterValue => "LQL103",
+            Self::DisallowedSource => "LQL110",
+            Self::SensitiveField => "LQL120",
+            Self::DisallowedField => "LQL121",
+            Self::ParameterLimitExceeded => "LQL122",
+            Self::WildcardDisallowed => "LQL123",
+            Self::ComplexityLimitExceeded => "LQL103",
+            Self::CompileError => "LQL200",
+            Self::MissingAggregateArgument => "LQL201",
+            Self::UnsupportedFunction => "LQL101",
+            Self::MissingRawSchemaExpression => "LQL200",
+            Self::InvalidBindIndex => "LQL200",
+        }
+    }
+
+    /// Return the code string formatted for the requested wire version.
+    pub const fn code_for_version(self, version: DiagnosticCodeVersion) -> &'static str {
+        match version {
+            DiagnosticCodeVersion::V1 => self.legacy_code(),
+            DiagnosticCodeVersion::V2 => self.as_str(),
+        }
+    }
 }
 
 impl AsRef<str> for DiagnosticCode {
@@ -229,32 +320,32 @@ impl FromStr for DiagnosticCode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "LQL0001" => Ok(Self::UnexpectedChar),
-            "LQL0002" => Ok(Self::UnexpectedEof),
-            "LQL0003" => Ok(Self::UnexpectedToken),
-            "LQL0004" => Ok(Self::RecursionLimitExceeded),
+            "LQL0001" | "LQL001" => Ok(Self::UnexpectedChar),
+            "LQL0002" | "LQL002" => Ok(Self::UnexpectedEof),
+            "LQL0003" | "LQL003" => Ok(Self::UnexpectedToken),
+            "LQL0004" | "LQL004" => Ok(Self::RecursionLimitExceeded),
             "LQL0005" => Ok(Self::UnterminatedString),
             "LQL0006" => Ok(Self::InvalidNumber),
-            "LQL1000" => Ok(Self::MissingSource),
-            "LQL1001" => Ok(Self::UnknownFunction),
-            "LQL1002" => Ok(Self::UnknownField),
-            "LQL1003" => Ok(Self::TypeMismatch),
-            "LQL1004" => Ok(Self::InvalidDuration),
-            "LQL1005" => Ok(Self::InvalidAggregation),
+            "LQL1000" | "LQL100" => Ok(Self::MissingSource),
+            "LQL1001" | "LQL101" => Ok(Self::UnknownFunction),
+            "LQL1002" | "LQL102" => Ok(Self::UnknownField),
+            "LQL1003" | "LQL103" => Ok(Self::TypeMismatch),
+            "LQL1004" | "LQL104" => Ok(Self::InvalidDuration),
+            "LQL1005" | "LQL105" => Ok(Self::InvalidAggregation),
             "LQL1006" => Ok(Self::InvalidArity),
             "LQL1007" => Ok(Self::AmbiguousField),
             "LQL1008" => Ok(Self::DuplicateOutputColumn),
             "LQL1009" => Ok(Self::MissingParameter),
             "LQL1010" => Ok(Self::UnknownParameter),
             "LQL1011" => Ok(Self::InvalidParameterValue),
-            "LQL1100" => Ok(Self::DisallowedSource),
-            "LQL1200" => Ok(Self::SensitiveField),
-            "LQL1201" => Ok(Self::DisallowedField),
-            "LQL1202" => Ok(Self::ParameterLimitExceeded),
-            "LQL1203" => Ok(Self::WildcardDisallowed),
+            "LQL1100" | "LQL110" => Ok(Self::DisallowedSource),
+            "LQL1200" | "LQL120" => Ok(Self::SensitiveField),
+            "LQL1201" | "LQL121" => Ok(Self::DisallowedField),
+            "LQL1202" | "LQL122" => Ok(Self::ParameterLimitExceeded),
+            "LQL1203" | "LQL123" => Ok(Self::WildcardDisallowed),
             "LQL1204" => Ok(Self::ComplexityLimitExceeded),
-            "LQL2000" => Ok(Self::CompileError),
-            "LQL2001" => Ok(Self::MissingAggregateArgument),
+            "LQL2000" | "LQL200" => Ok(Self::CompileError),
+            "LQL2001" | "LQL201" => Ok(Self::MissingAggregateArgument),
             "LQL2002" => Ok(Self::UnsupportedFunction),
             "LQL2003" => Ok(Self::MissingRawSchemaExpression),
             "LQL2004" => Ok(Self::InvalidBindIndex),
@@ -315,7 +406,70 @@ pub struct Diagnostic {
     pub fix: Option<String>,
 }
 
+/// Versioned wire representation of a [`Diagnostic`] emitted by CLI, JSON-RPC,
+/// and WebAssembly boundaries.
+///
+/// `code` reflects the negotiated [`DiagnosticCodeVersion`] (`LQLxxx` for `v1`,
+/// `LQLxxxx` for `v2`), while `canonical_code` and `legacy_code` always expose
+/// both representations for incremental migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDiagnostic {
+    pub code: String,
+    pub canonical_code: DiagnosticCode,
+    pub legacy_code: String,
+    pub severity: Severity,
+    pub message: String,
+    pub primary_span: Option<Span>,
+    #[serde(default)]
+    pub line: Option<usize>,
+    #[serde(default)]
+    pub column: Option<usize>,
+    #[serde(default)]
+    pub labels: Vec<DiagnosticLabel>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub fix: Option<String>,
+}
+
+impl WireDiagnostic {
+    /// Convert back to the canonical Rust [`Diagnostic`] preserving `canonical_code`.
+    pub fn into_diagnostic(self) -> Diagnostic {
+        Diagnostic {
+            code: self.canonical_code,
+            severity: self.severity,
+            message: self.message,
+            primary_span: self.primary_span,
+            line: self.line,
+            column: self.column,
+            labels: self.labels,
+            note: self.note,
+            fix: self.fix,
+        }
+    }
+}
+
 impl Diagnostic {
+    pub fn legacy_code(&self) -> &'static str {
+        self.code.legacy_code()
+    }
+
+    pub fn to_wire(&self, version: DiagnosticCodeVersion) -> WireDiagnostic {
+        WireDiagnostic {
+            code: self.code.code_for_version(version).to_string(),
+            canonical_code: self.code,
+            legacy_code: self.code.legacy_code().to_string(),
+            severity: self.severity,
+            message: self.message.clone(),
+            primary_span: self.primary_span,
+            line: self.line,
+            column: self.column,
+            labels: self.labels.clone(),
+            note: self.note.clone(),
+            fix: self.fix.clone(),
+        }
+    }
+
     pub fn error(code: DiagnosticCode, message: impl Into<String>, span: Option<Span>) -> Self {
         Self {
             code,
@@ -376,8 +530,17 @@ impl Diagnostic {
     }
 
     pub fn render(&self, source: &str) -> String {
+        self.render_with_code_version(source, DiagnosticCodeVersion::V2)
+    }
+
+    pub fn render_with_code_version(&self, source: &str, version: DiagnosticCodeVersion) -> String {
         let index = LineIndex::new(source);
-        let mut out = format!("{}[{}]: {}", self.severity, self.code, self.message);
+        let mut out = format!(
+            "{}[{}]: {}",
+            self.severity,
+            self.code.code_for_version(version),
+            self.message
+        );
 
         let primary = self.primary_span.map(|s| s.clamp_to(source));
         let location = primary
@@ -498,10 +661,19 @@ impl DiagnosticBundle {
         self.populate_locations(source);
         self
     }
-    pub fn render(&self, source: &str) -> String {
+    pub fn to_wire(&self, version: DiagnosticCodeVersion) -> Vec<WireDiagnostic> {
         self.diagnostics
             .iter()
-            .map(|d| d.render(source))
+            .map(|d| d.to_wire(version))
+            .collect()
+    }
+    pub fn render(&self, source: &str) -> String {
+        self.render_with_code_version(source, DiagnosticCodeVersion::V2)
+    }
+    pub fn render_with_code_version(&self, source: &str, version: DiagnosticCodeVersion) -> String {
+        self.diagnostics
+            .iter()
+            .map(|d| d.render_with_code_version(source, version))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -869,5 +1041,51 @@ mod tests {
             span: Span::new(12, 17),
         };
         assert_eq!(err.span(), Some(Span::new(12, 17)));
+    }
+
+    #[test]
+    fn diagnostic_code_version_and_wire_compatibility_round_trip() {
+        let source = "from events | where missing = 1";
+        let start = source.find("missing").unwrap();
+        let diag = Diagnostic::error(
+            DiagnosticCode::UnknownField,
+            "unknown field 'missing'",
+            Some(Span::new(start, start + "missing".len())),
+        )
+        .with_location(&LineIndex::new(source));
+
+        let v1 = diag.to_wire(DiagnosticCodeVersion::V1);
+        assert_eq!(v1.code, "LQL102");
+        assert_eq!(v1.canonical_code, DiagnosticCode::UnknownField);
+        assert_eq!(v1.legacy_code, "LQL102");
+        assert_eq!(v1.clone().into_diagnostic(), diag);
+
+        let v2 = diag.to_wire(DiagnosticCodeVersion::V2);
+        assert_eq!(v2.code, "LQL1002");
+        assert_eq!(v2.canonical_code, DiagnosticCode::UnknownField);
+        assert_eq!(v2.legacy_code, "LQL102");
+        assert_eq!(v2.clone().into_diagnostic(), diag);
+
+        // Deserializing both legacy 3-digit and canonical 4-digit codes works.
+        assert_eq!(
+            serde_json::from_str::<DiagnosticCode>("\"LQL102\"").unwrap(),
+            DiagnosticCode::UnknownField
+        );
+        assert_eq!(
+            serde_json::from_str::<DiagnosticCode>("\"LQL1002\"").unwrap(),
+            DiagnosticCode::UnknownField
+        );
+        assert_eq!(
+            "LQL004".parse::<DiagnosticCode>().unwrap(),
+            DiagnosticCode::RecursionLimitExceeded
+        );
+
+        // Rendering respects requested code version.
+        assert!(diag
+            .render_with_code_version(source, DiagnosticCodeVersion::V1)
+            .contains("error[LQL102]:"));
+        assert!(diag
+            .render_with_code_version(source, DiagnosticCodeVersion::V2)
+            .contains("error[LQL1002]:"));
     }
 }

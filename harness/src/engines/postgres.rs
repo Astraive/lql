@@ -445,7 +445,7 @@ impl Engine for PostgresEngine {
                  CREATE TEMPORARY TABLE loza_events (
                      event_id TEXT NOT NULL,
                      timestamp TIMESTAMP NOT NULL,
-                     ts BIGINT NOT NULL,
+                     ts TIMESTAMP NOT NULL,
                      service TEXT NOT NULL,
                      event_name TEXT NOT NULL,
                      level TEXT,
@@ -482,9 +482,10 @@ impl Engine for PostgresEngine {
             line.clear();
             csv_escape(&ev.event_id, &mut line);
             line.push(',');
-            line.push_str(&ev.timestamp.format("%Y-%m-%d %H:%M:%S%.3f").to_string());
+            let ts_formatted = ev.timestamp.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            line.push_str(&ts_formatted);
             line.push(',');
-            line.push_str(&ev.timestamp.timestamp_millis().to_string());
+            line.push_str(&ts_formatted);
             line.push(',');
             csv_escape(&ev.service, &mut line);
             line.push(',');

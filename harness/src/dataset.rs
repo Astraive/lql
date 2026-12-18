@@ -246,6 +246,50 @@ pub fn generate_wide_events(count: usize, seed: u64) -> Vec<WideEvent> {
         raw_obj.insert("schema_version".into(), json!("1.0"));
         raw_obj.insert("event_version".into(), json!("1.0"));
         raw_obj.insert("kind".into(), json!("event"));
+        raw_obj.insert("event_id".into(), json!(event_id));
+        raw_obj.insert("timestamp".into(), json!(ts_str));
+        raw_obj.insert("service".into(), json!(service));
+        raw_obj.insert("event".into(), json!(event_name));
+        if let Some(ref lvl) = level {
+            raw_obj.insert("level".into(), json!(lvl));
+        }
+        if let Some(ref out) = outcome {
+            raw_obj.insert("outcome".into(), json!(out));
+        }
+        if let Some(dur) = duration_ms {
+            raw_obj.insert("duration_ms".into(), json!(dur));
+        }
+        if let Some(code) = status_code {
+            raw_obj.insert("status_code".into(), json!(code));
+        }
+        if let Some(ref m) = http_method {
+            raw_obj.insert("method".into(), json!(m));
+        }
+        if let Some(ref p) = http_path {
+            raw_obj.insert("path".into(), json!(p));
+        }
+        if let Some(ref rid) = request_id {
+            raw_obj.insert("request_id".into(), json!(rid));
+        }
+        if let Some(ref tid) = trace_id {
+            raw_obj.insert("trace_id".into(), json!(tid));
+        }
+        if let Some(ref sid) = span_id {
+            raw_obj.insert("span_id".into(), json!(sid));
+        }
+        if let Some(ref iid) = incident_id {
+            raw_obj.insert("incident_id".into(), json!(iid));
+        }
+        let mut http_obj = serde_json::Map::new();
+        if let Some(ref h) = host {
+            http_obj.insert("host".into(), json!(h));
+        }
+        if let Some(hs) = http_status {
+            http_obj.insert("status_code".into(), json!(hs));
+        }
+        if !http_obj.is_empty() {
+            raw_obj.insert("http".into(), Value::Object(http_obj));
+        }
         raw_obj.insert("collector".into(), json!(collector));
         raw_obj.insert("environment".into(), json!(environment));
         raw_obj.insert("version".into(), json!(format!("1.{}.0", i % 10)));
@@ -278,13 +322,12 @@ pub fn generate_wide_events(count: usize, seed: u64) -> Vec<WideEvent> {
                 "plan": user_plan,
             }),
         );
-        raw_obj.insert(
-            "deployment".into(),
-            json!({
-                "environment": environment,
-                "region": region.as_deref().unwrap_or("unknown"),
-            }),
-        );
+        let mut deployment_obj = serde_json::Map::new();
+        deployment_obj.insert("environment".into(), json!(environment));
+        if let Some(ref r) = region {
+            deployment_obj.insert("region".into(), json!(r));
+        }
+        raw_obj.insert("deployment".into(), Value::Object(deployment_obj));
         raw_obj.insert(
             "sdk".into(),
             json!({

@@ -2178,13 +2178,34 @@ fn scan_retains_all_columns_for_wildcard_and_non_narrowing_queries() {
 fn loza_schema_with_private_fields(target: Target, private_fields: &[&str]) -> Schema {
     let mut document: serde_json::Value =
         serde_json::from_str(include_str!("../schemas/loza-v1.json")).expect("bundled schema");
+    let is_raw_loza_events = matches!(target, Target::ClickHouse | Target::PostgreSQL);
+    if is_raw_loza_events {
+        document["sources"]["events"]["physical"] = serde_json::json!("loza_events");
+    }
     let fields = document["sources"]["events"]["fields"]
         .as_array_mut()
         .expect("events fields");
     for field in fields {
-        if let Some(name) = field.get("name").and_then(serde_json::Value::as_str) {
-            if private_fields.contains(&name) {
+        if let Some(name) = field
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        {
+            if private_fields.contains(&name.as_str()) {
                 field["sensitivity"] = serde_json::json!("private");
+            }
+            if is_raw_loza_events {
+                if name == "timestamp" {
+                    field["physical"] = serde_json::json!({
+                        "column": "ts",
+                        "storage": "projection"
+                    });
+                } else {
+                    field["physical"] = serde_json::json!({
+                        "column": "raw",
+                        "storage": "raw"
+                    });
+                }
             }
         }
     }
@@ -2323,8 +2344,12 @@ fn unprojected_queries_with_allowed_fields_render_explicit_select_across_all_tar
 
         let expected_scan = match target {
             Target::DuckDB => r#"SELECT "events"."level" AS "level" FROM "events""#,
-            Target::PostgreSQL => r#"SELECT "loza_events"."level" AS "level" FROM "loza_events""#,
-            Target::ClickHouse => "SELECT `loza_events`.`level` AS `level` FROM `loza_events`",
+            Target::PostgreSQL => {
+                r#"SELECT ("loza_events"."raw"::jsonb ->> 'level') AS "level" FROM "loza_events""#
+            }
+            Target::ClickHouse => {
+                "SELECT JSONExtract(`loza_events`.`raw`, 'level', 'Nullable(String)') AS `level` FROM `loza_events`"
+            }
         };
         assert!(
             plan.sql.contains(expected_scan),
@@ -2811,13 +2836,13 @@ fn canonical_loza_v1_scan_and_extend_then_where_omit_synthetic_ts() {
 
         let clickhouse = compile_to_clickhouse(query).unwrap();
         assert!(
-            !clickhouse.contains("`ts`"),
+            !clickhouse.contains("AS `ts`") && !clickhouse.contains("q.`ts`"),
             "ClickHouse ({query}): {clickhouse}"
         );
 
         let postgres = compile_to_postgres(query).unwrap();
         assert!(
-            !postgres.contains("\"ts\""),
+            !postgres.contains("AS \"ts\"") && !postgres.contains("q.\"ts\""),
             "PostgreSQL ({query}): {postgres}"
         );
     }
@@ -2919,6 +2944,70 @@ fn custom_schema_with_declared_ts_compiles_cleanly() {
     .unwrap();
     assert!(sql.contains("\"ts\""), "{sql}");
     assert!(!sql.contains("\"raw\""), "{sql}");
+}
+
+#[test]
+fn clickhouse_and_postgres_compile_against_raw_loza_events_with_nested_paths() {
+    let query = r#"from events | where service = "api" and error.code = "E500" | project service, error.code, timestamp | take 5"#;
+
+    let ch = render_query(query, Target::ClickHouse).unwrap();
+    assert!(ch.sql.contains("FROM `loza_events`"), "{}", ch.sql);
+    assert!(
+        ch.sql
+            .contains("JSONExtract(`loza_events`.`raw`, 'error', 'code', 'Nullable(String)')"),
+        "{}",
+        ch.sql
+    );
+    assert!(
+        ch.sql.contains("`loza_events`.`ts` AS `timestamp`"),
+        "{}",
+        ch.sql
+    );
+    for missing_col in [
+        "`loza_events`.`service`",
+        "`loza_events`.`level`",
+        "`loza_events`.`event_id`",
+        "`loza_events`.`http_status`",
+        "`loza_events`.`duration_ms`",
+    ] {
+        assert!(
+            !ch.sql.contains(missing_col),
+            "ClickHouse SQL must not reference missing column {missing_col}: {}",
+            ch.sql
+        );
+    }
+
+    let pg = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(pg.sql.contains("FROM \"loza_events\""), "{}", pg.sql);
+    assert!(
+        pg.sql
+            .contains("(\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'code')"),
+        "{}",
+        pg.sql
+    );
+    assert!(
+        pg.sql.contains("\"loza_events\".\"ts\" AS \"timestamp\""),
+        "{}",
+        pg.sql
+    );
+    for missing_col in [
+        "\"loza_events\".\"service\"",
+        "\"loza_events\".\"level\"",
+        "\"loza_events\".\"event_id\"",
+        "\"loza_events\".\"http_status\"",
+        "\"loza_events\".\"duration_ms\"",
+    ] {
+        assert!(
+            !pg.sql.contains(missing_col),
+            "PostgreSQL SQL must not reference missing column {missing_col}: {}",
+            pg.sql
+        );
+    }
+
+    // DuckDB keeps its existing `events` table and projection columns.
+    let duck = render_query(query, Target::DuckDB).unwrap();
+    assert!(duck.sql.contains("FROM \"events\""), "{}", duck.sql);
+    assert!(duck.sql.contains("\"events\".\"service\""), "{}", duck.sql);
 }
 
 #[test]

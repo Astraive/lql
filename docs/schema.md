@@ -59,7 +59,8 @@ How each logical field maps to SQL depends on `physical.storage` and the target 
 | Storage Mode | DuckDB | ClickHouse | PostgreSQL |
 | --- | --- | --- | --- |
 | `projection` | `"<column>"` | `` `<column>` `` | `"<column>"` |
-| `raw` | `json_extract_string("<raw>", '$.<field>')` | ``JSONExtractString(`<raw>`, '<field>')`` | `("<raw>"::jsonb ->> '<field>')` |
+| `raw` (single segment) | `json_extract_string("<raw>", '$.<field>')` | ``JSONExtractString(`<raw>`, '<field>')`` | `("<raw>"::jsonb ->> '<field>')` |
+| `raw` (dotted path) | `json_extract_string("<raw>", '$.<a.b>')` | ``JSONExtractString(`<raw>`, '<a>', '<b>')`` | `("<raw>"::jsonb #>> ARRAY['<a>', '<b>'])` |
 
 Identifier quoting and string literal escaping are centralized in `src/escape.rs`:
 - DuckDB and PostgreSQL quote identifiers with double quotes (`"..."`) and escape single quotes by doubling (`''`).
@@ -70,10 +71,10 @@ Identifier quoting and string literal escaping are centralized in `src/escape.rs
 Every public entry point (`render_query`, CLI, WASM, and JSON-RPC when `params.schema` is omitted/null) defaults to `Schema::default_for(target)` -> `Schema::loza_v1(target)`, loaded from `schemas/loza-v1.json`.
 
 - **Logical source:** `events`
-- **Physical table:**
-  - DuckDB: `events`
-  - PostgreSQL: `events`
-  - ClickHouse: `loza_events`
+- **Physical table & storage:**
+  - DuckDB: `events` (projection columns from `schemas/loza-v1.json`)
+  - PostgreSQL: `loza_events` (`timestamp` -> `ts` projection column; all other logical fields -> `raw` JSON extraction)
+  - ClickHouse: `loza_events` (`timestamp` -> `ts` projection column; all other logical fields -> `raw` JSON extraction)
 - **Implicit system columns:** `ts` (`timestamp`, nullable) and `raw` (`json`, nullable) are added to the scan relation if not already declared in `fields`.
 - **Schema regeneration:** `schemas/loza-v1.json` is generated from LOZA's canonical `event.schema.json` using `scripts/generate_loza_schema.py`.
 

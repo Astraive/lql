@@ -294,11 +294,25 @@ impl Drop for RelationNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypedAggregation {
     pub function: AggFunction,
+    #[serde(
+        alias = "arg",
+        default,
+        deserialize_with = "crate::ast::deserialize_agg_args"
+    )]
     pub args: Vec<TypedExpr>,
     pub alias: String,
     pub field_type: ValueType,
     pub nullable: bool,
     pub span: Span,
+}
+
+impl TypedAggregation {
+    /// Returns the first typed aggregate argument, preserving a migration
+    /// accessor for callers previously reading the single-argument `arg` field.
+    #[inline]
+    pub fn arg(&self) -> Option<&TypedExpr> {
+        self.args.first()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2680,9 +2694,16 @@ fn validate_and_type_aggregate(
     fn_span: Span,
 ) -> Result<(AggFunction, ValueType, bool), DiagnosticBundle> {
     if let AggFunction::Unknown(name) = func {
+        let message = if name.eq_ignore_ascii_case("dcountif") {
+            format!(
+                "unknown aggregate function '{name}' (the unapproved 'dcountif' alias was removed; use 'dcount(expr)' or filter with 'where' before 'summarize dcount(expr)')"
+            )
+        } else {
+            format!("unknown aggregate function '{name}'")
+        };
         return Err(DiagnosticBundle::one(Diagnostic::error(
             "LQL101",
-            format!("unknown aggregate function '{name}'"),
+            message,
             Some(fn_span),
         )));
     }

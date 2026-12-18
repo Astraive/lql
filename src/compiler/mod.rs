@@ -2027,8 +2027,8 @@ mod tests {
             "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
         );
         assert!(
-            ch_sql.contains("GROUP BY JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
-            "expected unaliased GROUP BY expression in ClickHouse SQL: {ch_sql}"
+            ch_sql.contains("GROUP BY `attrs.http.host`"),
+            "expected aliased GROUP BY reference in ClickHouse SQL: {ch_sql}"
         );
 
         // PostgreSQL

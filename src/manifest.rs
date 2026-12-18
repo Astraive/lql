@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(error_type.field_type, "string");
         assert!(error_type.nullable);
         assert!(!error_type.structured);
-        assert_eq!(error_type.physical.storage, "projection");
+        assert_eq!(error_type.physical.storage, "raw");
 
         let error_message = manifest
             .canonical_fields

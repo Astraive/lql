@@ -197,7 +197,7 @@ Parses an LQL query and returns its serializable `Pipeline` AST via `lql::ast`.
 
 ## 4. WASM Exports
 
-When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), with `compile`, `check`, `compile_to_*`, `validate`, and `known_fields` serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`):
+When built for `wasm32-unknown-unknown` (e.g., via `wasm-pack build . --target web --release`), `src/lib.rs` exports `#[wasm_bindgen]` functions intended for browser editor feedback (never server authorization or trust), with `compile`, `check`, `compile_to_*`, `validate`, and `known_fields` serialized via `serde-wasm-bindgen` (`Serializer::json_compatible()`). All exported entry points enforce `CompileLimits` (including deterministic step-budget timeouts for `max_time_ms` on `wasm32`) and wrap execution in the shared `wasm_adapter::run_guarded_result` (`std::panic::catch_unwind` -> `LQL900`) boundary (note: under Rust's default `wasm32-unknown-unknown` `panic = "abort"`, an actual Rust panic traps in WebAssembly; `LQL900` recovery applies whenever compiled with unwind support):
 
 | Export | Signature | Success Return | Error Return (`JsValue`) |
 | --- | --- | --- | --- |

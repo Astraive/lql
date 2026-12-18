@@ -1287,29 +1287,45 @@ pub mod wasm_adapter {
         })
     }
 
+    pub fn panic_diagnostic_bundle(payload: Box<dyn std::any::Any + Send>) -> DiagnosticBundle {
+        let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_string()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            "unknown panic".to_string()
+        };
+        DiagnosticBundle::one(Diagnostic::error(
+            "LQL900",
+            format!("internal compiler panic: {detail}"),
+            None,
+        ))
+    }
+
+    /// Execute a fallible compiler operation inside a `std::panic::catch_unwind`
+    /// boundary, converting any caught unwind panic into a structured `LQL900`
+    /// [`DiagnosticBundle`].
+    ///
+    /// Note: on `wasm32-unknown-unknown` with Rust's default `panic = "abort"`,
+    /// an actual Rust panic traps in WebAssembly rather than unwinding; this
+    /// boundary provides structured `LQL900` recovery whenever the binary is
+    /// compiled with unwind support (including native targets and
+    /// `panic = "unwind"` WebAssembly builds).
+    pub fn run_guarded_result<T, F>(f: F) -> Result<T, DiagnosticBundle>
+    where
+        F: FnOnce() -> Result<T, DiagnosticBundle> + std::panic::UnwindSafe,
+    {
+        match std::panic::catch_unwind(f) {
+            Ok(result) => result,
+            Err(payload) => Err(panic_diagnostic_bundle(payload)),
+        }
+    }
+
     pub fn run_guarded<F>(f: F) -> Result<String, String>
     where
         F: FnOnce() -> Result<String, DiagnosticBundle> + std::panic::UnwindSafe,
     {
-        match std::panic::catch_unwind(f) {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(bundle)) => Err(format_diagnostics(&bundle)),
-            Err(payload) => {
-                let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
-                    (*msg).to_string()
-                } else if let Some(msg) = payload.downcast_ref::<String>() {
-                    msg.clone()
-                } else {
-                    "unknown panic".to_string()
-                };
-                let bundle = DiagnosticBundle::one(Diagnostic::error(
-                    "LQL900",
-                    format!("internal compiler panic: {detail}"),
-                    None,
-                ));
-                Err(format_diagnostics(&bundle))
-            }
-        }
+        run_guarded_result(f).map_err(|bundle| format_diagnostics(&bundle))
     }
 
     fn compile_for_target(
@@ -1370,8 +1386,11 @@ pub fn wasm_compile_value(
     input: &str,
     options: &serde_json::Value,
 ) -> Result<CompiledQuery, Vec<Diagnostic>> {
-    let options = CompileOptions::from_value(options).map_err(|bundle| bundle.diagnostics)?;
-    compile_with_options(input, &options).map_err(|bundle| bundle.diagnostics)
+    wasm_adapter::run_guarded_result(std::panic::AssertUnwindSafe(|| {
+        let options = CompileOptions::from_value(options)?;
+        compile_with_options(input, &options)
+    }))
+    .map_err(|bundle| bundle.diagnostics)
 }
 
 /// Platform-neutral WASM check adapter core used by the `wasm32` bindings and
@@ -1380,16 +1399,18 @@ pub fn wasm_check_value(
     input: &str,
     options: &serde_json::Value,
 ) -> Result<CheckResult, Vec<Diagnostic>> {
-    let options = CompileOptions::from_value(options).map_err(|bundle| bundle.diagnostics)?;
-    check_with_options(input, &options)
-        .map(|typed| CheckResult::from_typed(&typed))
-        .map_err(|bundle| bundle.diagnostics)
+    wasm_adapter::run_guarded_result(std::panic::AssertUnwindSafe(|| {
+        let options = CompileOptions::from_value(options)?;
+        check_with_options(input, &options).map(|typed| CheckResult::from_typed(&typed))
+    }))
+    .map_err(|bundle| bundle.diagnostics)
 }
 
 // ── WASM bindings ──────────────────────────────────────────────────────────
 #[cfg(target_arch = "wasm32")]
 pub mod wasm {
     use serde::Serialize;
+    use std::panic::AssertUnwindSafe;
     use wasm_bindgen::prelude::*;
 
     fn to_js_value<T: Serialize>(value: &T) -> JsValue {
@@ -1402,26 +1423,23 @@ pub mod wasm {
         to_js_value(&diagnostics)
     }
 
-    fn parse_options_value(options: JsValue) -> Result<serde_json::Value, JsValue> {
+    fn parse_options_value(options: JsValue) -> Result<serde_json::Value, super::DiagnosticBundle> {
         if options.is_undefined() || options.is_null() {
             Ok(serde_json::Value::Null)
         } else {
             serde_wasm_bindgen::from_value(options).map_err(|error| {
-                let diagnostic = super::Diagnostic::error(
+                super::DiagnosticBundle::one(super::Diagnostic::error(
                     "LQL200",
                     format!("invalid compile options: {error}"),
                     None,
-                );
-                to_js_diagnostics(&[diagnostic])
+                ))
             })
         }
     }
 
-    fn parse_target_opt(target: Option<String>) -> Result<super::Target, JsValue> {
+    fn parse_target_opt(target: Option<String>) -> Result<super::Target, super::DiagnosticBundle> {
         super::Target::parse(target.as_deref().unwrap_or("duckdb")).map_err(|message| {
-            let diag =
-                super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", message, None));
-            diagnostics_error(&diag)
+            super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", message, None))
         })
     }
 
@@ -1434,50 +1452,84 @@ pub mod wasm {
     }
 
     fn diagnostics_error(bundle: &super::DiagnosticBundle) -> JsValue {
-        let message =
-            serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| bundle.to_string());
+        let message = serde_json::to_string(&bundle.diagnostics).unwrap_or_else(|_| {
+            r#"[{"code":"LQL900","severity":"error","message":"failed to serialize diagnostics","primary_span":null,"labels":[]}]"#
+                .to_string()
+        });
         JsValue::from_str(&message)
     }
 
     fn to_json_result<T: serde::Serialize>(value: &T) -> Result<String, JsValue> {
-        serde_json::to_string(value).map_err(|err| JsValue::from_str(&err.to_string()))
+        serde_json::to_string(value).map_err(|err| {
+            let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
+                "LQL900",
+                format!("failed to serialize result: {err}"),
+                None,
+            ));
+            diagnostics_error(&diag)
+        })
+    }
+
+    fn run_js_guarded<T, F>(f: F) -> Result<T, JsValue>
+    where
+        F: FnOnce() -> Result<T, super::DiagnosticBundle> + std::panic::UnwindSafe,
+    {
+        super::wasm_adapter::run_guarded_result(f)
+            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+    }
+
+    fn run_json_guarded<T, F>(f: F) -> Result<String, JsValue>
+    where
+        T: Serialize,
+        F: FnOnce() -> Result<T, super::DiagnosticBundle> + std::panic::UnwindSafe,
+    {
+        let value = super::wasm_adapter::run_guarded_result(f)
+            .map_err(|bundle| diagnostics_error(&bundle))?;
+        to_json_result(&value)
     }
 
     #[wasm_bindgen]
     pub fn compile(input: &str, options: JsValue) -> Result<JsValue, JsValue> {
-        let options_value = parse_options_value(options)?;
-        super::wasm_compile_value(input, &options_value)
-            .map(|plan| to_js_value(&plan))
-            .map_err(|diagnostics| to_js_diagnostics(&diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let options_value = parse_options_value(options)?;
+            let plan = super::wasm_compile_value(input, &options_value)
+                .map_err(super::DiagnosticBundle::new)?;
+            Ok(to_js_value(&plan))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn check(input: &str, options: JsValue) -> Result<JsValue, JsValue> {
-        let options_value = parse_options_value(options)?;
-        super::wasm_check_value(input, &options_value)
-            .map(|result| to_js_value(&result))
-            .map_err(|diagnostics| to_js_diagnostics(&diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let options_value = parse_options_value(options)?;
+            let result = super::wasm_check_value(input, &options_value)
+                .map_err(super::DiagnosticBundle::new)?;
+            Ok(to_js_value(&result))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn compile_to_duckdb(input: &str) -> Result<String, JsValue> {
-        super::compile_with_options(input, &super::CompileOptions::duckdb())
-            .map(|plan| super::compiler::inline_parameters(&plan))
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let plan = super::compile_with_options(input, &super::CompileOptions::duckdb())?;
+            Ok(super::compiler::inline_parameters(&plan))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn compile_to_clickhouse(input: &str) -> Result<String, JsValue> {
-        super::compile_with_options(input, &super::CompileOptions::clickhouse())
-            .map(|plan| super::compiler::inline_parameters(&plan))
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let plan = super::compile_with_options(input, &super::CompileOptions::clickhouse())?;
+            Ok(super::compiler::inline_parameters(&plan))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn compile_to_postgres(input: &str) -> Result<String, JsValue> {
-        super::compile_with_options(input, &super::CompileOptions::postgres())
-            .map(|plan| super::compiler::inline_parameters(&plan))
-            .map_err(|bundle| to_js_diagnostics(&bundle.diagnostics))
+        run_js_guarded(AssertUnwindSafe(|| {
+            let plan = super::compile_with_options(input, &super::CompileOptions::postgres())?;
+            Ok(super::compiler::inline_parameters(&plan))
+        }))
     }
 
     #[wasm_bindgen]
@@ -1487,18 +1539,20 @@ pub mod wasm {
 
     #[wasm_bindgen]
     pub fn known_fields() -> JsValue {
-        to_js_value(&super::known_fields())
+        match std::panic::catch_unwind(super::known_fields) {
+            Ok(fields) => to_js_value(&fields),
+            Err(_) => to_js_value(&Vec::<String>::new()),
+        }
     }
 
     #[wasm_bindgen]
     pub fn language_catalog() -> String {
-        super::language_catalog_json()
+        std::panic::catch_unwind(super::language_catalog_json).unwrap_or_else(|_| "{}".to_string())
     }
 
     #[wasm_bindgen]
     pub fn parse(input: &str) -> Result<String, JsValue> {
-        let pipeline = super::ast(input).map_err(|bundle| diagnostics_error(&bundle))?;
-        to_json_result(&pipeline)
+        run_json_guarded(AssertUnwindSafe(|| super::ast(input)))
     }
 
     #[wasm_bindgen]
@@ -1508,16 +1562,15 @@ pub mod wasm {
 
     #[wasm_bindgen]
     pub fn analyze(input: &str, target: Option<String>) -> Result<String, JsValue> {
-        let target = parse_target_opt(target)?;
-        let typed = super::analyze_source(input, &analysis_options(target))
-            .map_err(|bundle| diagnostics_error(&bundle))?;
-        to_json_result(&typed)
+        run_json_guarded(AssertUnwindSafe(|| {
+            let target = parse_target_opt(target)?;
+            super::analyze_source(input, &analysis_options(target))
+        }))
     }
 
     #[wasm_bindgen]
     pub fn format(input: &str) -> Result<String, JsValue> {
-        let formatted = super::format(input).map_err(|bundle| diagnostics_error(&bundle))?;
-        to_json_result(&formatted)
+        run_json_guarded(AssertUnwindSafe(|| super::format(input)))
     }
 
     #[wasm_bindgen]
@@ -1527,27 +1580,25 @@ pub mod wasm {
         target: Option<String>,
         schema_json: Option<String>,
     ) -> Result<String, JsValue> {
-        let target = parse_target_opt(target)?;
-        let schema = match schema_json {
-            Some(raw) if !raw.trim().is_empty() => {
-                let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
-                    let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
-                        "LQL200",
-                        format!("invalid schema json: {err}"),
-                        None,
-                    ));
-                    diagnostics_error(&diag)
-                })?;
-                super::protocol::schema_for_completion(input, &doc, target).map_err(|err| {
-                    let diag =
-                        super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", err, None));
-                    diagnostics_error(&diag)
-                })?
-            }
-            _ => super::Schema::default_for(target),
-        };
-        let result = super::complete(input, position, target, &schema);
-        to_json_result(&result)
+        run_json_guarded(AssertUnwindSafe(|| {
+            let target = parse_target_opt(target)?;
+            let schema = match schema_json {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+                        super::DiagnosticBundle::one(super::Diagnostic::error(
+                            "LQL200",
+                            format!("invalid schema json: {err}"),
+                            None,
+                        ))
+                    })?;
+                    super::protocol::schema_for_completion(input, &doc, target).map_err(|err| {
+                        super::DiagnosticBundle::one(super::Diagnostic::error("LQL200", err, None))
+                    })?
+                }
+                _ => super::Schema::default_for(target),
+            };
+            Ok(super::complete(input, position, target, &schema))
+        }))
     }
 
     #[wasm_bindgen]
@@ -1556,26 +1607,30 @@ pub mod wasm {
         target: Option<String>,
         parameters_json: Option<String>,
     ) -> Result<String, JsValue> {
-        let target = parse_target_opt(target)?;
-        let parameters = match parameters_json {
-            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(|err| {
-                let diag = super::DiagnosticBundle::one(super::Diagnostic::error(
-                    "LQL200",
-                    format!("invalid parameters json: {err}"),
-                    None,
-                ));
-                diagnostics_error(&diag)
-            })?,
-            _ => serde_json::Value::Null,
-        };
-        let plan = super::explain_with_parameters(input, &analysis_options(target), &parameters)
-            .map_err(|bundle| diagnostics_error(&bundle))?;
-        to_json_result(&plan)
+        run_json_guarded(AssertUnwindSafe(|| {
+            let target = parse_target_opt(target)?;
+            let parameters = match parameters_json {
+                Some(raw) if !raw.trim().is_empty() => {
+                    serde_json::from_str(&raw).map_err(|err| {
+                        super::DiagnosticBundle::one(super::Diagnostic::error(
+                            "LQL200",
+                            format!("invalid parameters json: {err}"),
+                            None,
+                        ))
+                    })?
+                }
+                _ => serde_json::Value::Null,
+            };
+            super::explain_with_parameters(input, &analysis_options(target), &parameters)
+        }))
     }
 
     #[wasm_bindgen]
     pub fn functions() -> String {
-        serde_json::to_string(&super::functions()).unwrap_or_else(|_| "[]".to_string())
+        match std::panic::catch_unwind(super::functions) {
+            Ok(fns) => serde_json::to_string(&fns).unwrap_or_else(|_| "[]".to_string()),
+            Err(_) => "[]".to_string(),
+        }
     }
 }
 

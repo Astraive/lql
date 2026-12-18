@@ -1238,7 +1238,7 @@ mod tests {
         let complexity_diags = complexity_err
             .diagnostics
             .expect("diagnostics must be present");
-        assert_eq!(complexity_diags[0].code, "LQL103");
+        assert_eq!(complexity_diags[0].code, "LQL125");
         assert!(
             complexity_diags[0]
                 .message

@@ -472,7 +472,8 @@ pub(crate) fn compile_with_options_and_budget(
         &mut budget,
     )?;
     let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
-    compiler::render_with_budget(&optimized, options.target, &mut budget)
+    let render_limits = compiler::RenderLimits::from_policy(&options.policy);
+    compiler::render_with_limits_and_budget(&optimized, options.target, render_limits, &mut budget)
 }
 
 /// Parse and analyze source using structurally retained semantic spans.
@@ -697,11 +698,14 @@ pub fn render_query_with_compile_options_and_limits(
         &effective_limits,
         &mut budget,
     )?;
+    let render_limits = compiler::RenderLimits::from_policy(&options.policy);
     match optimization {
-        OptimizationLevel::Disabled => compiler::render_with_budget(&typed, target, &mut budget),
+        OptimizationLevel::Disabled => {
+            compiler::render_with_limits_and_budget(&typed, target, render_limits, &mut budget)
+        }
         OptimizationLevel::Default => {
             let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
-            compiler::render_with_budget(&optimized, target, &mut budget)
+            compiler::render_with_limits_and_budget(&optimized, target, render_limits, &mut budget)
         }
     }
 }

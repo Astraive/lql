@@ -1157,6 +1157,7 @@ fn isempty_and_between_evaluate_operands_once() {
     let empty = render_query(r#"from events | project isempty("x")"#, Target::DuckDB).unwrap();
     assert_eq!(empty.sql.matches('?').count(), 1, "{}", empty.sql);
     assert_eq!(empty.parameters.len(), 1);
+    assert_eq!(empty.parameters[0].value, serde_json::json!("x"));
     assert!(
         empty.sql.contains("(COALESCE(?, '') = '')"),
         "{}",
@@ -1187,6 +1188,7 @@ fn isempty_and_between_evaluate_operands_once() {
             serde_json::json!(10)
         ]
     );
+    assert!(between.sql.contains("(? BETWEEN ? AND ?)"));
 }
 
 #[test]

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[test]
 fn query_uses_scoped_route_and_bearer_precedence() {
@@ -399,6 +400,27 @@ fn live_query_fixtures_execute_against_live_collector() {
         ..Default::default()
     })
     .expect("valid live collector client configuration");
+
+    // Ingest returns 202 Accepted while DuckDB's async writer loop batches and flushes rows
+    // (default flush_interval: 100ms). Poll briefly until evt-1 is visible before running cases.
+    let visibility_deadline = Instant::now() + Duration::from_secs(5);
+    let mut visible = false;
+    while Instant::now() < visibility_deadline {
+        let mut check_params = HashMap::new();
+        check_params.insert("id".to_string(), QueryValue::new("string", "evt-1"));
+        let result = client
+            .query("from events | where event_id = $id", check_params, 10)
+            .expect("visibility poll query must succeed against live collector");
+        if result.row_count >= 1 {
+            visible = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        visible,
+        "seeded fixture event 'evt-1' did not become queryable within 5s"
+    );
 
     let mut executed_http_cases = 0usize;
     for case in cases {

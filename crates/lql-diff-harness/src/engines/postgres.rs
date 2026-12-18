@@ -279,6 +279,20 @@ fn bound_to_pg_param(param: &BoundValue, expected_ty: Option<&Type>) -> Box<dyn 
                 }
                 return Box::new(param.value.to_string());
             }
+            Type::TIMESTAMP => {
+                if let Some(s) = param.value.as_str() {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+                        return Box::new(dt.naive_utc());
+                    }
+                }
+            }
+            Type::TIMESTAMPTZ => {
+                if let Some(s) = param.value.as_str() {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+                        return Box::new(dt.with_timezone(&Utc));
+                    }
+                }
+            }
             _ => {}
         }
     }

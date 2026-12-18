@@ -143,6 +143,69 @@ class LogicalTypeTests(unittest.TestCase):
                 ):
                     generate_loza_schema.generate(root, defaults)
 
+    def test_bundled_error_paths_stay_raw_without_ignoring_bad_mappings(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event = root / "schemas" / "json" / "event.schema.json"
+            event.parent.mkdir(parents=True)
+            event.write_text(
+                json.dumps(
+                    {
+                        "properties": {
+                            "service": {"type": "string"},
+                            "parent_span_id": {"type": "string"},
+                            "error": {
+                                "type": "object",
+                                "properties": {
+                                    "stack": {"type": "string"},
+                                    "type": {"type": "string"},
+                                },
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            defaults = root / "defaults.yaml"
+            projection_layout = (
+                "duckdb:\n  raw_column: payload\n  schema:\n"
+                "    service: service\n"
+                "    error_stack: error.stack\n    error_type: error.type\n"
+            )
+            defaults.write_text(projection_layout, encoding="utf-8")
+            schema = generate_loza_schema.generate(root, defaults)
+            fields = {
+                field["name"]: field for field in schema["sources"]["events"]["fields"]
+            }
+            for path in ("error.stack", "error.type", "parent_span_id"):
+                with self.subTest(path=path):
+                    self.assertEqual(
+                        fields[path]["physical"],
+                        {"column": "payload", "source": "events", "storage": "raw"},
+                    )
+                    self.assertEqual(fields[path]["field_type"], "string")
+                    self.assertTrue(fields[path]["nullable"])
+            self.assertEqual(
+                fields["service"]["physical"],
+                {"column": "service", "source": "events", "storage": "projection"},
+            )
+
+            defaults.write_text(
+                projection_layout + "    duplicate_stack: error.stack\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "error_stack.*duplicate_stack.*error.stack"):
+                generate_loza_schema.generate(root, defaults)
+
+            defaults.write_text(
+                projection_layout.replace("error_stack: error.stack", "error_stack: error.unknown"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "error_stack.*canonical event field"):
+                generate_loza_schema.generate(root, defaults)
+
     def test_duckdb_must_be_a_mapping(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "defaults.yaml"

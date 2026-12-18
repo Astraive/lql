@@ -21,6 +21,11 @@ TYPE_MAP = {
 }
 
 
+# The bundled schema must also query existing collectors without these newer
+# columns. Both layouts retain the values in the raw JSON payload by default.
+RAW_COMPATIBILITY_PATHS = {"error.stack", "error.type"}
+
+
 def _logical_type(schema: dict[str, Any]) -> str:
     types = schema.get("type")
     if isinstance(types, list):
@@ -155,7 +160,9 @@ def generate(loza_spec: Path, defaults_path: Path) -> dict[str, Any]:
         }
 
     for field in fields:
-        mapping = projections.get(field["name"])
+        # Validate all installed mappings above, even those not used here.
+        path = field["name"]
+        mapping = None if path in RAW_COMPATIBILITY_PATHS else projections.get(path)
         field["physical"] = {
             "source": physical["table"],
             "column": mapping["column"] if mapping else physical["raw"],

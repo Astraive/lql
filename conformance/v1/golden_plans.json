@@ -3617,6 +3617,128 @@
         "language_version": "0.1"
       }
     },
+    "loza_v1_raw_error_fields": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`error.stack` AS `error.stack`, q.`error.type` AS `error.type` FROM (SELECT * FROM (SELECT JSONExtract(`loza_events`.`raw`, 'error', 'stack', 'Nullable(String)') AS `error.stack`, JSONExtract(`loza_events`.`raw`, 'error', 'type', 'Nullable(String)') AS `error.type`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE q.`event_id` IN ({p0:String}, {p1:String}, {p2:String})) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-06"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "error.stack",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "error.type",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"error.stack\" AS \"error.stack\", q.\"error.type\" AS \"error.type\" FROM (SELECT * FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.stack') END AS \"error.stack\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.type') END AS \"error.type\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE q.\"event_id\" IN (?, ?, ?)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-06"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "error.stack",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "error.type",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"error.stack\" AS \"error.stack\", q.\"error.type\" AS \"error.type\" FROM (SELECT * FROM (SELECT (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'stack') AS \"error.stack\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'type') AS \"error.type\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($1, $2, $3)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-06"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "error.stack",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "error.type",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
     "loza_v1_raw_null_message": {
       "clickhouse": {
         "status": "compiled",

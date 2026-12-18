@@ -187,6 +187,8 @@ jobs:
           fi
       - name: Lint differential harness
         run: cargo clippy -p lql-diff-harness --all-targets -- -D warnings
+      - name: Test differential harness
+        run: cargo test -p lql-diff-harness
       - name: Run 3-engine live differential conformance harness
         env:
           PG_URL: postgres://lql:lql@127.0.0.1:5432/lql
@@ -205,9 +207,9 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
-    uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@269995989ea97083a298f4e13e530126e8097f5a # main
+    uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@b31e23514ed625b8cbbbc8375bce3b0c47a186b4 # main
     with:
-      loza_ref: 269995989ea97083a298f4e13e530126e8097f5a
+      loza_ref: b31e23514ed625b8cbbbc8375bce3b0c47a186b4
       lql_ref: ${{ github.sha }}
       lozana_ref: 776248acd0ca6840778bd3018568f31fe0112f31
       build_lql_from_source: true

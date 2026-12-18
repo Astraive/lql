@@ -35,7 +35,9 @@ pub struct CompileLimits {
     pub max_parameter_references: usize,
     /// Maximum expression nesting depth in the parser.
     pub max_expression_depth: usize,
-    /// Maximum byte length of a rendered diagnostic source snippet before truncation.
+    /// Maximum byte length of a rendered diagnostic source snippet before truncation
+    /// when rendering diagnostics via [`crate::Diagnostic::render_with_limits`] or
+    /// [`crate::DiagnosticBundle::render_with_limits`] (and CLI text diagnostic output).
     pub max_diagnostic_snippet_bytes: usize,
     /// Optional cooperative compilation time limit in milliseconds.
     pub max_time_ms: Option<u64>,
@@ -186,5 +188,36 @@ impl CompileBudget {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_policy_tightens_timeout_and_parameter_cap() {
+        let base = CompileLimits {
+            max_parameter_references: 50,
+            max_time_ms: Some(100),
+            ..CompileLimits::default()
+        };
+        let stricter = QueryPolicy {
+            max_parameters: Some(10),
+            max_time_ms: Some(25),
+            ..QueryPolicy::default()
+        };
+        let merged = base.with_policy(&stricter);
+        assert_eq!(merged.max_parameter_references, 10);
+        assert_eq!(merged.max_time_ms, Some(25));
+
+        let looser = QueryPolicy {
+            max_parameters: Some(500),
+            max_time_ms: Some(500),
+            ..QueryPolicy::default()
+        };
+        let merged = base.with_policy(&looser);
+        assert_eq!(merged.max_parameter_references, 50);
+        assert_eq!(merged.max_time_ms, Some(100));
     }
 }

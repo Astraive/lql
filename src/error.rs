@@ -87,6 +87,15 @@ impl Diagnostic {
         self.render_with_max_snippet(source, DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES)
     }
 
+    /// Render this diagnostic using the snippet length cap from [`crate::limits::CompileLimits`].
+    pub fn render_with_limits(
+        &self,
+        source: &str,
+        limits: &crate::limits::CompileLimits,
+    ) -> String {
+        self.render_with_max_snippet(source, limits.max_diagnostic_snippet_bytes)
+    }
+
     pub fn render_with_max_snippet(&self, source: &str, max_snippet_bytes: usize) -> String {
         let Some(span) = self.primary_span.map(|s| s.clamp_to(source)) else {
             return format!("{}[{}]: {}", self.severity, self.code, self.message);
@@ -141,6 +150,16 @@ impl DiagnosticBundle {
     }
     pub fn render(&self, source: &str) -> String {
         self.render_with_max_snippet(source, DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES)
+    }
+
+    /// Render all diagnostics in this bundle using the snippet length cap from
+    /// [`crate::limits::CompileLimits`].
+    pub fn render_with_limits(
+        &self,
+        source: &str,
+        limits: &crate::limits::CompileLimits,
+    ) -> String {
+        self.render_with_max_snippet(source, limits.max_diagnostic_snippet_bytes)
     }
 
     pub fn render_with_max_snippet(&self, source: &str, max_snippet_bytes: usize) -> String {
@@ -404,6 +423,17 @@ mod tests {
         let rendered = diag.render(short);
         assert!(rendered.contains("\"events\""));
         assert!(!rendered.contains("..."));
+
+        // CompileLimits::max_diagnostic_snippet_bytes governs render_with_limits.
+        let tight_limits = crate::limits::CompileLimits {
+            max_diagnostic_snippet_bytes: 3,
+            ..crate::limits::CompileLimits::default()
+        };
+        let rendered_diag = diag.render_with_limits(short, &tight_limits);
+        assert!(rendered_diag.contains("\"eve...\""));
+        let bundle = DiagnosticBundle::one(diag);
+        let rendered_bundle = bundle.render_with_limits(short, &tight_limits);
+        assert_eq!(rendered_bundle, rendered_diag);
     }
 
     #[test]

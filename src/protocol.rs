@@ -488,6 +488,7 @@ fn explain_rpc(id: Value, params: Value) -> RpcResponse {
         &params.query,
         &options,
         &params.parameters,
+        &effective_limits,
         &mut budget,
     ) {
         Ok(plan) => success(id, json!({ "plan": plan })),

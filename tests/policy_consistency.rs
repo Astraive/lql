@@ -543,3 +543,51 @@ fn canonical_schema_supports_nested_unions_parent_span_id_dropped_state_and_time
         );
     }
 }
+
+#[test]
+fn compile_limits_contract_enforces_provided_key_cap_reference_cap_and_snippet_option() {
+    let tight_limits = lql::CompileLimits {
+        max_parameter_references: 1,
+        max_diagnostic_snippet_bytes: 8,
+        ..lql::CompileLimits::default()
+    };
+
+    // 1. Provided-key cap via CompileLimits.max_parameter_references on compile and check.
+    let two_keys = json!({
+        "a": {"type": "string", "value": "x"},
+        "b": {"type": "string", "value": "y"},
+    });
+    let mut options = lql::CompileOptions::duckdb();
+    options.parameters = two_keys.clone();
+    let err = lql::compile_with_options_and_limits("from events", &options, &tight_limits)
+        .expect_err("provided keys above max_parameter_references must fail compile");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+    let err = lql::check_with_options_and_limits("from events", &options, &tight_limits)
+        .expect_err("provided keys above max_parameter_references must fail check");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+
+    // 2. Repeated $param reference cap via CompileLimits.max_parameter_references.
+    let one_key = json!({"a": {"type": "string", "value": "x"}});
+    options.parameters = one_key;
+    let err = lql::compile_with_options_and_limits(
+        "from events | where service = $a or level = $a",
+        &options,
+        &tight_limits,
+    )
+    .expect_err("repeated references above max_parameter_references must fail compile");
+    assert_eq!(err.diagnostics[0].code, "LQL122");
+
+    // 3. Diagnostic snippet option governs DiagnosticBundle::render_with_limits.
+    let bad_query = "from events | where unknown_very_long_column_name = \"x\"";
+    let err = lql::compile_with_options_and_limits(
+        bad_query,
+        &lql::CompileOptions::duckdb(),
+        &tight_limits,
+    )
+    .expect_err("unknown field should return structured diagnostic bundle");
+    let rendered = err.render_with_limits(bad_query, &tight_limits);
+    assert!(
+        rendered.contains("\"unknown_...\""),
+        "expected snippet truncated to 8 bytes: {rendered}"
+    );
+}

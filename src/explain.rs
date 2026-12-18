@@ -170,7 +170,14 @@ pub(crate) fn explain_query_with_parameters_and_budget(
     let (parsed, mut budget) =
         crate::parse_with_node_spans_and_budget(input, &effective_limits, budget)
             .map_err(|error| crate::structured_error(input, error))?;
-    explain_parsed_with_parameters_and_budget(&parsed, input, options, parameters, &mut budget)
+    explain_parsed_with_parameters_and_budget(
+        &parsed,
+        input,
+        options,
+        parameters,
+        &effective_limits,
+        &mut budget,
+    )
 }
 
 pub(crate) fn explain_parsed_with_parameters_and_budget(
@@ -178,8 +185,16 @@ pub(crate) fn explain_parsed_with_parameters_and_budget(
     input: &str,
     options: &AnalysisOptions,
     parameters: &Value,
+    limits: &CompileLimits,
     budget: &mut CompileBudget,
 ) -> Result<ExplainPlan, DiagnosticBundle> {
+    crate::check_provided_parameter_keys(parameters, &options.policy, limits)?;
+    let mut used = std::collections::HashSet::new();
+    let mut total_references = 0usize;
+    for statement in &parsed.pipeline.statements {
+        crate::collect_statement_parameters(statement, &mut used, &mut total_references, budget)?;
+    }
+    crate::check_parameter_reference_count(total_references, &options.policy, limits)?;
     let param_types = extract_declared_parameter_types(parameters, budget)?;
     let typed = crate::ir::analyze_with_node_spans_and_budget(
         &parsed.pipeline,
@@ -863,5 +878,47 @@ mod tests {
         )
         .expect("sufficient budget should succeed");
         assert_eq!(plan.stages.len(), 5);
+    }
+
+    #[test]
+    fn explain_enforces_parameter_key_and_reference_limits() {
+        // Legacy provided-key cap via policy.max_parameters
+        let mut policy_options = AnalysisOptions::duckdb();
+        policy_options.policy.max_parameters = Some(1);
+        let two_keys = serde_json::json!({
+            "a": { "type": "string" },
+            "b": { "type": "string" }
+        });
+        let err = explain_query_with_parameters("from events", &policy_options, &two_keys)
+            .expect_err("provided keys above policy.max_parameters must fail explain");
+        assert_eq!(err.diagnostics[0].code, "LQL122");
+        assert!(err
+            .to_string()
+            .contains("parameter count exceeds policy limit"));
+
+        // CompileLimits.max_parameter_references on provided keys
+        let tight_limits = CompileLimits {
+            max_parameter_references: 1,
+            ..CompileLimits::default()
+        };
+        let err = explain_query_with_parameters_and_limits(
+            "from events",
+            &AnalysisOptions::duckdb(),
+            &two_keys,
+            &tight_limits,
+        )
+        .expect_err("provided keys above CompileLimits.max_parameter_references must fail explain");
+        assert_eq!(err.diagnostics[0].code, "LQL122");
+
+        // CompileLimits.max_parameter_references on repeated $param references
+        let one_key = serde_json::json!({ "a": { "type": "string" } });
+        let err = explain_query_with_parameters_and_limits(
+            "from events | where service = $a or level = $a",
+            &AnalysisOptions::duckdb(),
+            &one_key,
+            &tight_limits,
+        )
+        .expect_err("repeated $param references above max_parameter_references must fail explain");
+        assert_eq!(err.diagnostics[0].code, "LQL122");
     }
 }

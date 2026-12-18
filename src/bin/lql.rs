@@ -981,7 +981,10 @@ mod cli {
             .map(serde_json::from_value)
             .collect::<Result<_, _>>()
             .ok()?;
-        Some(lql::DiagnosticBundle::new(parsed).render(source))
+        Some(
+            lql::DiagnosticBundle::new(parsed)
+                .render_with_limits(source, &lql::CompileLimits::default()),
+        )
     }
 
     fn render_query_error(error: &lql_client::QueryError, source: &str) -> Option<String> {
@@ -1017,7 +1020,10 @@ mod cli {
                 json!({"ok": false, "diagnostics": bundle.diagnostics})
             );
         } else {
-            eprintln!("{}", bundle.render(source));
+            eprintln!(
+                "{}",
+                bundle.render_with_limits(source, &lql::CompileLimits::default())
+            );
         }
         std::process::exit(1);
     }

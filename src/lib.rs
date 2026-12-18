@@ -705,17 +705,11 @@ pub fn render_query_with_compile_options_and_limits(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_pipeline(
-    pipeline: &mut Pipeline,
+pub(crate) fn check_provided_parameter_keys(
     parameters: &serde_json::Value,
-    scope: &serde_json::Value,
     policy: &QueryPolicy,
     limits: &CompileLimits,
-    budget: &mut CompileBudget,
-    input: &str,
-    token_spans: &[Span],
-) -> Result<Option<usize>, DiagnosticBundle> {
+) -> Result<(), DiagnosticBundle> {
     let provided_keys = parameters
         .as_object()
         .map(|values| values.len())
@@ -739,6 +733,50 @@ fn prepare_pipeline(
             Some(Span::empty(0)),
         )));
     }
+    Ok(())
+}
+
+pub(crate) fn check_parameter_reference_count(
+    total_references: usize,
+    policy: &QueryPolicy,
+    limits: &CompileLimits,
+) -> Result<(), DiagnosticBundle> {
+    if let Some(max_parameters) = policy.max_parameters {
+        if total_references > max_parameters {
+            return Err(DiagnosticBundle::one(Diagnostic::error(
+                "LQL122",
+                format!(
+                    "parameter count exceeds policy limit ({total_references} references > {max_parameters})"
+                ),
+                Some(Span::empty(0)),
+            )));
+        }
+    }
+    if total_references > limits.max_parameter_references {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL122",
+            format!(
+                "parameter reference count ({total_references}) exceeds compile limit of {}",
+                limits.max_parameter_references
+            ),
+            Some(Span::empty(0)),
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_pipeline(
+    pipeline: &mut Pipeline,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    policy: &QueryPolicy,
+    limits: &CompileLimits,
+    budget: &mut CompileBudget,
+    input: &str,
+    token_spans: &[Span],
+) -> Result<Option<usize>, DiagnosticBundle> {
+    check_provided_parameter_keys(parameters, policy, limits)?;
     bind_pipeline(
         pipeline,
         parameters,
@@ -851,27 +889,7 @@ fn bind_pipeline(
     for statement in &pipeline.statements {
         collect_statement_parameters(statement, &mut used, &mut total_references, budget)?;
     }
-    if let Some(max_parameters) = policy.max_parameters {
-        if total_references > max_parameters {
-            return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL122",
-                format!(
-                    "parameter count exceeds policy limit ({total_references} references > {max_parameters})"
-                ),
-                Some(Span::empty(0)),
-            )));
-        }
-    }
-    if total_references > limits.max_parameter_references {
-        return Err(DiagnosticBundle::one(Diagnostic::error(
-            "LQL122",
-            format!(
-                "parameter reference count ({total_references}) exceeds compile limit of {}",
-                limits.max_parameter_references
-            ),
-            Some(Span::empty(0)),
-        )));
-    }
+    check_parameter_reference_count(total_references, policy, limits)?;
     if let Some(values) = parameters.as_object() {
         if let Some(unknown) = values.keys().find(|name| !used.contains(*name)) {
             let unknown_parameter = format!("${unknown}");
@@ -930,7 +948,7 @@ fn bind_pipeline(
     Ok(())
 }
 
-fn collect_statement_parameters(
+pub(crate) fn collect_statement_parameters(
     statement: &Statement,
     used: &mut HashSet<String>,
     total_references: &mut usize,

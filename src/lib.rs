@@ -521,6 +521,29 @@ pub enum OptimizationLevel {
     Default,
 }
 
+/// Parse, bind parameters, apply scope, and analyze against policy without rendering SQL.
+pub fn check_query_with_options(
+    input: &str,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+) -> Result<TypedPipeline, DiagnosticBundle> {
+    check_with_options(
+        input,
+        &CompileOptions {
+            target,
+            schema: SchemaSource::from(schema),
+            policy,
+            parameters: parameters.clone(),
+            scope: scope.clone(),
+            language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+            offset: None,
+        },
+    )
+}
+
 pub fn render_query_with_options(
     input: &str,
     target: Target,

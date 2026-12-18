@@ -517,8 +517,7 @@ fn clickhouse_uses_utf8_strlen_and_substring() {
         pg.sql
     );
     assert!(
-        pg.sql
-            .contains(r#"SUBSTRING(q."message", $1, $2) AS "slice""#),
+        pg.sql.contains(r#"SUBSTR(q."message", $1, $2) AS "slice""#),
         "{}",
         pg.sql
     );

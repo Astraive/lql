@@ -205,7 +205,6 @@ class LogicalTypeTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "error_stack.*canonical event field"):
                 generate_loza_schema.generate(root, defaults)
-
     def test_duckdb_must_be_a_mapping(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "defaults.yaml"

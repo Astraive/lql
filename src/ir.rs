@@ -1546,8 +1546,13 @@ fn type_expr_with_depth(
                     span,
                 });
             }
-            if let Some(root) = name.split('.').next() {
-                if root == "attrs" && columns.iter().any(|column| column.name == "attrs") {
+            if let Some(path) = name.strip_prefix("attrs.") {
+                let valid_path = !path.is_empty()
+                    && crate::escape::is_safe_schema_name(path)
+                    && path.split('.').all(|segment| {
+                        !segment.is_empty() && crate::escape::is_safe_schema_name(segment)
+                    });
+                if valid_path && columns.iter().any(|column| column.name == "attrs") {
                     return Ok(TypedExpr {
                         expr: expr.clone(),
                         field_type: ValueType::Dynamic,

@@ -124,6 +124,7 @@ enum Projection<'a> {
 
 struct SelectBlock<'a> {
     from: FromSource<'a>,
+    input_columns: &'a [TypedColumn],
     where_clauses: Vec<&'a TypedExpr>,
     projection: Projection<'a>,
     order_by: Option<&'a [(TypedExpr, Order, NullsOrder)]>,
@@ -132,9 +133,10 @@ struct SelectBlock<'a> {
 }
 
 impl<'a> SelectBlock<'a> {
-    fn wrap(inner: SelectBlock<'a>) -> Self {
+    fn wrap(inner: SelectBlock<'a>, input_columns: &'a [TypedColumn]) -> Self {
         Self {
             from: FromSource::Subquery(Box::new(inner)),
+            input_columns,
             where_clauses: Vec::new(),
             projection: Projection::Wildcard,
             order_by: None,
@@ -186,8 +188,12 @@ impl<'a> SelectBlock<'a> {
             } => {
                 let group_keys = crate::optimizer::unaliased_group_keys(groups, columns);
                 keys.iter().all(|(expr, _, _)| {
-                    crate::optimizer::collect_column_refs(&expr.expr)
-                        .is_some_and(|refs| refs.iter().all(|c| group_keys.contains(c.as_str())))
+                    crate::optimizer::collect_column_refs(&expr.expr).is_some_and(|refs| {
+                        refs.iter().all(|c| {
+                            group_keys.contains(c.as_str())
+                                && self.input_columns.iter().any(|col| col.name == c.as_str())
+                        })
+                    })
                 })
             }
         }
@@ -241,6 +247,7 @@ fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, Diagnostic
                 columns.is_empty() || !physical_columns.is_empty() || *filtered;
             SelectBlock {
                 from: FromSource::Table(source),
+                input_columns: columns,
                 where_clauses: Vec::new(),
                 projection: if needs_physical_projection {
                     Projection::PhysicalScan {
@@ -262,9 +269,11 @@ fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, Diagnostic
     for node in iter {
         match node {
             RelationNode::Scan { .. } => unreachable!("Scan only appears at bottom of chain"),
-            RelationNode::Filter { predicate, .. } => {
+            RelationNode::Filter {
+                input, predicate, ..
+            } => {
                 if !block.can_accept_filter() {
-                    block = SelectBlock::wrap(block);
+                    block = SelectBlock::wrap(block, input.columns());
                 }
                 block.where_clauses.push(predicate);
             }
@@ -277,7 +286,7 @@ fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, Diagnostic
                 let wildcard = input.preserves_wildcard_output()
                     && !input.columns().iter().any(|column| column.name == *name);
                 if !block.can_accept_projection() {
-                    block = SelectBlock::wrap(block);
+                    block = SelectBlock::wrap(block, input.columns());
                 }
                 block.projection = Projection::Extend {
                     wildcard,
@@ -292,7 +301,7 @@ fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, Diagnostic
                 columns,
             } => {
                 if !block.can_accept_projection() {
-                    block = SelectBlock::wrap(block);
+                    block = SelectBlock::wrap(block, input.columns());
                 }
                 block.projection = Projection::Project {
                     distinct: false,
@@ -307,7 +316,7 @@ fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, Diagnostic
                 columns,
             } => {
                 if !block.can_accept_projection() {
-                    block = SelectBlock::wrap(block);
+                    block = SelectBlock::wrap(block, input.columns());
                 }
                 block.projection = Projection::Project {
                     distinct: true,
@@ -317,13 +326,13 @@ fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, Diagnostic
                 };
             }
             RelationNode::Aggregate {
+                input,
                 aggregations,
                 groups,
                 columns,
-                ..
             } => {
                 if !block.can_accept_projection() {
-                    block = SelectBlock::wrap(block);
+                    block = SelectBlock::wrap(block, input.columns());
                 }
                 block.projection = Projection::Aggregate {
                     groups,
@@ -331,29 +340,31 @@ fn build_select_block(root: &RelationNode) -> Result<SelectBlock<'_>, Diagnostic
                     columns,
                 };
             }
-            RelationNode::TimeSeries { interval, .. } => {
+            RelationNode::TimeSeries {
+                input, interval, ..
+            } => {
                 if !block.can_accept_projection() {
-                    block = SelectBlock::wrap(block);
+                    block = SelectBlock::wrap(block, input.columns());
                 }
                 block.projection = Projection::TimeSeries { interval };
             }
-            RelationNode::Sort { keys, .. } => {
+            RelationNode::Sort { input, keys, .. } => {
                 if !block.can_accept_sort(keys) {
-                    block = SelectBlock::wrap(block);
+                    block = SelectBlock::wrap(block, input.columns());
                 }
                 block.order_by = Some(keys);
             }
-            RelationNode::Offset { count, .. } => {
+            RelationNode::Offset { input, count, .. } => {
                 // SQL evaluates OFFSET before LIMIT, so `limit N | offset M` must
                 // stay separate while `offset M | limit N` fuses into one block.
                 if block.offset.is_some() || block.limit.is_some() {
-                    block = SelectBlock::wrap(block);
+                    block = SelectBlock::wrap(block, input.columns());
                 }
                 block.offset = Some(*count);
             }
-            RelationNode::Limit { count, .. } => {
+            RelationNode::Limit { input, count, .. } => {
                 if block.limit.is_some() {
-                    block = SelectBlock::wrap(block);
+                    block = SelectBlock::wrap(block, input.columns());
                 }
                 block.limit = Some(*count);
             }
@@ -484,7 +495,7 @@ fn write_select_block(
         } => {
             if *wildcard {
                 out.push_str("q.*, ");
-                write_expr(expr, out, ctx, "q")?;
+                write_expr(expr, out, ctx, "q", block.input_columns)?;
                 out.push_str(" AS ");
                 out.push_str(&quote_identifier(name, ctx.target));
             } else {
@@ -493,7 +504,7 @@ fn write_select_block(
                         out.push_str(", ");
                     }
                     if column.name == *name {
-                        write_expr(expr, out, ctx, "q")?;
+                        write_expr(expr, out, ctx, "q", block.input_columns)?;
                     } else {
                         out.push_str("q.");
                         out.push_str(&quote_identifier(&column.name, ctx.target));
@@ -512,7 +523,7 @@ fn write_select_block(
             if *distinct {
                 out.push_str("DISTINCT ");
             }
-            write_projection_values(expressions, input_columns.len(), columns, out, ctx)?;
+            write_projection_values(expressions, input_columns, columns, out, ctx)?;
         }
         Projection::Aggregate {
             groups,
@@ -525,7 +536,7 @@ fn write_select_block(
                     out.push_str(", ");
                 }
                 first = false;
-                write_expr(expr, out, ctx, "q")?;
+                write_expr(expr, out, ctx, "q", block.input_columns)?;
                 if let Some(column) = columns.get(index) {
                     out.push_str(" AS ");
                     out.push_str(&quote_identifier(&column.name, ctx.target));
@@ -536,7 +547,7 @@ fn write_select_block(
                     out.push_str(", ");
                 }
                 first = false;
-                write_aggregate(agg, out, ctx, "q")?;
+                write_aggregate(agg, out, ctx, "q", block.input_columns)?;
             }
         }
         Projection::TimeSeries { interval } => {
@@ -552,7 +563,7 @@ fn write_select_block(
     // GROUP BY clause
     match &block.projection {
         Projection::Aggregate { groups, .. } if !groups.is_empty() => {
-            write_group_by(groups, out, ctx)?;
+            write_group_by(groups, block.input_columns, out, ctx)?;
         }
         Projection::TimeSeries { interval } => {
             out.push_str(" GROUP BY ");
@@ -594,14 +605,14 @@ fn write_from_and_where(
     if !block.where_clauses.is_empty() {
         out.push_str(" WHERE ");
         if block.where_clauses.len() == 1 {
-            write_expr(block.where_clauses[0], out, ctx, "q")?;
+            write_expr(block.where_clauses[0], out, ctx, "q", block.input_columns)?;
         } else {
             out.push('(');
             for (idx, pred) in block.where_clauses.iter().enumerate() {
                 if idx > 0 {
                     out.push_str(" AND ");
                 }
-                write_expr(pred, out, ctx, "q")?;
+                write_expr(pred, out, ctx, "q", block.input_columns)?;
             }
             out.push(')');
         }
@@ -612,6 +623,7 @@ fn write_from_and_where(
 
 fn write_group_by(
     groups: &[TypedExpr],
+    input_columns: &[TypedColumn],
     out: &mut String,
     ctx: &mut RenderContext,
 ) -> Result<(), DiagnosticBundle> {
@@ -625,7 +637,7 @@ fn write_group_by(
                 if idx > 0 {
                     out.push_str(", ");
                 }
-                write_expr(expr, out, ctx, "q")?;
+                write_expr(expr, out, ctx, "q", input_columns)?;
             }
         }
         Target::DuckDB | Target::PostgreSQL => {
@@ -652,7 +664,7 @@ fn write_order_limit_offset(
             if idx > 0 {
                 out.push_str(", ");
             }
-            write_expr(expr, out, ctx, "q")?;
+            write_expr(expr, out, ctx, "q", block.input_columns)?;
             let _ = write!(out, " {order} {nulls}");
         }
     }
@@ -876,7 +888,7 @@ fn write_dedup_aggregate_block(
         }
         first_inner = false;
         let inner_alias = quote_identifier(&format!("__lql_g_{i}"), ctx.target);
-        write_expr(group_expr, out, ctx, "q")?;
+        write_expr(group_expr, out, ctx, "q", block.input_columns)?;
         let _ = write!(out, " AS {inner_alias}");
     }
 
@@ -890,7 +902,7 @@ fn write_dedup_aggregate_block(
                     out.push_str(", ");
                 }
                 first_inner = false;
-                write_aggregate_expr(agg, out, ctx, "q")?;
+                write_aggregate_expr(agg, out, ctx, "q", block.input_columns)?;
                 let inner_alias = quote_identifier(&format!("__lql_agg_{idx}"), ctx.target);
                 let _ = write!(out, " AS {inner_alias}");
             }
@@ -905,7 +917,7 @@ fn write_dedup_aggregate_block(
                     match ctx.target {
                         Target::DuckDB => {
                             out.push_str("quantile_cont(");
-                            write_expr(batch.arg, out, ctx, "q")?;
+                            write_expr(batch.arg, out, ctx, "q", block.input_columns)?;
                             out.push_str(", [");
                             for (i, (_, pct)) in batch.members.iter().enumerate() {
                                 if i > 0 {
@@ -924,7 +936,7 @@ fn write_dedup_aggregate_block(
                                 bind_into(out, ctx, ValueType::Float, json!(pct));
                             }
                             out.push_str(")(");
-                            write_expr(batch.arg, out, ctx, "q")?;
+                            write_expr(batch.arg, out, ctx, "q", block.input_columns)?;
                             out.push(')');
                         }
                         Target::PostgreSQL => {
@@ -936,7 +948,7 @@ fn write_dedup_aggregate_block(
                                 bind_into(out, ctx, ValueType::Float, json!(pct));
                             }
                             out.push_str("]::double precision[]) WITHIN GROUP (ORDER BY ");
-                            write_expr(batch.arg, out, ctx, "q")?;
+                            write_expr(batch.arg, out, ctx, "q", block.input_columns)?;
                             out.push(')');
                         }
                     }
@@ -953,7 +965,13 @@ fn write_dedup_aggregate_block(
                     }
                     first_inner = false;
                     out.push_str("array_agg(");
-                    write_expr(dedup.pg_last_args[*last_index], out, ctx, "q")?;
+                    write_expr(
+                        dedup.pg_last_args[*last_index],
+                        out,
+                        ctx,
+                        "q",
+                        block.input_columns,
+                    )?;
                     out.push(')');
                     let inner_alias =
                         quote_identifier(&format!("__lql_last_{last_index}"), ctx.target);
@@ -964,7 +982,7 @@ fn write_dedup_aggregate_block(
     }
 
     write_from_and_where(block, out, ctx)?;
-    write_group_by(groups, out, ctx)?;
+    write_group_by(groups, block.input_columns, out, ctx)?;
     out.push_str(") AS a");
 
     if wrap_for_order {
@@ -980,37 +998,38 @@ fn write_aggregate_expr(
     out: &mut String,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
     match (&agg.function, agg.arg.as_ref()) {
         (AggFunction::Count, None) => out.push_str("COUNT(*)"),
         (AggFunction::Count, Some(arg)) => {
             out.push_str("COUNT(");
-            write_expr(arg, out, ctx, alias)?;
+            write_expr(arg, out, ctx, alias, input_columns)?;
             out.push(')');
         }
         (AggFunction::DCount, Some(arg)) => {
             out.push_str("COUNT(DISTINCT ");
-            write_expr(arg, out, ctx, alias)?;
+            write_expr(arg, out, ctx, alias, input_columns)?;
             out.push(')');
         }
         (AggFunction::Sum, Some(arg)) => {
             out.push_str("SUM(");
-            write_expr(arg, out, ctx, alias)?;
+            write_expr(arg, out, ctx, alias, input_columns)?;
             out.push(')');
         }
         (AggFunction::Avg, Some(arg)) => {
             out.push_str("AVG(");
-            write_expr(arg, out, ctx, alias)?;
+            write_expr(arg, out, ctx, alias, input_columns)?;
             out.push(')');
         }
         (AggFunction::Min, Some(arg)) => {
             out.push_str("MIN(");
-            write_expr(arg, out, ctx, alias)?;
+            write_expr(arg, out, ctx, alias, input_columns)?;
             out.push(')');
         }
         (AggFunction::Max, Some(arg)) => {
             out.push_str("MAX(");
-            write_expr(arg, out, ctx, alias)?;
+            write_expr(arg, out, ctx, alias, input_columns)?;
             out.push(')');
         }
         // FIRST_VALUE/LAST_VALUE are window functions that require an OVER()
@@ -1019,36 +1038,36 @@ fn write_aggregate_expr(
         (AggFunction::First, Some(arg)) => match ctx.target {
             Target::DuckDB => {
                 out.push_str("FIRST(");
-                write_expr(arg, out, ctx, alias)?;
+                write_expr(arg, out, ctx, alias, input_columns)?;
                 out.push(')');
             }
             Target::ClickHouse => {
                 out.push_str("any_respect_nulls(");
-                write_expr(arg, out, ctx, alias)?;
+                write_expr(arg, out, ctx, alias, input_columns)?;
                 out.push(')');
             }
             Target::PostgreSQL => {
                 out.push_str("(array_agg(");
-                write_expr(arg, out, ctx, alias)?;
+                write_expr(arg, out, ctx, alias, input_columns)?;
                 out.push_str("))[1]");
             }
         },
         (AggFunction::Last, Some(arg)) => match ctx.target {
             Target::DuckDB => {
                 out.push_str("LAST(");
-                write_expr(arg, out, ctx, alias)?;
+                write_expr(arg, out, ctx, alias, input_columns)?;
                 out.push(')');
             }
             Target::ClickHouse => {
                 out.push_str("anyLast_respect_nulls(");
-                write_expr(arg, out, ctx, alias)?;
+                write_expr(arg, out, ctx, alias, input_columns)?;
                 out.push(')');
             }
             Target::PostgreSQL => {
                 out.push_str("(array_agg(");
-                write_expr(arg, out, ctx, alias)?;
+                write_expr(arg, out, ctx, alias, input_columns)?;
                 out.push_str("))[array_length(array_agg(");
-                write_expr(arg, out, ctx, alias)?;
+                write_expr(arg, out, ctx, alias, input_columns)?;
                 out.push_str("), 1)]");
             }
         },
@@ -1057,7 +1076,7 @@ fn write_aggregate_expr(
             match ctx.target {
                 Target::DuckDB => {
                     out.push_str("quantile_cont(");
-                    write_expr(arg, out, ctx, alias)?;
+                    write_expr(arg, out, ctx, alias, input_columns)?;
                     out.push_str(", ");
                     bind_into(out, ctx, ValueType::Float, json!(pct));
                     out.push(')');
@@ -1066,14 +1085,14 @@ fn write_aggregate_expr(
                     out.push_str("quantile(");
                     bind_into(out, ctx, ValueType::Float, json!(pct));
                     out.push_str(")(");
-                    write_expr(arg, out, ctx, alias)?;
+                    write_expr(arg, out, ctx, alias, input_columns)?;
                     out.push(')');
                 }
                 Target::PostgreSQL => {
                     out.push_str("percentile_cont(");
                     bind_into(out, ctx, ValueType::Float, json!(pct));
                     out.push_str(") WITHIN GROUP (ORDER BY ");
-                    write_expr(arg, out, ctx, alias)?;
+                    write_expr(arg, out, ctx, alias, input_columns)?;
                     out.push(')');
                 }
             }
@@ -1094,11 +1113,77 @@ fn write_aggregate(
     out: &mut String,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
-    write_aggregate_expr(agg, out, ctx, alias)?;
+    write_aggregate_expr(agg, out, ctx, alias, input_columns)?;
     out.push_str(" AS ");
     out.push_str(&quote_identifier(&agg.alias, ctx.target));
     Ok(())
+}
+
+fn write_attrs_column(
+    name: &str,
+    alias: &str,
+    target: Target,
+    span: Span,
+    out: &mut String,
+) -> Result<(), DiagnosticBundle> {
+    let path = name.strip_prefix("attrs.").unwrap_or("");
+    if path.is_empty()
+        || !crate::escape::is_safe_schema_name(path)
+        || path
+            .split('.')
+            .any(|segment| segment.is_empty() || !crate::escape::is_safe_schema_name(segment))
+    {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL102",
+            format!("invalid attrs field path '{name}'"),
+            Some(span),
+        )));
+    }
+    let attrs_ident = quote_identifier("attrs", target);
+    match target {
+        Target::DuckDB => {
+            let _ = write!(out, "json_extract_string({alias}.{attrs_ident}, '$.");
+            for (idx, segment) in path.split('.').enumerate() {
+                if idx > 0 {
+                    out.push('.');
+                }
+                out.push_str(&crate::escape::escape_string_literal(segment, target));
+            }
+            out.push_str("')");
+        }
+        Target::ClickHouse => {
+            let _ = write!(out, "JSONExtract({alias}.{attrs_ident}, ");
+            for (idx, segment) in path.split('.').enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push('\'');
+                out.push_str(&crate::escape::escape_string_literal(segment, target));
+                out.push('\'');
+            }
+            out.push_str(", 'Nullable(String)')");
+        }
+        Target::PostgreSQL => {
+            let _ = write!(out, "({alias}.{attrs_ident}::jsonb #>> ARRAY[");
+            for (idx, segment) in path.split('.').enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push('\'');
+                out.push_str(&crate::escape::escape_string_literal(segment, target));
+                out.push('\'');
+            }
+            out.push_str("])");
+        }
+    }
+    Ok(())
+}
+
+struct ExprRenderEnv<'a> {
+    alias: &'a str,
+    input_columns: &'a [TypedColumn],
 }
 
 fn write_expr(
@@ -1106,8 +1191,13 @@ fn write_expr(
     out: &mut String,
     ctx: &mut RenderContext,
     alias: &str,
+    input_columns: &[TypedColumn],
 ) -> Result<(), DiagnosticBundle> {
-    write_expr_with_depth(&expr.expr, &expr.field_type, expr.span, out, ctx, alias, 0)
+    let env = ExprRenderEnv {
+        alias,
+        input_columns,
+    };
+    write_expr_with_depth(&expr.expr, &expr.field_type, expr.span, out, ctx, &env, 0)
 }
 
 fn write_expr_with_depth(
@@ -1116,7 +1206,7 @@ fn write_expr_with_depth(
     span: Span,
     out: &mut String,
     ctx: &mut RenderContext,
-    alias: &str,
+    env: &ExprRenderEnv<'_>,
     depth: usize,
 ) -> Result<(), DiagnosticBundle> {
     if depth > MAX_RENDER_EXPR_DEPTH {
@@ -1130,13 +1220,17 @@ fn write_expr_with_depth(
     let empty_span = Span::empty(0);
     match expr {
         Expr::Alias { expr, .. } => {
-            write_expr_with_depth(expr, &unknown, empty_span, out, ctx, alias, next_depth)
+            write_expr_with_depth(expr, &unknown, empty_span, out, ctx, env, next_depth)
         }
         Expr::Column(name) => {
             if name == "*" {
                 out.push('*');
+            } else if name.starts_with("attrs.")
+                && !env.input_columns.iter().any(|column| column.name == *name)
+            {
+                write_attrs_column(name, env.alias, ctx.target, span, out)?;
             } else {
-                out.push_str(alias);
+                out.push_str(env.alias);
                 out.push('.');
                 out.push_str(&quote_identifier(name, ctx.target));
             }
@@ -1157,7 +1251,7 @@ fn write_expr_with_depth(
                 UnaryOp::Not => out.push_str("NOT ("),
                 UnaryOp::Neg => out.push_str("-("),
             }
-            write_expr_with_depth(inner, &unknown, empty_span, out, ctx, alias, next_depth)?;
+            write_expr_with_depth(inner, &unknown, empty_span, out, ctx, env, next_depth)?;
             out.push(')');
             Ok(())
         }
@@ -1165,7 +1259,7 @@ fn write_expr_with_depth(
             if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
                 let value = if is_null_expr(left) { right } else { left };
                 out.push('(');
-                write_expr_with_depth(value, &unknown, empty_span, out, ctx, alias, next_depth)?;
+                write_expr_with_depth(value, &unknown, empty_span, out, ctx, env, next_depth)?;
                 if matches!(op, BinOp::Neq) {
                     out.push_str(" IS NOT NULL)");
                 } else {
@@ -1179,33 +1273,33 @@ fn write_expr_with_depth(
                     Target::DuckDB => {
                         out.push_str("contains(");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(", ");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push(')');
                     }
                     Target::ClickHouse => {
                         out.push_str("position(");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(", ");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(") > 0");
                     }
                     Target::PostgreSQL => {
                         out.push_str("POSITION(");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(" IN ");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(") > 0");
                     }
@@ -1214,22 +1308,22 @@ fn write_expr_with_depth(
                     Target::DuckDB | Target::PostgreSQL => {
                         out.push_str("starts_with(");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(", ");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push(')');
                     }
                     Target::ClickHouse => {
                         out.push_str("startsWith(");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(", ");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push(')');
                     }
@@ -1238,33 +1332,33 @@ fn write_expr_with_depth(
                     Target::DuckDB => {
                         out.push_str("ends_with(");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(", ");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push(')');
                     }
                     Target::ClickHouse => {
                         out.push_str("endsWith(");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(", ");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push(')');
                     }
                     Target::PostgreSQL => {
                         out.push_str("starts_with(reverse(");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str("), reverse(");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str("))");
                     }
@@ -1276,11 +1370,11 @@ fn write_expr_with_depth(
                         }
                         out.push_str("regexp_matches(");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(", ");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push(')');
                     }
@@ -1290,17 +1384,17 @@ fn write_expr_with_depth(
                         }
                         out.push_str("match(");
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push_str(", ");
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         out.push(')');
                     }
                     Target::PostgreSQL => {
                         write_expr_with_depth(
-                            left, &unknown, empty_span, out, ctx, alias, next_depth,
+                            left, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                         if matches!(op, BinOp::NotMatches) {
                             out.push_str(" !~ ");
@@ -1308,24 +1402,20 @@ fn write_expr_with_depth(
                             out.push_str(" ~ ");
                         }
                         write_expr_with_depth(
-                            right, &unknown, empty_span, out, ctx, alias, next_depth,
+                            right, &unknown, empty_span, out, ctx, env, next_depth,
                         )?;
                     }
                 },
                 BinOp::Div if ctx.target == Target::PostgreSQL => {
                     out.push_str("CAST(");
-                    write_expr_with_depth(left, &unknown, empty_span, out, ctx, alias, next_depth)?;
+                    write_expr_with_depth(left, &unknown, empty_span, out, ctx, env, next_depth)?;
                     out.push_str(" AS DOUBLE PRECISION) / ");
-                    write_expr_with_depth(
-                        right, &unknown, empty_span, out, ctx, alias, next_depth,
-                    )?;
+                    write_expr_with_depth(right, &unknown, empty_span, out, ctx, env, next_depth)?;
                 }
                 _ => {
-                    write_expr_with_depth(left, &unknown, empty_span, out, ctx, alias, next_depth)?;
+                    write_expr_with_depth(left, &unknown, empty_span, out, ctx, env, next_depth)?;
                     let _ = write!(out, " {op} ");
-                    write_expr_with_depth(
-                        right, &unknown, empty_span, out, ctx, alias, next_depth,
-                    )?;
+                    write_expr_with_depth(right, &unknown, empty_span, out, ctx, env, next_depth)?;
                 }
             }
             out.push(')');
@@ -1341,7 +1431,7 @@ fn write_expr_with_depth(
             if wrap_ch_null {
                 out.push('(');
             }
-            write_expr_with_depth(value, &unknown, empty_span, out, ctx, alias, next_depth)?;
+            write_expr_with_depth(value, &unknown, empty_span, out, ctx, env, next_depth)?;
             if *negated {
                 out.push_str(" NOT IN (");
             } else {
@@ -1351,7 +1441,7 @@ fn write_expr_with_depth(
                 if idx > 0 {
                     out.push_str(", ");
                 }
-                write_expr_with_depth(v, &unknown, empty_span, out, ctx, alias, next_depth)?;
+                write_expr_with_depth(v, &unknown, empty_span, out, ctx, env, next_depth)?;
             }
             out.push(')');
             // ClickHouse's default `transform_null_in = 0` treats NULL in an IN/NOT IN
@@ -1372,306 +1462,319 @@ fn write_expr_with_depth(
             negated,
         } => {
             out.push('(');
-            write_expr_with_depth(value, &unknown, empty_span, out, ctx, alias, next_depth)?;
+            write_expr_with_depth(value, &unknown, empty_span, out, ctx, env, next_depth)?;
             if *negated {
                 out.push_str(" NOT BETWEEN ");
             } else {
                 out.push_str(" BETWEEN ");
             }
-            write_expr_with_depth(low, &unknown, empty_span, out, ctx, alias, next_depth)?;
+            write_expr_with_depth(low, &unknown, empty_span, out, ctx, env, next_depth)?;
             out.push_str(" AND ");
-            write_expr_with_depth(high, &unknown, empty_span, out, ctx, alias, next_depth)?;
+            write_expr_with_depth(high, &unknown, empty_span, out, ctx, env, next_depth)?;
             out.push(')');
             Ok(())
         }
         Expr::Function { name, args } => {
-            let lower = name.to_ascii_lowercase();
-            if !is_builtin_function(&lower) {
-                return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL101",
-                    format!("unknown function '{}'", name),
-                    Some(span),
-                )));
-            }
-            if let Err(error) = validate_function_arity(&lower, args) {
-                return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL104",
-                    error.to_string(),
-                    Some(span),
-                )));
-            }
-            let write_arg = |arg: &Expr,
-                             out: &mut String,
-                             ctx: &mut RenderContext|
-             -> Result<(), DiagnosticBundle> {
-                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, alias, next_depth)
-            };
-            match lower.as_str() {
-                "if" => {
-                    out.push_str("CASE WHEN ");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push_str(" THEN ");
-                    write_arg(&args[1], out, ctx)?;
-                    out.push_str(" ELSE ");
-                    write_arg(&args[2], out, ctx)?;
-                    out.push_str(" END");
-                }
-                "ago" => {
-                    match ctx.target {
-                        Target::DuckDB => out.push_str("CAST(NOW() AS TIMESTAMP) - "),
-                        Target::ClickHouse | Target::PostgreSQL => out.push_str("NOW() - "),
-                    }
-                    write_arg(&args[0], out, ctx)?;
-                }
-                "tolower" => {
-                    out.push_str("LOWER(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "toupper" => {
-                    out.push_str("UPPER(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "strlen" => {
-                    out.push_str("LENGTH(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "trim" => {
-                    out.push_str("TRIM(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "substring" => {
-                    match ctx.target {
-                        Target::DuckDB => out.push_str("SUBSTRING("),
-                        Target::ClickHouse => out.push_str("substring("),
-                        Target::PostgreSQL => out.push_str("SUBSTR("),
-                    }
-                    write_arg(&args[0], out, ctx)?;
-                    out.push_str(", ");
-                    write_arg(&args[1], out, ctx)?;
-                    out.push_str(", ");
-                    write_arg(&args[2], out, ctx)?;
-                    out.push(')');
-                }
-                "typeof" => {
-                    write_typeof(&args[0], out, ctx, alias, next_depth)?;
-                }
-                "replace" => {
-                    match ctx.target {
-                        Target::ClickHouse => out.push_str("replaceAll("),
-                        Target::DuckDB | Target::PostgreSQL => out.push_str("REPLACE("),
-                    }
-                    write_arg(&args[0], out, ctx)?;
-                    out.push_str(", ");
-                    write_arg(&args[1], out, ctx)?;
-                    out.push_str(", ");
-                    write_arg(&args[2], out, ctx)?;
-                    out.push(')');
-                }
-                "to_string" => match ctx.target {
-                    Target::DuckDB => {
-                        out.push_str("CAST(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(" AS VARCHAR)");
-                    }
-                    Target::ClickHouse => {
-                        out.push_str("toString(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push(')');
-                    }
-                    Target::PostgreSQL => {
-                        out.push_str("CAST(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(" AS TEXT)");
-                    }
-                },
-                "to_int" => match ctx.target {
-                    Target::DuckDB | Target::PostgreSQL => {
-                        out.push_str("CAST(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(" AS BIGINT)");
-                    }
-                    Target::ClickHouse => {
-                        out.push_str("toInt64(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push(')');
-                    }
-                },
-                "to_float" => match ctx.target {
-                    Target::DuckDB => {
-                        out.push_str("CAST(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(" AS DOUBLE)");
-                    }
-                    Target::ClickHouse => {
-                        out.push_str("toFloat64(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push(')');
-                    }
-                    Target::PostgreSQL => {
-                        out.push_str("CAST(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(" AS DOUBLE PRECISION)");
-                    }
-                },
-                "abs" => {
-                    out.push_str("ABS(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "round" => {
-                    if ctx.target == Target::PostgreSQL && args.len() == 2 {
-                        out.push_str("CAST(ROUND(CAST(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(" AS NUMERIC), CAST(");
-                        write_arg(&args[1], out, ctx)?;
-                        out.push_str(" AS INTEGER)) AS DOUBLE PRECISION)");
-                    } else {
-                        out.push_str("ROUND(");
-                        for (idx, a) in args.iter().enumerate() {
-                            if idx > 0 {
-                                out.push_str(", ");
-                            }
-                            write_arg(a, out, ctx)?;
-                        }
-                        out.push(')');
-                    }
-                }
-                "floor" => {
-                    out.push_str("FLOOR(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "ceil" => {
-                    out.push_str("CEIL(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "sqrt" => {
-                    out.push_str("SQRT(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "log" => {
-                    match ctx.target {
-                        Target::ClickHouse => out.push_str("log("),
-                        Target::DuckDB | Target::PostgreSQL => out.push_str("LN("),
-                    }
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "coalesce" => {
-                    out.push_str("COALESCE(");
-                    for (idx, a) in args.iter().enumerate() {
-                        if idx > 0 {
-                            out.push_str(", ");
-                        }
-                        write_arg(a, out, ctx)?;
-                    }
-                    out.push(')');
-                }
-                "now" => match ctx.target {
-                    Target::DuckDB => out.push_str("CAST(NOW() AS TIMESTAMP)"),
-                    _ => out.push_str("NOW()"),
-                },
-                "isempty" => {
-                    out.push_str("(COALESCE(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push_str(", '') = '')");
-                }
-                "isnotempty" => {
-                    out.push_str("(COALESCE(");
-                    write_arg(&args[0], out, ctx)?;
-                    out.push_str(", '') != '')");
-                }
-                "array_length" => {
-                    match ctx.target {
-                        Target::DuckDB => out.push_str("ARRAY_LENGTH("),
-                        Target::ClickHouse => out.push_str("length("),
-                        Target::PostgreSQL => out.push_str("CARDINALITY("),
-                    }
-                    write_arg(&args[0], out, ctx)?;
-                    out.push(')');
-                }
-                "split" => match ctx.target {
-                    Target::DuckDB => {
-                        out.push_str("STRING_SPLIT(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(", ");
-                        write_arg(&args[1], out, ctx)?;
-                        out.push(')');
-                    }
-                    Target::ClickHouse => {
-                        out.push_str("if(isNull(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(") OR isNull(");
-                        write_arg(&args[1], out, ctx)?;
-                        out.push_str("), emptyArrayString(), splitByString(ifNull(");
-                        write_arg(&args[1], out, ctx)?;
-                        out.push_str(", ''), ifNull(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(", '')))");
-                    }
-                    Target::PostgreSQL => {
-                        out.push_str("string_to_array(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(", ");
-                        write_arg(&args[1], out, ctx)?;
-                        out.push(')');
-                    }
-                },
-                "bin" => match ctx.target {
-                    Target::DuckDB => {
-                        out.push_str("time_bucket(");
-                        write_arg(&args[1], out, ctx)?;
-                        out.push_str(", ");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push(')');
-                    }
-                    Target::ClickHouse => {
-                        out.push_str("toStartOfInterval(");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(", ");
-                        write_arg(&args[1], out, ctx)?;
-                        out.push(')');
-                    }
-                    Target::PostgreSQL => {
-                        out.push_str("date_bin(");
-                        write_arg(&args[1], out, ctx)?;
-                        out.push_str(", ");
-                        write_arg(&args[0], out, ctx)?;
-                        out.push_str(", TIMESTAMP 'epoch')");
-                    }
-                },
-                _ => {
-                    return Err(DiagnosticBundle::one(Diagnostic::error(
-                        "LQL101",
-                        format!("function '{}' cannot be rendered for this target", name),
-                        Some(span),
-                    )));
-                }
-            }
-            Ok(())
+            write_function_expr(name, args, span, out, ctx, env, next_depth)
         }
     }
 }
 
+#[inline(never)]
+fn write_function_expr(
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    out: &mut String,
+    ctx: &mut RenderContext,
+    env: &ExprRenderEnv<'_>,
+    next_depth: usize,
+) -> Result<(), DiagnosticBundle> {
+    let lower = name.to_ascii_lowercase();
+    if !is_builtin_function(&lower) {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL101",
+            format!("unknown function '{}'", name),
+            Some(span),
+        )));
+    }
+    if let Err(error) = validate_function_arity(&lower, args) {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL104",
+            error.to_string(),
+            Some(span),
+        )));
+    }
+    let unknown = ValueType::Unknown;
+    let empty_span = Span::empty(0);
+    let write_arg = |arg: &Expr, out: &mut String, ctx: &mut RenderContext| {
+        write_expr_with_depth(arg, &unknown, empty_span, out, ctx, env, next_depth)
+    };
+    match lower.as_str() {
+        "if" => {
+            out.push_str("CASE WHEN ");
+            write_arg(&args[0], out, ctx)?;
+            out.push_str(" THEN ");
+            write_arg(&args[1], out, ctx)?;
+            out.push_str(" ELSE ");
+            write_arg(&args[2], out, ctx)?;
+            out.push_str(" END");
+        }
+        "ago" => {
+            match ctx.target {
+                Target::DuckDB => out.push_str("CAST(NOW() AS TIMESTAMP) - "),
+                Target::ClickHouse | Target::PostgreSQL => out.push_str("NOW() - "),
+            }
+            write_arg(&args[0], out, ctx)?;
+        }
+        "tolower" => {
+            out.push_str("LOWER(");
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "toupper" => {
+            out.push_str("UPPER(");
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "strlen" => {
+            out.push_str("LENGTH(");
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "trim" => {
+            out.push_str("TRIM(");
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "substring" => {
+            match ctx.target {
+                Target::DuckDB => out.push_str("SUBSTRING("),
+                Target::ClickHouse => out.push_str("substring("),
+                Target::PostgreSQL => out.push_str("SUBSTR("),
+            }
+            write_arg(&args[0], out, ctx)?;
+            out.push_str(", ");
+            write_arg(&args[1], out, ctx)?;
+            out.push_str(", ");
+            write_arg(&args[2], out, ctx)?;
+            out.push(')');
+        }
+        "typeof" => {
+            write_typeof(&args[0], out, ctx, env, next_depth)?;
+        }
+        "replace" => {
+            match ctx.target {
+                Target::ClickHouse => out.push_str("replaceAll("),
+                Target::DuckDB | Target::PostgreSQL => out.push_str("REPLACE("),
+            }
+            write_arg(&args[0], out, ctx)?;
+            out.push_str(", ");
+            write_arg(&args[1], out, ctx)?;
+            out.push_str(", ");
+            write_arg(&args[2], out, ctx)?;
+            out.push(')');
+        }
+        "to_string" => match ctx.target {
+            Target::DuckDB => {
+                out.push_str("CAST(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(" AS VARCHAR)");
+            }
+            Target::ClickHouse => {
+                out.push_str("toString(");
+                write_arg(&args[0], out, ctx)?;
+                out.push(')');
+            }
+            Target::PostgreSQL => {
+                out.push_str("CAST(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(" AS TEXT)");
+            }
+        },
+        "to_int" => match ctx.target {
+            Target::DuckDB | Target::PostgreSQL => {
+                out.push_str("CAST(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(" AS BIGINT)");
+            }
+            Target::ClickHouse => {
+                out.push_str("toInt64(");
+                write_arg(&args[0], out, ctx)?;
+                out.push(')');
+            }
+        },
+        "to_float" => match ctx.target {
+            Target::DuckDB => {
+                out.push_str("CAST(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(" AS DOUBLE)");
+            }
+            Target::ClickHouse => {
+                out.push_str("toFloat64(");
+                write_arg(&args[0], out, ctx)?;
+                out.push(')');
+            }
+            Target::PostgreSQL => {
+                out.push_str("CAST(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(" AS DOUBLE PRECISION)");
+            }
+        },
+        "abs" => {
+            out.push_str("ABS(");
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "round" => {
+            if ctx.target == Target::PostgreSQL && args.len() == 2 {
+                out.push_str("CAST(ROUND(CAST(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(" AS NUMERIC), CAST(");
+                write_arg(&args[1], out, ctx)?;
+                out.push_str(" AS INTEGER)) AS DOUBLE PRECISION)");
+            } else {
+                out.push_str("ROUND(");
+                for (idx, a) in args.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    write_arg(a, out, ctx)?;
+                }
+                out.push(')');
+            }
+        }
+        "floor" => {
+            out.push_str("FLOOR(");
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "ceil" => {
+            out.push_str("CEIL(");
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "sqrt" => {
+            out.push_str("SQRT(");
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "log" => {
+            match ctx.target {
+                Target::ClickHouse => out.push_str("log("),
+                Target::DuckDB | Target::PostgreSQL => out.push_str("LN("),
+            }
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "coalesce" => {
+            out.push_str("COALESCE(");
+            for (idx, a) in args.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_arg(a, out, ctx)?;
+            }
+            out.push(')');
+        }
+        "now" => match ctx.target {
+            Target::DuckDB => out.push_str("CAST(NOW() AS TIMESTAMP)"),
+            _ => out.push_str("NOW()"),
+        },
+        "isempty" => {
+            out.push_str("(COALESCE(");
+            write_arg(&args[0], out, ctx)?;
+            out.push_str(", '') = '')");
+        }
+        "isnotempty" => {
+            out.push_str("(COALESCE(");
+            write_arg(&args[0], out, ctx)?;
+            out.push_str(", '') != '')");
+        }
+        "array_length" => {
+            match ctx.target {
+                Target::DuckDB => out.push_str("ARRAY_LENGTH("),
+                Target::ClickHouse => out.push_str("length("),
+                Target::PostgreSQL => out.push_str("CARDINALITY("),
+            }
+            write_arg(&args[0], out, ctx)?;
+            out.push(')');
+        }
+        "split" => match ctx.target {
+            Target::DuckDB => {
+                out.push_str("STRING_SPLIT(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(", ");
+                write_arg(&args[1], out, ctx)?;
+                out.push(')');
+            }
+            Target::ClickHouse => {
+                out.push_str("if(isNull(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(") OR isNull(");
+                write_arg(&args[1], out, ctx)?;
+                out.push_str("), emptyArrayString(), splitByString(ifNull(");
+                write_arg(&args[1], out, ctx)?;
+                out.push_str(", ''), ifNull(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(", '')))");
+            }
+            Target::PostgreSQL => {
+                out.push_str("string_to_array(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(", ");
+                write_arg(&args[1], out, ctx)?;
+                out.push(')');
+            }
+        },
+        "bin" => match ctx.target {
+            Target::DuckDB => {
+                out.push_str("time_bucket(");
+                write_arg(&args[1], out, ctx)?;
+                out.push_str(", ");
+                write_arg(&args[0], out, ctx)?;
+                out.push(')');
+            }
+            Target::ClickHouse => {
+                out.push_str("toStartOfInterval(");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(", ");
+                write_arg(&args[1], out, ctx)?;
+                out.push(')');
+            }
+            Target::PostgreSQL => {
+                out.push_str("date_bin(");
+                write_arg(&args[1], out, ctx)?;
+                out.push_str(", ");
+                write_arg(&args[0], out, ctx)?;
+                out.push_str(", TIMESTAMP 'epoch')");
+            }
+        },
+        _ => {
+            return Err(DiagnosticBundle::one(Diagnostic::error(
+                "LQL101",
+                format!("function '{}' cannot be rendered for this target", name),
+                Some(span),
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn write_projection_values(
     expressions: &[TypedExpr],
-    input_column_count: usize,
+    input_columns: &[TypedColumn],
     columns: &[TypedColumn],
     out: &mut String,
     ctx: &mut RenderContext,
 ) -> Result<(), DiagnosticBundle> {
+    let input_column_count = input_columns.len();
     let mut column_index = 0usize;
     for (idx, expression) in expressions.iter().enumerate() {
         if idx > 0 {
             out.push_str(", ");
         }
-        write_expr(expression, out, ctx, "q")?;
+        write_expr(expression, out, ctx, "q", input_columns)?;
         if expression.expr.is_wildcard() {
             column_index = column_index.saturating_add(input_column_count);
         } else {
@@ -1689,14 +1792,14 @@ fn write_typeof(
     arg: &Expr,
     out: &mut String,
     ctx: &mut RenderContext,
-    alias: &str,
+    env: &ExprRenderEnv<'_>,
     depth: usize,
 ) -> Result<(), DiagnosticBundle> {
     fn write_type_expr(
         arg: &Expr,
         out: &mut String,
         ctx: &mut RenderContext,
-        alias: &str,
+        env: &ExprRenderEnv<'_>,
         depth: usize,
     ) -> Result<(), DiagnosticBundle> {
         let unknown = ValueType::Unknown;
@@ -1704,17 +1807,17 @@ fn write_typeof(
         match ctx.target {
             Target::DuckDB => {
                 out.push_str("LOWER(TYPEOF(");
-                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, alias, depth)?;
+                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, env, depth)?;
                 out.push_str("))");
             }
             Target::ClickHouse => {
                 out.push_str("lower(replaceRegexpOne(replaceRegexpOne(toTypeName(");
-                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, alias, depth)?;
+                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, env, depth)?;
                 out.push_str("), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1'))");
             }
             Target::PostgreSQL => {
                 out.push_str("LOWER(CAST(pg_typeof(");
-                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, alias, depth)?;
+                write_expr_with_depth(arg, &unknown, empty_span, out, ctx, env, depth)?;
                 out.push_str(") AS TEXT))");
             }
         }
@@ -1725,101 +1828,101 @@ fn write_typeof(
     match ctx.target {
         Target::DuckDB => {
             out.push_str("WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE '%[]' OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'array%' OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'list%' THEN 'array' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'boolean' THEN 'bool' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('float', 'double') THEN 'float' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'decimal%' THEN 'decimal' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'varchar' THEN 'string' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'timestamp%' OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'date' THEN 'timestamp' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'interval' THEN 'duration' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'json' THEN 'json' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'struct%' OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'map%' THEN 'object' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" END");
         }
         Target::ClickHouse => {
             out.push_str("WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'array(%' THEN 'array' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'bool' THEN 'bool' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('float32', 'float64') THEN 'float' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'decimal%' THEN 'decimal' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('string', 'uuid') OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'fixedstring%' THEN 'string' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'datetime%' OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('date', 'date32') THEN 'timestamp' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'interval%' THEN 'duration' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'json' OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'object%' THEN 'json' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'map(%' OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'tuple(%' THEN 'object' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'nothing' THEN 'unknown' ELSE ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" END");
         }
         Target::PostgreSQL => {
             out.push_str("WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE '%[]' THEN 'array' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'boolean' THEN 'bool' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('real', 'double precision') THEN 'float' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'numeric%' THEN 'decimal' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('text', 'bpchar', 'name', 'uuid') OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'character%' THEN 'string' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" LIKE 'timestamp%' OR ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'date' THEN 'timestamp' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" = 'interval' THEN 'duration' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('json', 'jsonb') THEN 'json' WHEN ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" IN ('record', 'hstore') THEN 'object' ELSE ");
-            write_type_expr(arg, out, ctx, alias, depth)?;
+            write_type_expr(arg, out, ctx, env, depth)?;
             out.push_str(" END");
         }
     }
@@ -2241,6 +2344,97 @@ mod tests {
         assert!(!plan.sql.contains("\"events\".\"ts\""));
         assert!(!plan.sql.contains("json_extract_string"));
         assert!(!plan.sql.contains("event_name"));
+    }
+
+    #[test]
+    fn attrs_paths_compile_to_dialect_json_extraction() {
+        let query = r#"from events | where attrs.region = "us-east" and attrs.http.host = "api.loza.dev" | summarize count() by attrs.http.host | sort attrs.http.host asc"#;
+        let pipeline = crate::parse(query).unwrap();
+
+        // DuckDB
+        let mut duckdb_opts = crate::ir::AnalysisOptions::duckdb();
+        duckdb_opts.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
+        let duckdb_typed = crate::ir::analyze(&pipeline, &duckdb_opts).unwrap();
+        let duckdb_sql = render(&duckdb_typed, Target::DuckDB).unwrap().sql;
+        assert!(
+            duckdb_sql.contains("json_extract_string(q.\"attrs\", '$.region')"),
+            "unexpected DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql.contains("json_extract_string(q.\"attrs\", '$.http.host')"),
+            "unexpected DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql
+                .contains("json_extract_string(q.\"attrs\", '$.http.host') AS \"attrs.http.host\""),
+            "expected aliased attrs group in DuckDB SQL: {duckdb_sql}"
+        );
+        assert!(
+            duckdb_sql.contains("ORDER BY q.\"attrs.http.host\" ASC"),
+            "expected post-aggregate sort to reference materialized alias in DuckDB SQL: {duckdb_sql}"
+        );
+
+        // ClickHouse
+        let mut ch_opts = crate::ir::AnalysisOptions::clickhouse();
+        ch_opts.schema = crate::schema::Schema::loza_v1(Target::ClickHouse);
+        let ch_typed = crate::ir::analyze(&pipeline, &ch_opts).unwrap();
+        let ch_sql = render(&ch_typed, Target::ClickHouse).unwrap().sql;
+        assert!(
+            ch_sql.contains("JSONExtract(q.`attrs`, 'region', 'Nullable(String)')"),
+            "unexpected ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
+            "unexpected ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains(
+                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `attrs.http.host`"
+            ),
+            "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("GROUP BY JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
+            "expected unaliased GROUP BY expression in ClickHouse SQL: {ch_sql}"
+        );
+
+        // PostgreSQL
+        let mut pg_opts = crate::ir::AnalysisOptions::postgres();
+        pg_opts.schema = crate::schema::Schema::loza_v1(Target::PostgreSQL);
+        let pg_typed = crate::ir::analyze(&pipeline, &pg_opts).unwrap();
+        let pg_sql = render(&pg_typed, Target::PostgreSQL).unwrap().sql;
+        assert!(
+            pg_sql.contains("(q.\"attrs\"::jsonb #>> ARRAY['region'])"),
+            "unexpected PostgreSQL SQL: {pg_sql}"
+        );
+        assert!(
+            pg_sql.contains("(q.\"attrs\"::jsonb #>> ARRAY['http', 'host'])"),
+            "unexpected PostgreSQL SQL: {pg_sql}"
+        );
+        assert!(
+            pg_sql
+                .contains("(q.\"attrs\"::jsonb #>> ARRAY['http', 'host']) AS \"attrs.http.host\""),
+            "expected aliased attrs group in PostgreSQL SQL: {pg_sql}"
+        );
+    }
+
+    #[test]
+    fn attrs_reference_returns_lql102_after_summarize_or_project_drops_attrs() {
+        let mut options = crate::ir::AnalysisOptions::duckdb();
+        options.schema = crate::schema::Schema::loza_v1(Target::DuckDB);
+
+        let after_summarize = crate::parse(
+            r#"from events | summarize count() by service | where attrs.region = "us-east""#,
+        )
+        .unwrap();
+        let err = crate::ir::analyze(&after_summarize, &options).unwrap_err();
+        assert_eq!(err.diagnostics[0].code, "LQL102");
+
+        let after_project =
+            crate::parse(r#"from events | project service, level | where attrs.http.host = "api""#)
+                .unwrap();
+        let err = crate::ir::analyze(&after_project, &options).unwrap_err();
+        assert_eq!(err.diagnostics[0].code, "LQL102");
     }
 
     #[test]

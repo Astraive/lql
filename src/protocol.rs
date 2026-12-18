@@ -342,7 +342,11 @@ fn schema_for_query(
     if document.is_null() {
         return Ok(Cow::Borrowed(Schema::default_ref(target)));
     }
-    let Some(crate::Statement::From(source)) = pipeline.statements.first() else {
+    let Some(crate::Statement::From(source)) = pipeline
+        .statements
+        .iter()
+        .find(|statement| !matches!(statement, crate::Statement::Let { .. }))
+    else {
         return Err("query must start with a source".to_string());
     };
     let source_name = match source {

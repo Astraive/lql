@@ -26,8 +26,8 @@ use crate::ast::Literal;
 use std::collections::HashSet;
 
 pub use ast::{
-    AggExpr, Expr, NullsOrder, Order, ParsedPipeline, Pipeline, Source, SpannedParsedPipeline,
-    Statement,
+    AggExpr, Expr, ExtendAssignment, NullsOrder, Order, ParsedPipeline, Pipeline, RenameAssignment,
+    Source, SpannedParsedPipeline, Statement,
 };
 pub use catalog::{
     language_catalog, language_catalog_json, AritySpec, FunctionCatalogEntry, LanguageCatalog,
@@ -40,8 +40,8 @@ pub use explain::{CapabilityDecision, ExplainPlan, ExplainStage, RedactedParamet
 pub use format::FormatResult;
 pub use functions::FunctionMetadata;
 pub use ir::{
-    analyze, AnalysisOptions, QueryPolicy, RelationNode, TypedColumn, TypedExpr, TypedPipeline,
-    ValueType,
+    analyze, AnalysisOptions, QueryPolicy, RelationNode, TypedAssignment, TypedColumn, TypedExpr,
+    TypedPipeline, ValueType,
 };
 pub use limits::{CompileBudget, CompileLimits};
 pub use optimize::optimize;
@@ -340,15 +340,20 @@ fn resolve_schema<'a>(
             Ok(std::borrow::Cow::Borrowed(Schema::default_ref(target)))
         }
         SchemaSource::Document(document) => {
-            let first_statement_span = node_spans
+            let from_index = pipeline
                 .statements
-                .first()
+                .iter()
+                .position(|statement| !matches!(statement, Statement::Let { .. }))
+                .unwrap_or(0);
+            let from_statement_span = node_spans
+                .statements
+                .get(from_index)
                 .map_or_else(|| Span::empty(0), |statement| statement.span);
-            let Some(Statement::From(source)) = pipeline.statements.first() else {
+            let Some(Statement::From(source)) = pipeline.statements.get(from_index) else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL100",
                     "query must start with a source",
-                    Some(first_statement_span),
+                    Some(from_statement_span),
                 )));
             };
             let source_name = match source {
@@ -359,9 +364,9 @@ fn resolve_schema<'a>(
             };
             let source_span = node_spans
                 .statements
-                .first()
+                .get(from_index)
                 .and_then(|statement| statement.source)
-                .unwrap_or(first_statement_span);
+                .unwrap_or(from_statement_span);
             Schema::from_document(document, source_name)
                 .map(std::borrow::Cow::Owned)
                 .map_err(|error| {
@@ -890,7 +895,7 @@ fn bind_pipeline(
             Statement::Where(expr) => bind_expr(expr, parameters, &mut span_cursor, budget)?,
             Statement::Summarize { aggregations, by } => {
                 for aggregation in aggregations {
-                    if let Some(expr) = &mut aggregation.arg {
+                    for expr in &mut aggregation.args {
                         bind_expr(expr, parameters, &mut span_cursor, budget)?;
                     }
                 }
@@ -911,15 +916,20 @@ fn bind_pipeline(
                     bind_expr(expr, parameters, &mut span_cursor, budget)?;
                 }
             }
-            Statement::Extend { expr, .. } => {
-                bind_expr(expr, parameters, &mut span_cursor, budget)?
+            Statement::Extend { assignments } => {
+                for assignment in assignments {
+                    bind_expr(&mut assignment.expr, parameters, &mut span_cursor, budget)?;
+                }
             }
+            Statement::Let { expr, .. } => bind_expr(expr, parameters, &mut span_cursor, budget)?,
             Statement::Top { by, .. } => {
                 for expr in by {
                     bind_expr(expr, parameters, &mut span_cursor, budget)?;
                 }
             }
             Statement::From(_)
+            | Statement::ProjectAway(_)
+            | Statement::ProjectRename(_)
             | Statement::Limit(_)
             | Statement::Offset(_)
             | Statement::Timeseries { .. } => {}
@@ -945,7 +955,7 @@ pub(crate) fn collect_statement_parameters(
         }
         Statement::Summarize { aggregations, by } => {
             for aggregation in aggregations {
-                if let Some(expr) = &aggregation.arg {
+                for expr in &aggregation.args {
                     collect_expr_parameters(expr, used, total_references, budget)?;
                 }
             }
@@ -958,7 +968,12 @@ pub(crate) fn collect_statement_parameters(
                 collect_expr_parameters(expr, used, total_references, budget)?;
             }
         }
-        Statement::Extend { expr, .. } => {
+        Statement::Extend { assignments } => {
+            for assignment in assignments {
+                collect_expr_parameters(&assignment.expr, used, total_references, budget)?;
+            }
+        }
+        Statement::Let { expr, .. } => {
             collect_expr_parameters(expr, used, total_references, budget)?;
         }
         Statement::Top { by, .. } => {
@@ -967,6 +982,8 @@ pub(crate) fn collect_statement_parameters(
             }
         }
         Statement::From(_)
+        | Statement::ProjectAway(_)
+        | Statement::ProjectRename(_)
         | Statement::Limit(_)
         | Statement::Offset(_)
         | Statement::Timeseries { .. } => {}

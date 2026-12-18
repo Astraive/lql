@@ -1,4 +1,4 @@
-use crate::functions::{Arity, ReturnType, FUNCTION_CATALOG};
+use crate::functions::{Arity, ReturnType, AGGREGATE_CATALOG, FUNCTION_CATALOG};
 use crate::ir::ValueType;
 use crate::lexer::{
     SymbolicOperatorCategory, WordCategory, DURATION_UNIT_SPECS, LINE_COMMENT_PREFIX,
@@ -183,10 +183,9 @@ pub fn language_manifest() -> LanguageManifest {
         .map(|spec| spec.canonical.to_string())
         .collect();
 
-    let aggregates: Vec<String> = WORD_SPECS
+    let aggregates: Vec<String> = AGGREGATE_CATALOG
         .iter()
-        .filter(|spec| spec.category == WordCategory::Aggregate)
-        .map(|spec| spec.canonical.to_string())
+        .map(|sig| sig.name.to_string())
         .collect();
 
     let infix_operators: Vec<String> = WORD_SPECS
@@ -204,6 +203,13 @@ pub fn language_manifest() -> LanguageManifest {
                 category: category_name(spec.category).to_string(),
             })
         })
+        .chain(AGGREGATE_CATALOG.iter().flat_map(|sig| {
+            sig.aliases.iter().map(move |alias| AliasEntry {
+                alias: (*alias).to_string(),
+                canonical: sig.name.to_string(),
+                category: "aggregate".to_string(),
+            })
+        }))
         .collect();
 
     let duration_units: Vec<String> = DURATION_UNIT_SPECS
@@ -296,10 +302,10 @@ mod tests {
     fn manifest_exports_complete_compiler_tables() {
         let manifest = language_manifest();
 
-        assert_eq!(manifest.functions.len(), 25);
-        assert_eq!(manifest.aggregates.len(), 12);
+        assert_eq!(manifest.functions.len(), FUNCTION_CATALOG.len());
+        assert_eq!(manifest.aggregates.len(), AGGREGATE_CATALOG.len());
         assert_eq!(manifest.canonical_fields.len(), 85);
-        assert_eq!(manifest.aliases.len(), 16);
+        assert_eq!(manifest.aliases.len(), 15);
         assert_eq!(manifest.comments.line, "#");
         assert!(manifest.comments.block.is_none());
         assert_eq!(manifest.parameters.prefix, "$");
@@ -307,13 +313,30 @@ mod tests {
             manifest.keywords.contains(&"ago".to_string()),
             "reserved word 'ago' must be present in manifest keywords"
         );
+        assert!(
+            manifest.keywords.contains(&"let".to_string()),
+            "reserved word 'let' must be present in manifest keywords"
+        );
+        assert!(
+            !manifest.aliases.iter().any(|a| a.alias == "dcountif"),
+            "removed alias 'dcountif' must not be present in manifest aliases"
+        );
 
-        // Verify all 25 functions match FUNCTION_CATALOG
+        // Verify all functions match FUNCTION_CATALOG
         let fn_names: Vec<&str> = manifest.functions.iter().map(|f| f.name.as_str()).collect();
         for sig in FUNCTION_CATALOG {
             assert!(
                 fn_names.contains(&sig.name),
                 "missing function {}",
+                sig.name
+            );
+        }
+
+        // Verify all aggregates match AGGREGATE_CATALOG
+        for sig in AGGREGATE_CATALOG {
+            assert!(
+                manifest.aggregates.iter().any(|name| name == sig.name),
+                "missing aggregate {}",
                 sig.name
             );
         }

@@ -21,6 +21,8 @@ fn every_catalog_builtin_renders_for_all_targets() {
         ParamType::Timestamp => "timestamp",
         ParamType::Duration => "1h",
         ParamType::Array => "split(\"a,b\", \",\")",
+        ParamType::ObjectOrDynamic => "attrs",
+        ParamType::DatePartLiteral => "\"hour\"",
     };
 
     for signature in FUNCTION_CATALOG {
@@ -2105,12 +2107,15 @@ fn find_scan_node(node: &lql::RelationNode) -> &lql::RelationNode {
         lql::RelationNode::Filter { input, .. }
         | lql::RelationNode::Extend { input, .. }
         | lql::RelationNode::Project { input, .. }
+        | lql::RelationNode::ProjectAway { input, .. }
+        | lql::RelationNode::ProjectRename { input, .. }
         | lql::RelationNode::Aggregate { input, .. }
         | lql::RelationNode::Distinct { input, .. }
         | lql::RelationNode::Sort { input, .. }
         | lql::RelationNode::Limit { input, .. }
         | lql::RelationNode::Offset { input, .. }
-        | lql::RelationNode::TimeSeries { input, .. } => find_scan_node(input),
+        | lql::RelationNode::TimeSeries { input, .. }
+        | lql::RelationNode::Let { input, .. } => find_scan_node(input),
     }
 }
 
@@ -2530,6 +2535,259 @@ fn scoped_queries_with_restrictive_allowlist_filter_before_pruning_across_all_ta
 }
 
 #[test]
+fn dcountif_is_rejected_with_diagnostic_and_exact_span() {
+    let query = r#"from events | summarize dcountif(service, level = "error") by environment"#;
+    let expected_start = query.find("dcountif").unwrap();
+    let expected_end = expected_start + "dcountif".len();
+
+    for target in Target::ALL {
+        let bundle = render_query(query, target).unwrap_err();
+        assert_eq!(bundle.diagnostics.len(), 1, "target={target:?}");
+        let diag = &bundle.diagnostics[0];
+        assert_eq!(diag.code, "LQL101", "target={target:?}: {diag:?}");
+        assert!(
+            diag.message.contains("dcountif"),
+            "target={target:?}: {}",
+            diag.message
+        );
+        let span = diag.primary_span.expect("expected exact source span");
+        assert_eq!(span.start, expected_start, "target={target:?}: {span:?}");
+        assert!(
+            span.end >= expected_end,
+            "target={target:?}: span {span:?} should cover dcountif"
+        );
+    }
+}
+
+#[test]
+fn conditional_aggregates_countif_and_sumif_render_across_targets() {
+    let query = r#"from events | summarize errors = countif(level = "error"), err_ms = sumif(duration_ms, level = "error") by service"#;
+
+    let duck = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duck.sql
+            .contains(r#"COUNT(*) FILTER (WHERE (q."level" = ?)) AS "errors""#),
+        "{}",
+        duck.sql
+    );
+    assert!(
+        duck.sql
+            .contains(r#"SUM(q."duration_ms") FILTER (WHERE (q."level" = ?)) AS "err_ms""#),
+        "{}",
+        duck.sql
+    );
+    assert_eq!(duck.parameters.len(), 2);
+    assert_eq!(duck.parameters[0].value, serde_json::json!("error"));
+    assert_eq!(duck.parameters[1].value, serde_json::json!("error"));
+
+    let ch = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        ch.sql
+            .contains("countIf((q.`level` = {p0:String})) AS `errors`"),
+        "{}",
+        ch.sql
+    );
+    assert!(
+        ch.sql
+            .contains("sumIf(q.`duration_ms`, (q.`level` = {p1:String})) AS `err_ms`"),
+        "{}",
+        ch.sql
+    );
+    assert_eq!(ch.parameters.len(), 2);
+
+    let pg = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        pg.sql
+            .contains(r#"COUNT(*) FILTER (WHERE (q."level" = $1)) AS "errors""#),
+        "{}",
+        pg.sql
+    );
+    assert!(
+        pg.sql
+            .contains(r#"SUM(q."duration_ms") FILTER (WHERE (q."level" = $2)) AS "err_ms""#),
+        "{}",
+        pg.sql
+    );
+    assert_eq!(pg.parameters.len(), 2);
+
+    // Output schema types and nullability
+    let errors_col = duck
+        .output_schema
+        .iter()
+        .find(|c| c.name == "errors")
+        .unwrap();
+    assert_eq!(errors_col.field_type, ValueType::Int);
+    assert!(!errors_col.nullable);
+
+    let err_ms_col = duck
+        .output_schema
+        .iter()
+        .find(|c| c.name == "err_ms")
+        .unwrap();
+    assert_eq!(err_ms_col.field_type, ValueType::Int);
+    assert!(err_ms_col.nullable);
+
+    // Type errors: non-bool predicate and non-numeric value
+    assert!(render_query("from events | summarize countif(service)", Target::DuckDB).is_err());
+    assert!(render_query(
+        r#"from events | summarize sumif(service, level = "error")"#,
+        Target::DuckDB
+    )
+    .is_err());
+}
+
+#[test]
+fn arg_min_and_arg_max_render_across_targets_and_preserve_value_type() {
+    let query = "from events | summarize fastest = arg_min(event_id, duration_ms), slowest = arg_max(event_id, duration_ms) by service";
+
+    let duck = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duck.sql
+            .contains(r#"arg_min(q."event_id", q."duration_ms") AS "fastest""#),
+        "{}",
+        duck.sql
+    );
+    assert!(
+        duck.sql
+            .contains(r#"arg_max(q."event_id", q."duration_ms") AS "slowest""#),
+        "{}",
+        duck.sql
+    );
+
+    let ch = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        ch.sql
+            .contains("argMin(q.`event_id`, q.`duration_ms`) AS `fastest`"),
+        "{}",
+        ch.sql
+    );
+    assert!(
+        ch.sql
+            .contains("argMax(q.`event_id`, q.`duration_ms`) AS `slowest`"),
+        "{}",
+        ch.sql
+    );
+
+    let pg = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        pg.sql.contains(
+            r#"(array_agg(q."event_id" ORDER BY q."duration_ms" ASC NULLS LAST) FILTER (WHERE q."duration_ms" IS NOT NULL))[1] AS "fastest""#
+        ),
+        "{}",
+        pg.sql
+    );
+    assert!(
+        pg.sql.contains(
+            r#"(array_agg(q."event_id" ORDER BY q."duration_ms" DESC NULLS LAST) FILTER (WHERE q."duration_ms" IS NOT NULL))[1] AS "slowest""#
+        ),
+        "{}",
+        pg.sql
+    );
+
+    for col_name in ["fastest", "slowest"] {
+        let col = duck
+            .output_schema
+            .iter()
+            .find(|c| c.name == col_name)
+            .unwrap();
+        assert_eq!(col.field_type, ValueType::String);
+        assert!(col.nullable);
+    }
+
+    // Dynamic ordering key is rejected without explicit cast
+    assert!(render_query(
+        r#"from events | summarize arg_max(event_id, get(attrs, "latency"))"#,
+        Target::DuckDB
+    )
+    .is_err());
+}
+
+#[test]
+fn histogram_renders_parameterized_on_duckdb_and_clickhouse_and_rejects_postgres() {
+    let one_arg = "from events | summarize buckets = histogram(duration_ms) by service";
+    let two_arg = "from events | summarize buckets = histogram(duration_ms, 20) by service";
+
+    let duck1 = render_query(one_arg, Target::DuckDB).unwrap();
+    assert!(
+        duck1
+            .sql
+            .contains(r#"histogram(q."duration_ms") AS "buckets""#),
+        "{}",
+        duck1.sql
+    );
+    assert!(duck1.parameters.is_empty());
+
+    let duck2 = render_query(two_arg, Target::DuckDB).unwrap();
+    assert!(
+        duck2.sql.contains(
+            r#"histogram(q."duration_ms", equi_width_bins(MIN(q."duration_ms"), MAX(q."duration_ms"), ?)) AS "buckets""#
+        ),
+        "{}",
+        duck2.sql
+    );
+    assert_eq!(duck2.parameters.len(), 1);
+    assert_eq!(duck2.parameters[0].value, serde_json::json!(20));
+
+    let ch1 = render_query(one_arg, Target::ClickHouse).unwrap();
+    assert!(
+        ch1.sql
+            .contains("histogram({p0:Int64})(q.`duration_ms`) AS `buckets`"),
+        "{}",
+        ch1.sql
+    );
+    assert_eq!(ch1.parameters.len(), 1);
+    assert_eq!(ch1.parameters[0].value, serde_json::json!(10));
+
+    let ch2 = render_query(two_arg, Target::ClickHouse).unwrap();
+    assert!(
+        ch2.sql
+            .contains("histogram({p0:Int64})(q.`duration_ms`) AS `buckets`"),
+        "{}",
+        ch2.sql
+    );
+    assert_eq!(ch2.parameters.len(), 1);
+    assert_eq!(ch2.parameters[0].value, serde_json::json!(20));
+
+    // PostgreSQL returns structured capability error LQL202
+    let pg_err = render_query(two_arg, Target::PostgreSQL).unwrap_err();
+    assert_eq!(pg_err.diagnostics[0].code, "LQL202");
+    assert!(pg_err.diagnostics[0].message.contains("histogram"));
+    assert!(pg_err.diagnostics[0].primary_span.is_some());
+
+    // Invalid bucket count or non-numeric input rejected
+    assert!(render_query(
+        "from events | summarize histogram(duration_ms, 0)",
+        Target::DuckDB
+    )
+    .is_err());
+    assert!(render_query(
+        "from events | summarize histogram(service, 10)",
+        Target::DuckDB
+    )
+    .is_err());
+}
+
+#[test]
+fn null_helpers_is_null_and_is_not_null_render_across_targets() {
+    let query = r#"from events | where is_not_null(get(attrs, "region")) | project no_svc = is_null(service)"#;
+    for target in Target::ALL {
+        let plan = render_query(query, target).unwrap();
+        let expected_is_null = match target {
+            Target::ClickHouse => "(q.`service` IS NULL)",
+            Target::DuckDB | Target::PostgreSQL => r#"(q."service" IS NULL)"#,
+        };
+        assert!(plan.sql.contains("IS NOT NULL"), "{target:?}: {}", plan.sql);
+        assert!(
+            plan.sql.contains(expected_is_null),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert_eq!(plan.output_schema[0].field_type, ValueType::Bool);
+        assert!(!plan.output_schema[0].nullable);
+    }
+}
+
+#[test]
 fn ambiguous_duplicate_columns_are_rejected_after_project_and_distinct() {
     let options = lql::AnalysisOptions::duckdb();
 
@@ -2604,6 +2862,143 @@ fn utf8_byte_spans_and_unexpected_char_offsets_are_exact() {
             assert_eq!(pos, expected_pos);
         }
         other => panic!("expected UnexpectedChar, got {other:?}"),
+    }
+}
+
+#[test]
+fn date_part_renders_across_targets_and_rejects_invalid_parts() {
+    let query = r#"from events | project hr = date_part("hour", timestamp)"#;
+
+    let duck = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duck.sql.contains(r#"date_part(?, q."timestamp") AS "hr""#),
+        "{}",
+        duck.sql
+    );
+    assert_eq!(duck.parameters.len(), 1);
+    assert_eq!(duck.parameters[0].value, serde_json::json!("hour"));
+    assert_eq!(duck.output_schema[0].field_type, ValueType::Int);
+
+    let pg = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        pg.sql
+            .contains(r#"CAST(date_part($1, q."timestamp") AS BIGINT) AS "hr""#),
+        "{}",
+        pg.sql
+    );
+    assert_eq!(pg.parameters.len(), 1);
+    assert_eq!(pg.parameters[0].value, serde_json::json!("hour"));
+
+    let ch = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        ch.sql.contains("toHour(q.`timestamp`) AS `hr`"),
+        "{}",
+        ch.sql
+    );
+    assert!(ch.parameters.is_empty());
+
+    // Invalid date_part name or non-timestamp argument rejected
+    assert!(render_query(
+        r#"from events | project date_part("century", timestamp)"#,
+        Target::DuckDB
+    )
+    .is_err());
+    assert!(render_query(
+        r#"from events | project date_part("hour", duration_ms)"#,
+        Target::DuckDB
+    )
+    .is_err());
+}
+
+#[test]
+fn dynamic_get_returns_nullable_dynamic_and_enforces_explicit_casts() {
+    let query = r#"from events | project region = get(attrs, "region")"#;
+
+    let duck = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duck.sql
+            .contains(r#"json_extract(q."attrs", ?) AS "region""#),
+        "{}",
+        duck.sql
+    );
+    assert_eq!(duck.parameters.len(), 1);
+    assert_eq!(duck.parameters[0].value, serde_json::json!("region"));
+    assert_eq!(duck.output_schema[0].field_type, ValueType::Dynamic);
+    assert!(duck.output_schema[0].nullable);
+
+    let ch = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        ch.sql
+            .contains("JSONExtractRaw(q.`attrs`, {p0:String}) AS `region`"),
+        "{}",
+        ch.sql
+    );
+    assert_eq!(ch.parameters[0].value, serde_json::json!("region"));
+
+    let pg = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        pg.sql.contains(r#"(q."attrs"::jsonb -> $1) AS "region""#),
+        "{}",
+        pg.sql
+    );
+    assert_eq!(pg.parameters[0].value, serde_json::json!("region"));
+
+    // Uncast dynamic values are rejected for numeric, boolean, time, and ordering ops
+    let invalid_queries = [
+        r#"from events | project get(attrs, "ms") + 1"#,
+        r#"from events | where get(attrs, "flag")"#,
+        r#"from events | where not get(attrs, "flag")"#,
+        r#"from events | summarize countif(get(attrs, "flag"))"#,
+        r#"from events | project date_part("hour", get(attrs, "ts"))"#,
+        r#"from events | where get(attrs, "ms") > 10"#,
+        r#"from events | where get(attrs, "ms") between 1 and 10"#,
+    ];
+    for bad in invalid_queries {
+        assert!(
+            render_query(bad, Target::DuckDB).is_err(),
+            "expected dynamic cast error for: {bad}"
+        );
+    }
+
+    // Explicit casts succeed across all targets
+    let cast_query = r#"from events | where to_int(get(attrs, "ms")) > 10 and to_string(get(attrs, "region")) = "us-east" | project service"#;
+    for target in Target::ALL {
+        let plan = render_query(cast_query, target).unwrap();
+        assert_eq!(plan.parameters.len(), 4, "target={target:?}");
+    }
+}
+
+#[test]
+fn sort_by_nulls_first_and_nulls_last_render_across_targets() {
+    let multi =
+        "from events | sort by duration_ms desc nulls last, service asc nulls first | limit 5";
+    let single = "from events | sort duration_ms asc nulls first | limit 5";
+
+    for target in Target::ALL {
+        let plan = render_query(multi, target).unwrap();
+        let expected_multi = match target {
+            Target::ClickHouse => {
+                "ORDER BY q.`duration_ms` DESC NULLS LAST, q.`service` ASC NULLS FIRST"
+            }
+            Target::DuckDB | Target::PostgreSQL => {
+                r#"ORDER BY q."duration_ms" DESC NULLS LAST, q."service" ASC NULLS FIRST"#
+            }
+        };
+        assert!(
+            plan.sql.contains(expected_multi),
+            "{target:?}: {}",
+            plan.sql
+        );
+        let plan_single = render_query(single, target).unwrap();
+        let expected_single = match target {
+            Target::ClickHouse => "ORDER BY q.`duration_ms` ASC NULLS FIRST",
+            Target::DuckDB | Target::PostgreSQL => r#"ORDER BY q."duration_ms" ASC NULLS FIRST"#,
+        };
+        assert!(
+            plan_single.sql.contains(expected_single),
+            "{target:?}: {}",
+            plan_single.sql
+        );
     }
 }
 
@@ -2821,6 +3216,225 @@ fn canonical_loza_v1_scan_and_extend_then_where_omit_synthetic_ts() {
             "PostgreSQL ({query}): {postgres}"
         );
     }
+}
+
+#[test]
+fn project_away_removes_columns_and_validates_errors() {
+    let query = "from events | project service, level, duration_ms | project-away level";
+    for target in Target::ALL {
+        let plan = render_query(query, target).unwrap();
+        let names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["service", "duration_ms"]);
+        let expected = match target {
+            Target::ClickHouse => {
+                "SELECT q.`service` AS `service`, q.`duration_ms` AS `duration_ms`"
+            }
+            Target::DuckDB | Target::PostgreSQL => {
+                r#"SELECT q."service" AS "service", q."duration_ms" AS "duration_ms""#
+            }
+        };
+        assert!(plan.sql.contains(expected), "{target:?}: {}", plan.sql);
+    }
+
+    // Downstream reference to removed column fails
+    assert!(render_query(
+        r#"from events | project-away service | where service = "api""#,
+        Target::DuckDB
+    )
+    .is_err());
+    // Duplicate column in project-away fails
+    assert!(render_query(
+        "from events | project-away service, service",
+        Target::DuckDB
+    )
+    .is_err());
+    // Unknown column in project-away fails
+    assert!(render_query("from events | project-away nonexistent_col", Target::DuckDB).is_err());
+    // Removing every column fails
+    assert!(render_query(
+        "from events | project service | project-away service",
+        Target::DuckDB
+    )
+    .is_err());
+}
+
+#[test]
+fn project_rename_renames_columns_and_validates_errors() {
+    let query = r#"from events | project service, duration_ms | project-rename svc = service, ms = duration_ms | where svc = "api""#;
+    for target in Target::ALL {
+        let plan = render_query(query, target).unwrap();
+        let names: Vec<&str> = plan.output_schema.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["svc", "ms"]);
+        let expected = match target {
+            Target::ClickHouse => "SELECT q.`service` AS `svc`, q.`duration_ms` AS `ms`",
+            Target::DuckDB | Target::PostgreSQL => {
+                r#"SELECT q."service" AS "svc", q."duration_ms" AS "ms""#
+            }
+        };
+        assert!(plan.sql.contains(expected), "{target:?}: {}", plan.sql);
+    }
+
+    // Old name is no longer available downstream
+    assert!(render_query(
+        r#"from events | project-rename svc = service | where service = "api""#,
+        Target::DuckDB
+    )
+    .is_err());
+    // Missing source column rejected
+    assert!(render_query(
+        "from events | project-rename x = missing_col",
+        Target::DuckDB
+    )
+    .is_err());
+    // Duplicate target name rejected
+    assert!(render_query(
+        "from events | project-rename x = service, x = level",
+        Target::DuckDB
+    )
+    .is_err());
+    // Collision with existing unrenamed column rejected
+    assert!(render_query(
+        "from events | project-rename level = service",
+        Target::DuckDB
+    )
+    .is_err());
+}
+
+#[test]
+fn multi_assignment_extend_adds_columns_and_rejects_duplicates_and_shadowing() {
+    let query = r#"from events | extend latency_s = duration_ms / 1000.0, is_err = level = "error" | project service, latency_s, is_err"#;
+    for target in Target::ALL {
+        let plan = render_query(query, target).unwrap();
+        assert_eq!(plan.output_schema[1].name, "latency_s");
+        assert_eq!(plan.output_schema[1].field_type, ValueType::Float);
+        assert_eq!(plan.output_schema[2].name, "is_err");
+        assert_eq!(plan.output_schema[2].field_type, ValueType::Bool);
+    }
+
+    // Duplicate alias in multi-assignment extend rejected
+    assert!(render_query("from events | extend a = 1, a = 2", Target::DuckDB).is_err());
+    // Shadowing existing column in multi-assignment extend rejected
+    assert!(render_query(
+        r#"from events | extend service = "x", extra = 1"#,
+        Target::DuckDB
+    )
+    .is_err());
+}
+
+#[test]
+fn let_bindings_leading_and_piped_scope_and_validation() {
+    let leading = r#"let threshold = 500; let err = "error"; from events | where duration_ms > threshold and level = err | project service"#;
+    for target in Target::ALL {
+        let plan = render_query(leading, target).unwrap();
+        assert_eq!(plan.parameters.len(), 2, "target={target:?}");
+        assert_eq!(plan.parameters[0].value, serde_json::json!(500));
+        assert_eq!(plan.parameters[1].value, serde_json::json!("error"));
+    }
+
+    let piped = r#"from events | let slow = duration_ms > 1000 | summarize slow_count = countif(slow) by service"#;
+    for target in Target::ALL {
+        let plan = render_query(piped, target).unwrap();
+        assert_eq!(plan.parameters.len(), 1, "target={target:?}");
+        assert_eq!(plan.parameters[0].value, serde_json::json!(1000));
+    }
+
+    // Duplicate let rejected
+    assert!(render_query(
+        "let x = 1; let x = 2; from events | project x",
+        Target::DuckDB
+    )
+    .is_err());
+    // Cyclic self-reference rejected
+    assert!(render_query("let x = x + 1; from events | project x", Target::DuckDB).is_err());
+    // Let referencing column dropped by project-away fails when used downstream
+    assert!(render_query(
+        r#"from events | let s = service | project-away service | where s = "api""#,
+        Target::DuckDB
+    )
+    .is_err());
+}
+
+#[test]
+fn end_to_end_incident_triage_and_wide_event_scenarios() {
+    let incident = r#"
+        let err_level = "error";
+        from events
+        | extend hour = date_part("hour", timestamp), is_err = level = err_level
+        | summarize errors = countif(is_err), peak_trace = arg_max(event_id, duration_ms) by service, hour
+        | sort by errors desc, service asc nulls last
+        | limit 20
+    "#;
+    let wide_event = r#"
+        from events
+        | where is_not_null(get(attrs, "region"))
+        | extend region = to_string(get(attrs, "region")), latency_ms = to_int(get(attrs, "latency_ms"))
+        | where latency_ms > 100
+        | project service, region, latency_ms, level
+        | project-away level
+        | project-rename svc = service
+        | sort by latency_ms desc nulls last
+    "#;
+
+    for target in Target::ALL {
+        let plan1 = render_query(incident, target).unwrap();
+        assert!(!plan1.sql.is_empty());
+        assert_eq!(plan1.output_schema.len(), 4);
+
+        let plan2 = render_query(wide_event, target).unwrap();
+        let names: Vec<&str> = plan2
+            .output_schema
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["svc", "region", "latency_ms"]);
+    }
+}
+
+#[test]
+fn policy_enforcement_for_new_aggregates_helpers_and_stages() {
+    let policy = QueryPolicy {
+        allowed_sources: vec!["events".to_string()],
+        allowed_fields: vec!["service".to_string(), "duration_ms".to_string()],
+        sensitive_fields: vec!["message".to_string()],
+        ..QueryPolicy::default()
+    };
+    let schema = Schema::default_for(Target::DuckDB);
+
+    let forbidden = [
+        r#"from events | summarize countif(message = "secret") by service"#,
+        r#"from events | summarize sumif(duration_ms, message = "secret") by service"#,
+        r#"from events | summarize arg_max(message, duration_ms) by service"#,
+        r#"from events | project is_null(message)"#,
+        r#"from events | project-rename msg = message"#,
+        r#"from events | let m = message | project m"#,
+        r#"from events | project get(attrs, "region")"#,
+    ];
+    let empty_obj = serde_json::json!({});
+    for query in forbidden {
+        assert!(
+            compile_with_policy(
+                query,
+                Target::DuckDB,
+                &empty_obj,
+                &empty_obj,
+                schema.clone(),
+                policy.clone(),
+            )
+            .is_err(),
+            "policy should reject: {query}"
+        );
+    }
+
+    let allowed = r#"from events | let slow = duration_ms > 100 | summarize countif(slow) by service | project-rename svc = service"#;
+    assert!(compile_with_policy(
+        allowed,
+        Target::DuckDB,
+        &empty_obj,
+        &empty_obj,
+        schema,
+        policy,
+    )
+    .is_ok());
 }
 
 #[test]

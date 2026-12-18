@@ -28,6 +28,7 @@ pub enum Token {
     Distinct,
     Project,
     Extend,
+    Let,
     Top,
     Timeseries,
     As,
@@ -47,36 +48,24 @@ pub enum Token {
     EndsWith,
     Matches,
     Ago,
-    // Aggregation functions
-    Count,
-    Sum,
-    Avg,
-    Min,
-    Max,
-    P50,
-    P95,
-    P99,
-    Percentile,
-    DCount,
-    First,
-    Last,
 
     // Operators
-    Eq,      // =
-    Neq,     // !=
-    Gt,      // >
-    Lt,      // <
-    Gte,     // >=
-    Lte,     // <=
-    Plus,    // +
-    Minus,   // -
-    Star,    // *
-    Slash,   // /
-    Percent, // %
-    LParen,  // (
-    RParen,  // )
-    Comma,   // ,
-    Dot,     // .
+    Eq,        // =
+    Neq,       // !=
+    Gt,        // >
+    Lt,        // <
+    Gte,       // >=
+    Lte,       // <=
+    Plus,      // +
+    Minus,     // -
+    Star,      // *
+    Slash,     // /
+    Percent,   // %
+    LParen,    // (
+    RParen,    // )
+    Comma,     // ,
+    Dot,       // .
+    Semicolon, // ;
 
     // Pipe
     Pipe, // |
@@ -110,6 +99,7 @@ impl std::fmt::Display for Token {
             Token::Distinct => f.write_str("distinct"),
             Token::Project => f.write_str("project"),
             Token::Extend => f.write_str("extend"),
+            Token::Let => f.write_str("let"),
             Token::Top => f.write_str("top"),
             Token::Timeseries => f.write_str("timeseries"),
             Token::As => f.write_str("as"),
@@ -129,18 +119,6 @@ impl std::fmt::Display for Token {
             Token::EndsWith => f.write_str("endswith"),
             Token::Matches => f.write_str("matches"),
             Token::Ago => f.write_str("ago"),
-            Token::Count => f.write_str("count"),
-            Token::Sum => f.write_str("sum"),
-            Token::Avg => f.write_str("avg"),
-            Token::Min => f.write_str("min"),
-            Token::Max => f.write_str("max"),
-            Token::P50 => f.write_str("p50"),
-            Token::P95 => f.write_str("p95"),
-            Token::P99 => f.write_str("p99"),
-            Token::Percentile => f.write_str("percentile"),
-            Token::DCount => f.write_str("dcount"),
-            Token::First => f.write_str("first"),
-            Token::Last => f.write_str("last"),
             Token::Eq => f.write_str("="),
             Token::Neq => f.write_str("!="),
             Token::Gt => f.write_str(">"),
@@ -157,6 +135,7 @@ impl std::fmt::Display for Token {
             Token::Comma => f.write_str(","),
             Token::Dot => f.write_str("."),
             Token::Pipe => f.write_str("|"),
+            Token::Semicolon => f.write_str(";"),
         }
     }
 }
@@ -348,6 +327,12 @@ pub const WORD_SPECS: &[WordSpec] = &[
         token: || Token::Extend,
     },
     WordSpec {
+        canonical: "let",
+        aliases: &[],
+        category: WordCategory::Keyword,
+        token: || Token::Let,
+    },
+    WordSpec {
         canonical: "top",
         aliases: &[],
         category: WordCategory::Keyword,
@@ -448,78 +433,6 @@ pub const WORD_SPECS: &[WordSpec] = &[
         aliases: &["ends_with"],
         category: WordCategory::Operator,
         token: || Token::EndsWith,
-    },
-    WordSpec {
-        canonical: "count",
-        aliases: &[],
-        category: WordCategory::Aggregate,
-        token: || Token::Count,
-    },
-    WordSpec {
-        canonical: "sum",
-        aliases: &[],
-        category: WordCategory::Aggregate,
-        token: || Token::Sum,
-    },
-    WordSpec {
-        canonical: "avg",
-        aliases: &["average"],
-        category: WordCategory::Aggregate,
-        token: || Token::Avg,
-    },
-    WordSpec {
-        canonical: "min",
-        aliases: &[],
-        category: WordCategory::Aggregate,
-        token: || Token::Min,
-    },
-    WordSpec {
-        canonical: "max",
-        aliases: &[],
-        category: WordCategory::Aggregate,
-        token: || Token::Max,
-    },
-    WordSpec {
-        canonical: "p50",
-        aliases: &["median"],
-        category: WordCategory::Aggregate,
-        token: || Token::P50,
-    },
-    WordSpec {
-        canonical: "p95",
-        aliases: &[],
-        category: WordCategory::Aggregate,
-        token: || Token::P95,
-    },
-    WordSpec {
-        canonical: "p99",
-        aliases: &[],
-        category: WordCategory::Aggregate,
-        token: || Token::P99,
-    },
-    WordSpec {
-        canonical: "percentile",
-        aliases: &["quantile"],
-        category: WordCategory::Aggregate,
-        token: || Token::Percentile,
-    },
-    WordSpec {
-        canonical: "dcount",
-        aliases: &["dcountif"],
-        category: WordCategory::Aggregate,
-        token: || Token::DCount,
-    },
-    WordSpec {
-        canonical: "first",
-        aliases: &[],
-        category: WordCategory::Aggregate,
-        token: || Token::First,
-    },
-    WordSpec {
-        canonical: "last",
-        aliases: &[],
-        category: WordCategory::Aggregate,
-        token: || Token::Last,
     },
     WordSpec {
         canonical: "true",
@@ -757,6 +670,10 @@ impl<'a> Lexer<'a> {
                     }
                     b'.' => {
                         tokens.push(Token::Dot);
+                        self.pos += 1;
+                    }
+                    b';' => {
+                        tokens.push(Token::Semicolon);
                         self.pos += 1;
                     }
                     b'"' | b'\'' => {
@@ -1266,8 +1183,8 @@ mod tests {
         let tokens =
             tokenize("from events | sort duration_ms desc nulls first, event_id asc nulls last");
         assert!(tokens.contains(&Token::Nulls));
-        assert!(tokens.contains(&Token::First));
-        assert!(tokens.contains(&Token::Last));
+        assert!(tokens.contains(&Token::Ident("first".to_string())));
+        assert!(tokens.contains(&Token::Ident("last".to_string())));
     }
 
     #[test]
@@ -1374,6 +1291,7 @@ mod tests {
             (Token::Distinct, "distinct"),
             (Token::Project, "project"),
             (Token::Extend, "extend"),
+            (Token::Let, "let"),
             (Token::Top, "top"),
             (Token::Timeseries, "timeseries"),
             (Token::As, "as"),
@@ -1393,18 +1311,6 @@ mod tests {
             (Token::EndsWith, "endswith"),
             (Token::Matches, "matches"),
             (Token::Ago, "ago"),
-            (Token::Count, "count"),
-            (Token::Sum, "sum"),
-            (Token::Avg, "avg"),
-            (Token::Min, "min"),
-            (Token::Max, "max"),
-            (Token::P50, "p50"),
-            (Token::P95, "p95"),
-            (Token::P99, "p99"),
-            (Token::Percentile, "percentile"),
-            (Token::DCount, "dcount"),
-            (Token::First, "first"),
-            (Token::Last, "last"),
             (Token::Eq, "="),
             (Token::Neq, "!="),
             (Token::Gt, ">"),
@@ -1421,6 +1327,7 @@ mod tests {
             (Token::Comma, ","),
             (Token::Dot, "."),
             (Token::Pipe, "|"),
+            (Token::Semicolon, ";"),
         ];
 
         let forbidden_variant_names = [

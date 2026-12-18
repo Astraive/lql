@@ -324,6 +324,50 @@ impl ExplainCollector<'_> {
             }
             RelationNode::Extend {
                 input,
+                assignments,
+                columns,
+            } => {
+                self.visit_node(input)?;
+                let mut parts = Vec::with_capacity(assignments.len());
+                for a in assignments {
+                    parts.push(format!("{} = {}", a.name, self.redact_typed_expr(&a.expr)?));
+                }
+                self.stages.push(ExplainStage {
+                    kind: "extend".to_string(),
+                    summary: format!("extend {}", parts.join(", ")),
+                    output_columns: columns.iter().map(|c| c.name.clone()).collect(),
+                });
+            }
+            RelationNode::ProjectAway {
+                input,
+                excluded,
+                columns,
+            } => {
+                self.visit_node(input)?;
+                self.stages.push(ExplainStage {
+                    kind: "project_away".to_string(),
+                    summary: format!("project-away {}", excluded.join(", ")),
+                    output_columns: columns.iter().map(|c| c.name.clone()).collect(),
+                });
+            }
+            RelationNode::ProjectRename {
+                input,
+                renames,
+                columns,
+            } => {
+                self.visit_node(input)?;
+                let items: Vec<String> = renames
+                    .iter()
+                    .map(|(new_name, old_name)| format!("{new_name} = {old_name}"))
+                    .collect();
+                self.stages.push(ExplainStage {
+                    kind: "project_rename".to_string(),
+                    summary: format!("project-rename {}", items.join(", ")),
+                    output_columns: columns.iter().map(|c| c.name.clone()).collect(),
+                });
+            }
+            RelationNode::Let {
+                input,
                 name,
                 expr,
                 columns,
@@ -331,8 +375,8 @@ impl ExplainCollector<'_> {
                 self.visit_node(input)?;
                 let rhs = self.redact_typed_expr(expr)?;
                 self.stages.push(ExplainStage {
-                    kind: "extend".to_string(),
-                    summary: format!("extend {name} = {rhs}"),
+                    kind: "let".to_string(),
+                    summary: format!("let {name} = {rhs}"),
                     output_columns: columns.iter().map(|c| c.name.clone()).collect(),
                 });
             }
@@ -377,28 +421,41 @@ impl ExplainCollector<'_> {
                 self.visit_node(input)?;
                 let mut agg_parts = Vec::new();
                 for agg in aggregations {
-                    let arg = agg
-                        .arg
-                        .as_ref()
+                    let args: Vec<String> = agg
+                        .args
+                        .iter()
                         .map(|e| self.redact_typed_expr(e))
-                        .transpose()?;
+                        .collect::<Result<Vec<_>, _>>()?;
                     self.record_aggregate_capability(&agg.function);
                     let call = match &agg.function {
-                        AggFunction::Count => format!("count({})", arg.unwrap_or_default()),
-                        AggFunction::Sum => format!("sum({})", arg.unwrap_or_default()),
-                        AggFunction::Avg => format!("avg({})", arg.unwrap_or_default()),
-                        AggFunction::Min => format!("min({})", arg.unwrap_or_default()),
-                        AggFunction::Max => format!("max({})", arg.unwrap_or_default()),
-                        AggFunction::P50 => format!("p50({})", arg.unwrap_or_default()),
-                        AggFunction::P95 => format!("p95({})", arg.unwrap_or_default()),
-                        AggFunction::P99 => format!("p99({})", arg.unwrap_or_default()),
-                        AggFunction::DCount => format!("dcount({})", arg.unwrap_or_default()),
-                        AggFunction::First => format!("first({})", arg.unwrap_or_default()),
-                        AggFunction::Last => format!("last({})", arg.unwrap_or_default()),
+                        AggFunction::Count => format!("count({})", args.join(", ")),
+                        AggFunction::CountIf => format!("countif({})", args.join(", ")),
+                        AggFunction::Sum => format!("sum({})", args.join(", ")),
+                        AggFunction::SumIf => format!("sumif({})", args.join(", ")),
+                        AggFunction::Avg => format!("avg({})", args.join(", ")),
+                        AggFunction::Min => format!("min({})", args.join(", ")),
+                        AggFunction::Max => format!("max({})", args.join(", ")),
+                        AggFunction::P50 => format!("p50({})", args.join(", ")),
+                        AggFunction::P95 => format!("p95({})", args.join(", ")),
+                        AggFunction::P99 => format!("p99({})", args.join(", ")),
+                        AggFunction::DCount => format!("dcount({})", args.join(", ")),
+                        AggFunction::First => format!("first({})", args.join(", ")),
+                        AggFunction::Last => format!("last({})", args.join(", ")),
+                        AggFunction::ArgMin => format!("arg_min({})", args.join(", ")),
+                        AggFunction::ArgMax => format!("arg_max({})", args.join(", ")),
+                        AggFunction::Histogram => format!("histogram({})", args.join(", ")),
                         AggFunction::Percentile(_) => {
-                            let tag = self.record_param(None, ValueType::Float);
-                            format!("percentile({}, {tag})", arg.unwrap_or_default())
+                            if args.len() >= 2 {
+                                format!("percentile({})", args.join(", "))
+                            } else {
+                                let tag = self.record_param(None, ValueType::Float);
+                                format!(
+                                    "percentile({}, {tag})",
+                                    args.first().map(String::as_str).unwrap_or_default()
+                                )
+                            }
                         }
+                        AggFunction::Unknown(name) => format!("{name}({})", args.join(", ")),
                     };
                     agg_parts.push(format!("{} = {call}", agg.alias));
                 }

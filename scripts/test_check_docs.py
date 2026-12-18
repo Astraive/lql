@@ -71,7 +71,7 @@ class CheckDocsTests(unittest.TestCase):
             _write_valid_fixture(root)
             (root / "README.md").write_text(
                 "# LQL\n\n- Version: `0.5.1`\n\n"
-                "```lql\nfrom events | summarize countif(level = \"error\") by service\n```\n",
+                "```lql\nfrom events | summarize nonexistent_agg(service) by service\n```\n",
                 encoding="utf-8",
             )
             errors = check_docs.check_readme_lql_blocks(root)

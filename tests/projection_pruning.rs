@@ -44,6 +44,9 @@ fn scan_columns(node: &RelationNode) -> Vec<&str> {
         RelationNode::Filter { input, .. }
         | RelationNode::Extend { input, .. }
         | RelationNode::Project { input, .. }
+        | RelationNode::ProjectAway { input, .. }
+        | RelationNode::ProjectRename { input, .. }
+        | RelationNode::Let { input, .. }
         | RelationNode::Aggregate { input, .. }
         | RelationNode::Distinct { input, .. }
         | RelationNode::Sort { input, .. }
@@ -59,6 +62,9 @@ fn count_extends(node: &RelationNode) -> usize {
         RelationNode::Extend { input, .. } => 1 + count_extends(input),
         RelationNode::Filter { input, .. }
         | RelationNode::Project { input, .. }
+        | RelationNode::ProjectAway { input, .. }
+        | RelationNode::ProjectRename { input, .. }
+        | RelationNode::Let { input, .. }
         | RelationNode::Aggregate { input, .. }
         | RelationNode::Distinct { input, .. }
         | RelationNode::Sort { input, .. }
@@ -607,8 +613,13 @@ fn preserves_wildcard(node: &RelationNode) -> bool {
         | RelationNode::Sort { input, .. }
         | RelationNode::Limit { input, .. }
         | RelationNode::Offset { input, .. } => preserves_wildcard(input),
-        RelationNode::Extend { input, name, .. } => {
-            !input.columns().iter().any(|c| c.name == *name) && preserves_wildcard(input)
+        RelationNode::Extend {
+            input, assignments, ..
+        } => {
+            !assignments
+                .iter()
+                .any(|a| input.columns().iter().any(|c| c.name == a.name))
+                && preserves_wildcard(input)
         }
         _ => false,
     }
@@ -639,23 +650,37 @@ fn eval_relation(node: &RelationNode, source_rows: &[Row]) -> Vec<Row> {
             .collect(),
         RelationNode::Extend {
             input,
-            name,
-            expr,
+            assignments,
             columns,
         } => eval_relation(input, source_rows)
             .into_iter()
             .map(|row| {
-                let computed = eval_expr(&expr.expr, &row);
-                if preserves_wildcard(input) && !input.columns().iter().any(|c| c.name == *name) {
+                let mut env = row.clone();
+                let mut computed_map = Vec::with_capacity(assignments.len());
+                for assignment in assignments {
+                    let val = eval_expr(&assignment.expr.expr, &env);
+                    if let Some(existing) = env.iter_mut().find(|(k, _)| k == &assignment.name) {
+                        existing.1 = val.clone();
+                    } else {
+                        env.push((assignment.name.clone(), val.clone()));
+                    }
+                    computed_map.push((assignment.name.clone(), val));
+                }
+                let replaces_existing = assignments
+                    .iter()
+                    .any(|a| input.columns().iter().any(|c| c.name == a.name));
+                if preserves_wildcard(input) && !replaces_existing {
                     let mut out = row;
-                    out.push((name.clone(), computed));
+                    out.extend(computed_map);
                     out
                 } else {
                     columns
                         .iter()
                         .map(|col| {
-                            if col.name == *name {
-                                (col.name.clone(), computed.clone())
+                            if let Some((_, val)) =
+                                computed_map.iter().find(|(k, _)| k == &col.name)
+                            {
+                                (col.name.clone(), val.clone())
                             } else {
                                 (col.name.clone(), lookup(&row, &col.name))
                             }
@@ -664,6 +689,36 @@ fn eval_relation(node: &RelationNode, source_rows: &[Row]) -> Vec<Row> {
                 }
             })
             .collect(),
+        RelationNode::ProjectAway { input, columns, .. } => eval_relation(input, source_rows)
+            .into_iter()
+            .map(|row| {
+                columns
+                    .iter()
+                    .map(|col| (col.name.clone(), lookup(&row, &col.name)))
+                    .collect()
+            })
+            .collect(),
+        RelationNode::ProjectRename {
+            input,
+            renames,
+            columns,
+        } => eval_relation(input, source_rows)
+            .into_iter()
+            .map(|row| {
+                columns
+                    .iter()
+                    .map(|col| {
+                        let source_name = renames
+                            .iter()
+                            .find(|(new_name, _)| *new_name == col.name)
+                            .map(|(_, old_name)| old_name.as_str())
+                            .unwrap_or(col.name.as_str());
+                        (col.name.clone(), lookup(&row, source_name))
+                    })
+                    .collect()
+            })
+            .collect(),
+        RelationNode::Let { input, .. } => eval_relation(input, source_rows),
         RelationNode::Project {
             input,
             expressions,
@@ -743,19 +798,19 @@ fn eval_relation(node: &RelationNode, source_rows: &[Row]) -> Vec<Row> {
                         let val = match &agg.function {
                             AggFunction::Count => json!(rows.len() as i64),
                             AggFunction::Sum => {
-                                let arg = agg.arg.as_ref().unwrap();
+                                let arg = agg.args.first().unwrap();
                                 let sum: f64 =
                                     rows.iter().map(|r| as_f64(&eval_expr(&arg.expr, r))).sum();
                                 json!(sum)
                             }
                             AggFunction::Avg => {
-                                let arg = agg.arg.as_ref().unwrap();
+                                let arg = agg.args.first().unwrap();
                                 let sum: f64 =
                                     rows.iter().map(|r| as_f64(&eval_expr(&arg.expr, r))).sum();
                                 json!(sum / rows.len() as f64)
                             }
                             AggFunction::Min => {
-                                let arg = agg.arg.as_ref().unwrap();
+                                let arg = agg.args.first().unwrap();
                                 let min = rows
                                     .iter()
                                     .map(|r| as_f64(&eval_expr(&arg.expr, r)))
@@ -763,7 +818,7 @@ fn eval_relation(node: &RelationNode, source_rows: &[Row]) -> Vec<Row> {
                                 json!(min)
                             }
                             AggFunction::Max => {
-                                let arg = agg.arg.as_ref().unwrap();
+                                let arg = agg.args.first().unwrap();
                                 let max = rows
                                     .iter()
                                     .map(|r| as_f64(&eval_expr(&arg.expr, r)))

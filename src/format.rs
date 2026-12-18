@@ -106,8 +106,34 @@ fn format_statement(statement: &Statement, out: &mut String) {
             out.push_str("project ");
             format_expr_list(exprs, out);
         }
-        Statement::Extend { name, expr } => {
+        Statement::ProjectAway(cols) => {
+            out.push_str("project-away ");
+            out.push_str(&cols.join(", "));
+        }
+        Statement::ProjectRename(renames) => {
+            out.push_str("project-rename ");
+            for (i, rename) in renames.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&rename.new_name);
+                out.push_str(" = ");
+                out.push_str(&rename.old_name);
+            }
+        }
+        Statement::Extend { assignments } => {
             out.push_str("extend ");
+            for (i, assignment) in assignments.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&assignment.name);
+                out.push_str(" = ");
+                format_expr(&assignment.expr, out);
+            }
+        }
+        Statement::Let { name, expr } => {
+            out.push_str("let ");
             out.push_str(name);
             out.push_str(" = ");
             format_expr(expr, out);
@@ -152,41 +178,43 @@ fn format_agg(agg: &AggExpr, out: &mut String) {
         out.push_str(" = ");
     }
     match &agg.function {
-        AggFunction::Count => {
-            out.push_str("count(");
-            if let Some(arg) = &agg.arg {
-                format_expr(arg, out);
-            }
-            out.push(')');
-        }
-        AggFunction::Sum => format_unary_agg("sum", &agg.arg, out),
-        AggFunction::Avg => format_unary_agg("avg", &agg.arg, out),
-        AggFunction::Min => format_unary_agg("min", &agg.arg, out),
-        AggFunction::Max => format_unary_agg("max", &agg.arg, out),
-        AggFunction::P50 => format_unary_agg("p50", &agg.arg, out),
-        AggFunction::P95 => format_unary_agg("p95", &agg.arg, out),
-        AggFunction::P99 => format_unary_agg("p99", &agg.arg, out),
-        AggFunction::DCount => format_unary_agg("dcount", &agg.arg, out),
-        AggFunction::First => format_unary_agg("first", &agg.arg, out),
-        AggFunction::Last => format_unary_agg("last", &agg.arg, out),
+        AggFunction::Count => format_agg_call("count", &agg.args, out),
+        AggFunction::CountIf => format_agg_call("countif", &agg.args, out),
+        AggFunction::Sum => format_agg_call("sum", &agg.args, out),
+        AggFunction::SumIf => format_agg_call("sumif", &agg.args, out),
+        AggFunction::Avg => format_agg_call("avg", &agg.args, out),
+        AggFunction::Min => format_agg_call("min", &agg.args, out),
+        AggFunction::Max => format_agg_call("max", &agg.args, out),
+        AggFunction::P50 => format_agg_call("p50", &agg.args, out),
+        AggFunction::P95 => format_agg_call("p95", &agg.args, out),
+        AggFunction::P99 => format_agg_call("p99", &agg.args, out),
+        AggFunction::DCount => format_agg_call("dcount", &agg.args, out),
+        AggFunction::First => format_agg_call("first", &agg.args, out),
+        AggFunction::Last => format_agg_call("last", &agg.args, out),
+        AggFunction::ArgMin => format_agg_call("arg_min", &agg.args, out),
+        AggFunction::ArgMax => format_agg_call("arg_max", &agg.args, out),
+        AggFunction::Histogram => format_agg_call("histogram", &agg.args, out),
         AggFunction::Percentile(p) => {
-            out.push_str("percentile(");
-            if let Some(arg) = &agg.arg {
-                format_expr(arg, out);
+            if agg.args.len() >= 2 {
+                format_agg_call("percentile", &agg.args, out);
+            } else {
+                out.push_str("percentile(");
+                if let Some(arg) = agg.args.first() {
+                    format_expr(arg, out);
+                }
+                out.push_str(", ");
+                format_number_or_float(*p, out);
+                out.push(')');
             }
-            out.push_str(", ");
-            format_number_or_float(*p, out);
-            out.push(')');
         }
+        AggFunction::Unknown(name) => format_agg_call(name, &agg.args, out),
     }
 }
 
-fn format_unary_agg(name: &str, arg: &Option<Expr>, out: &mut String) {
+fn format_agg_call(name: &str, args: &[Expr], out: &mut String) {
     out.push_str(name);
     out.push('(');
-    if let Some(expr) = arg {
-        format_expr(expr, out);
-    }
+    format_expr_list(args, out);
     out.push(')');
 }
 

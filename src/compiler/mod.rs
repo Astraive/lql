@@ -199,9 +199,12 @@ fn render_relation(
             RelationNode::Filter { input, .. }
             | RelationNode::Extend { input, .. }
             | RelationNode::Project { input, .. }
+            | RelationNode::ProjectAway { input, .. }
+            | RelationNode::ProjectRename { input, .. }
             | RelationNode::Aggregate { input, .. }
             | RelationNode::Distinct { input, .. }
             | RelationNode::Sort { input, .. }
+            | RelationNode::Let { input, .. }
             | RelationNode::Limit { input, .. }
             | RelationNode::Offset { input, .. }
             | RelationNode::TimeSeries { input, .. } => {
@@ -293,20 +296,28 @@ fn render_relation(
             }
             RelationNode::Extend {
                 input,
-                name,
-                expr,
+                assignments,
                 columns,
             } => {
                 let input_columns = input.columns();
                 let is_wildcard_projection = input.preserves_wildcard_output();
-                if is_wildcard_projection
-                    && !input_columns.iter().any(|column| column.name == *name)
-                {
-                    let expr_sql = render_expr(expr, ctx, "q", input_columns)?;
+                let replaces_existing = assignments.iter().any(|assignment| {
+                    input_columns
+                        .iter()
+                        .any(|column| column.name == assignment.name)
+                });
+                if is_wildcard_projection && !replaces_existing {
+                    let extra = assignments
+                        .iter()
+                        .map(|assignment| {
+                            let mut item = render_expr(&assignment.expr, ctx, "q", input_columns)?;
+                            item.push_str(" AS ");
+                            item.push_str(&quote_identifier(&assignment.name, ctx.target));
+                            Ok(item)
+                        })
+                        .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
                     let mut sql = SqlFragment::literal("SELECT q.*, ");
-                    sql.push_fragment(expr_sql);
-                    sql.push_str(" AS ");
-                    sql.push_str(&quote_identifier(name, ctx.target));
+                    sql.push_joined(&extra, ", ");
                     sql.push_str(" FROM (");
                     sql.push_fragment(inner);
                     sql.push_str(") AS q");
@@ -315,8 +326,11 @@ fn render_relation(
                     let values = columns
                         .iter()
                         .map(|column| {
-                            let mut item = if column.name == *name {
-                                render_expr(expr, ctx, "q", input_columns)?
+                            let mut item = if let Some(assignment) = assignments
+                                .iter()
+                                .find(|assignment| assignment.name == column.name)
+                            {
+                                render_expr(&assignment.expr, ctx, "q", input_columns)?
                             } else {
                                 SqlFragment::literal(format!(
                                     "q.{}",
@@ -349,6 +363,47 @@ fn render_relation(
                 sql.push_str(") AS q");
                 sql
             }
+            RelationNode::ProjectAway { columns, .. } => {
+                let values = columns
+                    .iter()
+                    .map(|column| {
+                        let quoted = quote_identifier(&column.name, ctx.target);
+                        SqlFragment::literal(format!("q.{} AS {}", quoted, quoted))
+                    })
+                    .collect::<Vec<_>>();
+                let mut sql = SqlFragment::literal("SELECT ");
+                sql.push_joined(&values, ", ");
+                sql.push_str(" FROM (");
+                sql.push_fragment(inner);
+                sql.push_str(") AS q");
+                sql
+            }
+            RelationNode::ProjectRename {
+                renames, columns, ..
+            } => {
+                let values = columns
+                    .iter()
+                    .map(|column| {
+                        let source_name = renames
+                            .iter()
+                            .find(|(new_name, _)| *new_name == column.name)
+                            .map(|(_, old_name)| old_name.as_str())
+                            .unwrap_or(column.name.as_str());
+                        SqlFragment::literal(format!(
+                            "q.{} AS {}",
+                            quote_identifier(source_name, ctx.target),
+                            quote_identifier(&column.name, ctx.target)
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                let mut sql = SqlFragment::literal("SELECT ");
+                sql.push_joined(&values, ", ");
+                sql.push_str(" FROM (");
+                sql.push_fragment(inner);
+                sql.push_str(") AS q");
+                sql
+            }
+            RelationNode::Let { .. } => inner,
             RelationNode::Distinct {
                 input,
                 expressions,
@@ -493,7 +548,7 @@ fn render_aggregate_relation(
 
     for (idx, agg) in aggregations.iter().enumerate() {
         if let Some(pct) = percentile_fraction(&agg.function)? {
-            if let Some(arg) = &agg.arg {
+            if let Some(arg) = agg.args.first() {
                 if let Some((batch_index, batch)) = percentile_batches
                     .iter_mut()
                     .enumerate()
@@ -519,7 +574,7 @@ fn render_aggregate_relation(
             }
         }
         if ctx.target == Target::PostgreSQL && matches!(agg.function, AggFunction::Last) {
-            if let Some(arg) = &agg.arg {
+            if let Some(arg) = agg.args.first() {
                 let last_index = if let Some(existing) = pg_last_args
                     .iter()
                     .position(|existing| existing.expr == arg.expr)
@@ -742,46 +797,204 @@ fn render_aggregate_expr(
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<SqlFragment, DiagnosticBundle> {
-    let arg = agg
-        .arg
-        .as_ref()
+    if let AggFunction::Unknown(name) = &agg.function {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL101",
+            format!("unknown aggregate '{}'", name),
+            Some(agg.span),
+        )));
+    }
+    if matches!(agg.function, AggFunction::Histogram) && ctx.target == Target::PostgreSQL {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL202",
+            format!(
+                "aggregate 'histogram' is not supported for target '{}'",
+                ctx.target.canonical_name()
+            ),
+            Some(agg.span),
+        )));
+    }
+    let rendered_args = agg
+        .args
+        .iter()
         .map(|e| render_expr(e, ctx, alias, input_columns))
-        .transpose()?;
-    let function = match (&agg.function, arg) {
-        (AggFunction::Count, None) => SqlFragment::literal("COUNT(*)"),
-        (AggFunction::Count, Some(value)) => SqlFragment::wrap("COUNT(", value, ")"),
-        (AggFunction::DCount, Some(value)) => SqlFragment::wrap("COUNT(DISTINCT ", value, ")"),
-        (AggFunction::Sum, Some(value)) => SqlFragment::wrap("SUM(", value, ")"),
-        (AggFunction::Avg, Some(value)) => SqlFragment::wrap("AVG(", value, ")"),
-        (AggFunction::Min, Some(value)) => SqlFragment::wrap("MIN(", value, ")"),
-        (AggFunction::Max, Some(value)) => SqlFragment::wrap("MAX(", value, ")"),
+        .collect::<Result<Vec<_>, _>>()?;
+    let function = match (&agg.function, rendered_args.as_slice()) {
+        (AggFunction::Count, []) => SqlFragment::literal("COUNT(*)"),
+        (AggFunction::Count, [value]) => SqlFragment::wrap("COUNT(", value.clone(), ")"),
+        (AggFunction::CountIf, [predicate]) => match ctx.target {
+            Target::DuckDB | Target::PostgreSQL => {
+                SqlFragment::wrap("COUNT(*) FILTER (WHERE ", predicate.clone(), ")")
+            }
+            Target::ClickHouse => SqlFragment::wrap("countIf(", predicate.clone(), ")"),
+        },
+        (AggFunction::DCount, [value]) => SqlFragment::wrap("COUNT(DISTINCT ", value.clone(), ")"),
+        (AggFunction::Sum, [value]) => SqlFragment::wrap("SUM(", value.clone(), ")"),
+        (AggFunction::SumIf, [value, predicate]) => match ctx.target {
+            Target::DuckDB | Target::PostgreSQL => {
+                let mut out = SqlFragment::literal("SUM(");
+                out.push_fragment_ref(value);
+                out.push_str(") FILTER (WHERE ");
+                out.push_fragment_ref(predicate);
+                out.push_str(")");
+                out
+            }
+            Target::ClickHouse => {
+                let mut out = SqlFragment::literal("sumIf(");
+                out.push_fragment_ref(value);
+                out.push_str(", ");
+                out.push_fragment_ref(predicate);
+                out.push_str(")");
+                out
+            }
+        },
+        (AggFunction::Avg, [value]) => SqlFragment::wrap("AVG(", value.clone(), ")"),
+        (AggFunction::Min, [value]) => SqlFragment::wrap("MIN(", value.clone(), ")"),
+        (AggFunction::Max, [value]) => SqlFragment::wrap("MAX(", value.clone(), ")"),
         // FIRST_VALUE/LAST_VALUE are window functions that require an OVER()
         // clause and are invalid in an aggregate (GROUP BY) context. Emit
         // dialect-appropriate aggregate functions instead.
-        (AggFunction::First, Some(value)) => match ctx.target {
-            Target::DuckDB => SqlFragment::wrap("FIRST(", value, ")"),
-            Target::ClickHouse => SqlFragment::wrap("any_respect_nulls(", value, ")"),
-            Target::PostgreSQL => SqlFragment::wrap("(array_agg(", value, "))[1]"),
+        (AggFunction::First, [value]) => match ctx.target {
+            Target::DuckDB => SqlFragment::wrap("FIRST(", value.clone(), ")"),
+            Target::ClickHouse => SqlFragment::wrap("any_respect_nulls(", value.clone(), ")"),
+            Target::PostgreSQL => SqlFragment::wrap("(array_agg(", value.clone(), "))[1]"),
         },
-        (AggFunction::Last, Some(value)) => match ctx.target {
-            Target::DuckDB => SqlFragment::wrap("LAST(", value, ")"),
-            Target::ClickHouse => SqlFragment::wrap("anyLast_respect_nulls(", value, ")"),
+        (AggFunction::Last, [value]) => match ctx.target {
+            Target::DuckDB => SqlFragment::wrap("LAST(", value.clone(), ")"),
+            Target::ClickHouse => SqlFragment::wrap("anyLast_respect_nulls(", value.clone(), ")"),
             Target::PostgreSQL => {
                 let mut out = SqlFragment::literal("(array_agg(");
-                out.push_fragment_ref(&value);
+                out.push_fragment_ref(value);
                 out.push_str("))[array_length(array_agg(");
-                out.push_fragment_ref(&value);
+                out.push_fragment_ref(value);
                 out.push_str("), 1)]");
                 out
             }
         },
-        (func, Some(value)) => {
-            let pct = percentile_fraction(func)?.unwrap_or(0.5);
+        (AggFunction::ArgMin, [value, ordering]) => match ctx.target {
+            Target::DuckDB => {
+                let mut out = SqlFragment::literal("arg_min(");
+                out.push_fragment_ref(value);
+                out.push_str(", ");
+                out.push_fragment_ref(ordering);
+                out.push_str(")");
+                out
+            }
+            Target::ClickHouse => {
+                let mut out = SqlFragment::literal("argMin(");
+                out.push_fragment_ref(value);
+                out.push_str(", ");
+                out.push_fragment_ref(ordering);
+                out.push_str(")");
+                out
+            }
+            Target::PostgreSQL => {
+                let mut out = SqlFragment::literal("(array_agg(");
+                out.push_fragment_ref(value);
+                out.push_str(" ORDER BY ");
+                out.push_fragment_ref(ordering);
+                out.push_str(" ASC NULLS LAST) FILTER (WHERE ");
+                out.push_fragment_ref(ordering);
+                out.push_str(" IS NOT NULL))[1]");
+                out
+            }
+        },
+        (AggFunction::ArgMax, [value, ordering]) => match ctx.target {
+            Target::DuckDB => {
+                let mut out = SqlFragment::literal("arg_max(");
+                out.push_fragment_ref(value);
+                out.push_str(", ");
+                out.push_fragment_ref(ordering);
+                out.push_str(")");
+                out
+            }
+            Target::ClickHouse => {
+                let mut out = SqlFragment::literal("argMax(");
+                out.push_fragment_ref(value);
+                out.push_str(", ");
+                out.push_fragment_ref(ordering);
+                out.push_str(")");
+                out
+            }
+            Target::PostgreSQL => {
+                let mut out = SqlFragment::literal("(array_agg(");
+                out.push_fragment_ref(value);
+                out.push_str(" ORDER BY ");
+                out.push_fragment_ref(ordering);
+                out.push_str(" DESC NULLS LAST) FILTER (WHERE ");
+                out.push_fragment_ref(ordering);
+                out.push_str(" IS NOT NULL))[1]");
+                out
+            }
+        },
+        (AggFunction::Histogram, [value]) => match ctx.target {
+            Target::DuckDB => SqlFragment::wrap("histogram(", value.clone(), ")"),
+            Target::ClickHouse => {
+                let default_buckets = bind(ctx, ValueType::Int, json!(10));
+                let mut out = SqlFragment::literal("histogram(");
+                out.push_fragment(default_buckets);
+                out.push_str(")(");
+                out.push_fragment_ref(value);
+                out.push_str(")");
+                out
+            }
+            Target::PostgreSQL => {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL202",
+                    format!(
+                        "aggregate 'histogram' is not supported for target '{}'",
+                        ctx.target.canonical_name()
+                    ),
+                    Some(agg.span),
+                )));
+            }
+        },
+        (AggFunction::Histogram, [value, buckets]) => match ctx.target {
+            Target::DuckDB => {
+                let mut out = SqlFragment::literal("histogram(");
+                out.push_fragment_ref(value);
+                out.push_str(", equi_width_bins(MIN(");
+                out.push_fragment_ref(value);
+                out.push_str("), MAX(");
+                out.push_fragment_ref(value);
+                out.push_str("), ");
+                out.push_fragment_ref(buckets);
+                out.push_str("))");
+                out
+            }
+            Target::ClickHouse => {
+                let mut out = SqlFragment::literal("histogram(");
+                out.push_fragment_ref(buckets);
+                out.push_str(")(");
+                out.push_fragment_ref(value);
+                out.push_str(")");
+                out
+            }
+            Target::PostgreSQL => {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL202",
+                    format!(
+                        "aggregate 'histogram' is not supported for target '{}'",
+                        ctx.target.canonical_name()
+                    ),
+                    Some(agg.span),
+                )));
+            }
+        },
+        (func @ (AggFunction::P50 | AggFunction::P95 | AggFunction::P99), [value])
+        | (func @ AggFunction::Percentile(_), [value] | [value, _]) => {
+            let Some(pct) = percentile_fraction(func)? else {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL201",
+                    "aggregate has invalid arguments",
+                    Some(agg.span),
+                )));
+            };
             let placeholder = bind(ctx, ValueType::Float, json!(pct));
             match ctx.target {
                 Target::DuckDB => {
                     let mut out = SqlFragment::literal("quantile_cont(");
-                    out.push_fragment(value);
+                    out.push_fragment_ref(value);
                     out.push_str(", ");
                     out.push_fragment(placeholder);
                     out.push_str(")");
@@ -791,7 +1004,7 @@ fn render_aggregate_expr(
                     let mut out = SqlFragment::literal("quantile(");
                     out.push_fragment(placeholder);
                     out.push_str(")(");
-                    out.push_fragment(value);
+                    out.push_fragment_ref(value);
                     out.push_str(")");
                     out
                 }
@@ -799,17 +1012,17 @@ fn render_aggregate_expr(
                     let mut out = SqlFragment::literal("percentile_cont(");
                     out.push_fragment(placeholder);
                     out.push_str(") WITHIN GROUP (ORDER BY ");
-                    out.push_fragment(value);
+                    out.push_fragment_ref(value);
                     out.push_str(")");
                     out
                 }
             }
         }
-        (_, None) => {
+        _ => {
             return Err(DiagnosticBundle::one(Diagnostic::error(
                 "LQL201",
-                "aggregate requires an argument",
-                Some(Span::empty(0)),
+                "aggregate has invalid arguments",
+                Some(agg.span),
             )))
         }
     };
@@ -1239,6 +1452,48 @@ fn render_expr_with_depth(
                     Some(span),
                 )));
             }
+            if signature.name == "date_part" && ctx.target == Target::ClickHouse {
+                let part = match &args[0] {
+                    Expr::Literal(Literal::String(part)) => part.to_ascii_lowercase(),
+                    _ => {
+                        return Err(DiagnosticBundle::one(Diagnostic::error(
+                            "LQL102",
+                            "date_part requires a string literal part name",
+                            Some(span),
+                        )));
+                    }
+                };
+                let ts = render_expr_with_depth(
+                    &args[1],
+                    &unknown,
+                    empty_span,
+                    ctx,
+                    alias,
+                    input_columns,
+                    next_depth,
+                )?;
+                let ch_fn = match part.as_str() {
+                    "year" => "toYear",
+                    "quarter" => "toQuarter",
+                    "month" => "toMonth",
+                    "week" => "toISOWeek",
+                    "day" => "toDayOfMonth",
+                    "hour" => "toHour",
+                    "minute" => "toMinute",
+                    "second" => "toSecond",
+                    "dow" => "toDayOfWeek",
+                    "doy" => "toDayOfYear",
+                    "epoch" => "toUnixTimestamp",
+                    _ => {
+                        return Err(DiagnosticBundle::one(Diagnostic::error(
+                            "LQL102",
+                            format!("unsupported date_part '{}'", part),
+                            Some(span),
+                        )));
+                    }
+                };
+                return Ok(SqlFragment::wrap(&format!("{}(", ch_fn), ts, ")"));
+            }
             let values = args
                 .iter()
                 .map(|a| {
@@ -1367,6 +1622,67 @@ fn render_expr_with_depth(
                 },
                 "isempty" => SqlFragment::wrap("(COALESCE(", next_arg(), ", '') = '')"),
                 "isnotempty" => SqlFragment::wrap("(COALESCE(", next_arg(), ", '') != '')"),
+                "is_null" => SqlFragment::wrap("(", next_arg(), " IS NULL)"),
+                "is_not_null" => SqlFragment::wrap("(", next_arg(), " IS NOT NULL)"),
+                "date_part" => {
+                    let a0 = next_arg();
+                    let a1 = next_arg();
+                    match ctx.target {
+                        Target::DuckDB => {
+                            let mut out = SqlFragment::literal("date_part(");
+                            out.push_fragment(a0);
+                            out.push_str(", ");
+                            out.push_fragment(a1);
+                            out.push_str(")");
+                            out
+                        }
+                        Target::PostgreSQL => {
+                            let mut out = SqlFragment::literal("CAST(date_part(");
+                            out.push_fragment(a0);
+                            out.push_str(", ");
+                            out.push_fragment(a1);
+                            out.push_str(") AS BIGINT)");
+                            out
+                        }
+                        Target::ClickHouse => {
+                            return Err(DiagnosticBundle::one(Diagnostic::error(
+                                "LQL202",
+                                "date_part could not be rendered for clickhouse",
+                                Some(span),
+                            )));
+                        }
+                    }
+                }
+                "get" => {
+                    let a0 = next_arg();
+                    let a1 = next_arg();
+                    match ctx.target {
+                        Target::DuckDB => {
+                            let mut out = SqlFragment::literal("json_extract(");
+                            out.push_fragment(a0);
+                            out.push_str(", ");
+                            out.push_fragment(a1);
+                            out.push_str(")");
+                            out
+                        }
+                        Target::ClickHouse => {
+                            let mut out = SqlFragment::literal("JSONExtractRaw(");
+                            out.push_fragment(a0);
+                            out.push_str(", ");
+                            out.push_fragment(a1);
+                            out.push_str(")");
+                            out
+                        }
+                        Target::PostgreSQL => {
+                            let mut out = SqlFragment::literal("(");
+                            out.push_fragment(a0);
+                            out.push_str("::jsonb -> ");
+                            out.push_fragment(a1);
+                            out.push_str(")");
+                            out
+                        }
+                    }
+                }
                 "array_length" => match ctx.target {
                     Target::DuckDB => SqlFragment::wrap("ARRAY_LENGTH(", next_arg(), ")"),
                     Target::ClickHouse => SqlFragment::wrap("length(", next_arg(), ")"),
@@ -2324,7 +2640,7 @@ mod tests {
 
     #[test]
     fn extend_names_with_control_bytes_render_verbatim_without_panicking() {
-        use crate::ir::PhysicalColumn;
+        use crate::ir::{PhysicalColumn, TypedAssignment};
 
         for alias in ["col\u{1e}bad", "col\u{1e}999\u{1f}", "col\u{1e}0\u{1f}"] {
             let scan_columns = vec![TypedColumn {
@@ -2355,14 +2671,16 @@ mod tests {
                         }],
                         filtered: false,
                     }),
-                    name: alias.to_string(),
-                    expr: TypedExpr {
-                        expr: Expr::Literal(Literal::String("ok".to_string())),
-                        field_type: ValueType::String,
-                        nullable: false,
-                        symbol: None,
-                        span: Span::empty(0),
-                    },
+                    assignments: vec![TypedAssignment {
+                        name: alias.to_string(),
+                        expr: TypedExpr {
+                            expr: Expr::Literal(Literal::String("ok".to_string())),
+                            field_type: ValueType::String,
+                            nullable: false,
+                            symbol: None,
+                            span: Span::empty(0),
+                        },
+                    }],
                     columns: extend_columns.clone(),
                 },
                 output_schema: extend_columns,

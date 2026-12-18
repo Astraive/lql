@@ -100,7 +100,7 @@ When compiled for `wasm32-unknown-unknown` (`wasm-pack build . --target web --re
 - `compile_to_postgres(input: &str) -> Result<String, JsValue>` — returns PostgreSQL SQL with parameters inlined (trusted-tooling-only), or a JS array of `Diagnostic` objects on failure.
 - `validate(input: &str) -> Result<JsValue, JsValue>` — returns a structured `CheckResult` JS object when valid, or a JS array of `Diagnostic` objects on failure.
 - `known_fields() -> JsValue` — returns a JS array of known field names from the default `loza-v1` schema.
-- `language_catalog() -> String` — returns a pretty-printed JSON `LanguageCatalog` describing LQL keywords, operators, functions, and known fields (fallback `"{}"`).
+- `language_catalog() -> String` — returns a pretty-printed JSON `LanguageCatalog` describing LQL keywords, aggregates, operators, functions, and known fields (fallback `"{}"`).
 - `parse(input: &str) -> Result<String, JsValue>` — parses LQL and returns the serialized `Pipeline` AST JSON, or a JSON array string of `Diagnostic` objects on failure.
 - `ast(input: &str) -> Result<String, JsValue>` — alias for `parse(input)`.
 - `analyze(input: &str, target: Option<String>) -> Result<String, JsValue>` — analyzes LQL for the optional target (default `"duckdb"`) and returns the serialized `TypedPipeline` JSON, or diagnostics JSON on failure.

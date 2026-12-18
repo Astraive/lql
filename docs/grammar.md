@@ -35,10 +35,12 @@
 
 ## 2. Pipeline Grammar
 
-Every LQL query is a left-to-right pipeline beginning with a `from` stage, followed by zero or more stages separated by `|`:
+Every LQL query is a left-to-right pipeline beginning with zero or more optional `let` bindings followed by a `from` stage and zero or more stages separated by `|`:
 
 ```ebnf
-pipeline       = from_stage ( "|" stage )* ;
+pipeline       = let_stage* from_stage ( "|" stage )* ;
+
+let_stage      = "let" ident "=" expr [ ";" ] ;
 
 from_stage     = "from" ident ;
 
@@ -49,7 +51,10 @@ stage          = where_stage
                | offset_stage
                | distinct_stage
                | project_stage
+               | project_away_stage
+               | project_rename_stage
                | extend_stage
+               | let_stage
                | top_stage
                | timeseries_stage ;
 ```
@@ -58,15 +63,18 @@ stage          = where_stage
 
 | Stage | Keywords / Aliases | Syntax |
 | --- | --- | --- |
+| Binding | `let` | `let <ident> "=" <expr>` (leading before `from` with optional `;`, or piped inside a pipeline) |
 | Source | `from` | `from <source>` (`events`, `traces`, `incidents`, or declared table name) |
 | Filter | `where` | `where <expr>` |
 | Summarize | `summarize` | `summarize <agg_item> ("," <agg_item>)* [ "by" <expr_list> ]` |
-| Sort | `sort`, `order` | `sort <expr> [asc\|desc] [nulls first\|last] ("," <expr> [asc\|desc] [nulls first\|last])*` (default order: `desc`; default nulls: `nulls last`; `ascending`/`descending` also accepted) |
+| Sort | `sort`, `order` | `sort [by] <expr> [asc\|desc] [nulls first\|last] ("," <expr> [asc\|desc] [nulls first\|last])*` (default order: `desc`; default nulls: `nulls last`; `ascending`/`descending` also accepted) |
 | Limit | `limit`, `take` | `limit <non_negative_int>` |
 | Offset | `offset`, `skip` | `offset <non_negative_int>` |
 | Distinct | `distinct` | `distinct <expr_list>` |
 | Project | `project`, `select` | `project <project_item> ("," <project_item>)*` where `<project_item> = [ <ident> "=" ] <expr>` |
-| Extend | `extend` | `extend <ident> "=" <expr>` |
+| Project Away | `project-away` | `project-away <ident> ("," <ident>)*` |
+| Project Rename | `project-rename` | `project-rename <ident> "=" <ident> ("," <ident> "=" <ident>)*` |
+| Extend | `extend` | `extend <ident> "=" <expr> ("," <ident> "=" <expr>)*` |
 | Top | `top` | `top <non_negative_int> [asc\|desc] [nulls first\|last] "by" <expr_list> [asc\|desc] [nulls first\|last]` (default order: `desc`; default nulls: `nulls last`) |
 | Timeseries | `timeseries`, `time_series` | `timeseries <duration>` |
 
@@ -78,13 +86,16 @@ Inside `summarize`, each aggregation item supports either a leading or trailing 
 agg_item       = [ ident "=" ] agg_call [ "as" ident ] ;
 
 agg_call       = "count" "(" [ expr ] ")"
+               | "countif" "(" expr ")"
                | ( "sum" | "avg" | "average" | "min" | "max"
                  | "p50" | "median" | "p95" | "p99"
-                 | "dcount" | "dcountif" | "first" | "last" ) "(" expr ")"
-               | ( "percentile" | "quantile" ) "(" expr "," number ")" ;
+                 | "dcount" | "first" | "last" ) "(" expr ")"
+               | ( "sumif" | "arg_min" | "arg_max" ) "(" expr "," expr ")"
+               | ( "percentile" | "quantile" ) "(" expr "," number ")"
+               | "histogram" "(" expr "," positive_int ")" ;
 ```
 
-For `percentile(expr, p)` / `quantile(expr, p)`, `p` must be a numeric literal in the inclusive range `0..=100`.
+For `percentile(expr, p)` / `quantile(expr, p)`, `p` must be a numeric literal in the inclusive range `0..=100`. For `histogram(expr, buckets)`, `buckets` must be a positive integer literal.
 
 ## 3. Expressions and Operator Precedence
 
@@ -114,8 +125,5 @@ Callers using the Rust library can override the budget via `parse_with_max_depth
 
 The following syntax appears in [`PLAN.md`](../PLAN.md) as planned future work and is **not** accepted by the `0.5.1` parser:
 
-- `let name = expr` bindings
-- `project-away` and `project-rename`
-- `countif` and `sumif` aggregates
 - `union` / `union all`, `join`, and window functions (`partition by` / `order by` / frames)
-- Bracket indexing syntax such as `attrs["region"]` (use dotted `attrs.region` in `0.5.1`)
+- Bracket indexing syntax such as `attrs["region"]` (use dotted `attrs.region` or `get(attrs, "region")` in `0.5.1`)

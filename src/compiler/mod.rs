@@ -6,6 +6,7 @@ use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
 use crate::escape::{quote_identifier, quote_string_literal};
 use crate::functions::{is_builtin_function, validate_function_arity};
 use crate::ir::{RelationNode, TypedAggregation, TypedColumn, TypedExpr, TypedPipeline, ValueType};
+use crate::limits::CompileBudget;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -63,12 +64,23 @@ pub struct CompiledQuery {
 
 /// Render a typed pipeline. All source literals become ordered bind parameters.
 pub fn render(pipeline: &TypedPipeline, target: Target) -> Result<CompiledQuery, DiagnosticBundle> {
+    let mut unlimited = CompileBudget::unlimited();
+    render_with_budget(pipeline, target, &mut unlimited)
+}
+
+/// Render a typed pipeline while cooperatively checking a shared [`CompileBudget`].
+pub(crate) fn render_with_budget(
+    pipeline: &TypedPipeline,
+    target: Target,
+    budget: &mut CompileBudget,
+) -> Result<CompiledQuery, DiagnosticBundle> {
     let mut ctx = RenderContext {
         target,
         bindings: Vec::new(),
+        budget,
     };
     let fragment = render_relation(&pipeline.root, &mut ctx)?;
-    let (sql, parameters) = finalize_parameters(&fragment, &ctx)?;
+    let (sql, parameters) = finalize_parameters(&fragment, &mut ctx)?;
     Ok(CompiledQuery {
         target,
         sql,
@@ -78,9 +90,10 @@ pub fn render(pipeline: &TypedPipeline, target: Target) -> Result<CompiledQuery,
     })
 }
 
-struct RenderContext {
+struct RenderContext<'a> {
     target: Target,
     bindings: Vec<BoundValue>,
+    budget: &'a mut CompileBudget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,11 +177,12 @@ impl SqlFragment {
 
 fn render_relation(
     root: &RelationNode,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<SqlFragment, DiagnosticBundle> {
     let mut chain = Vec::new();
     let mut current = root;
     loop {
+        ctx.budget.check().map_err(|error| error.bundle())?;
         if chain.len() >= MAX_RENDER_RELATION_DEPTH {
             return Err(LqlError::RecursionLimitExceeded {
                 max_depth: MAX_RENDER_RELATION_DEPTH,
@@ -194,6 +208,7 @@ fn render_relation(
 
     let mut inner = SqlFragment::new();
     for node in chain.into_iter().rev() {
+        ctx.budget.check().map_err(|error| error.bundle())?;
         inner = match node {
             RelationNode::Scan {
                 source,
@@ -461,7 +476,7 @@ fn render_aggregate_relation(
     aggregations: &[TypedAggregation],
     groups: &[TypedExpr],
     columns: &[TypedColumn],
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<SqlFragment, DiagnosticBundle> {
     let mut percentile_batches: Vec<PercentileBatch<'_>> = Vec::new();
     let mut pg_last_args: Vec<&TypedExpr> = Vec::new();
@@ -714,7 +729,7 @@ fn render_aggregate_relation(
 
 fn render_aggregate_expr(
     agg: &TypedAggregation,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<SqlFragment, DiagnosticBundle> {
@@ -794,7 +809,7 @@ fn render_aggregate_expr(
 
 fn render_aggregate(
     agg: &TypedAggregation,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<SqlFragment, DiagnosticBundle> {
@@ -865,7 +880,7 @@ fn render_attrs_column(
 
 fn render_expr(
     expr: &TypedExpr,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
 ) -> Result<SqlFragment, DiagnosticBundle> {
@@ -884,11 +899,12 @@ fn render_expr_with_depth(
     expr: &Expr,
     field_type: &ValueType,
     span: Span,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
     alias: &str,
     input_columns: &[TypedColumn],
     depth: usize,
 ) -> Result<SqlFragment, DiagnosticBundle> {
+    ctx.budget.check().map_err(|error| error.bundle())?;
     if depth > MAX_RENDER_EXPR_DEPTH {
         return Err(LqlError::RecursionLimitExceeded {
             max_depth: MAX_RENDER_EXPR_DEPTH,
@@ -1498,7 +1514,7 @@ fn render_projection_values(
     expressions: &[TypedExpr],
     input_columns: &[TypedColumn],
     columns: &[TypedColumn],
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<Vec<SqlFragment>, DiagnosticBundle> {
     let input_column_count = input_columns.len();
     let mut values = Vec::with_capacity(expressions.len());
@@ -1523,7 +1539,7 @@ fn render_projection_values(
 fn render_literal(
     lit: &Literal,
     ty: &ValueType,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<SqlFragment, DiagnosticBundle> {
     if let Literal::Duration(duration) = lit {
         return render_duration(duration, ctx);
@@ -1562,7 +1578,7 @@ fn render_literal(
 
 fn render_duration(
     duration: &crate::ast::Duration,
-    ctx: &mut RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<SqlFragment, DiagnosticBundle> {
     if duration.value > i64::MAX as u64 {
         return Err(DiagnosticBundle::one(Diagnostic::error(
@@ -1601,7 +1617,7 @@ fn render_duration(
     })
 }
 
-fn bind(ctx: &mut RenderContext, ty: ValueType, value: Value) -> SqlFragment {
+fn bind(ctx: &mut RenderContext<'_>, ty: ValueType, value: Value) -> SqlFragment {
     let index = ctx.bindings.len();
     ctx.bindings.push(BoundValue {
         logical_type: ty,
@@ -1612,11 +1628,12 @@ fn bind(ctx: &mut RenderContext, ty: ValueType, value: Value) -> SqlFragment {
 
 fn finalize_parameters(
     fragment: &SqlFragment,
-    ctx: &RenderContext,
+    ctx: &mut RenderContext<'_>,
 ) -> Result<(String, Vec<BoundValue>), DiagnosticBundle> {
     let mut rendered = String::new();
     let mut parameters = Vec::new();
     for part in &fragment.parts {
+        ctx.budget.check().map_err(|error| error.bundle())?;
         match part {
             SqlPart::Literal(text) => rendered.push_str(text),
             SqlPart::Bind(binding_index) => {
@@ -2370,14 +2387,16 @@ mod tests {
 
     #[test]
     fn finalize_parameters_returns_diagnostic_on_out_of_bounds_bind_index() {
-        let ctx = RenderContext {
+        let mut budget = CompileBudget::unlimited();
+        let mut ctx = RenderContext {
             target: Target::DuckDB,
             bindings: Vec::new(),
+            budget: &mut budget,
         };
         let mut fragment = SqlFragment::literal("SELECT ");
         fragment.push_fragment(SqlFragment::bind(99));
 
-        let bundle = finalize_parameters(&fragment, &ctx)
+        let bundle = finalize_parameters(&fragment, &mut ctx)
             .expect_err("out-of-bounds bind index should return a diagnostic bundle");
         assert_eq!(bundle.diagnostics.len(), 1);
         assert_eq!(bundle.diagnostics[0].code, "LQL203");

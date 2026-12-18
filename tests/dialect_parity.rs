@@ -1,0 +1,598 @@
+use lql::{
+    compile_to_clickhouse, compile_to_duckdb, compile_to_postgres, render_query,
+    render_query_with_options, QueryPolicy, Schema, Target, ValueType,
+};
+use serde_json::{json, Value};
+
+fn count_placeholders(sql: &str, target: Target) -> usize {
+    match target {
+        Target::DuckDB => sql.matches('?').count(),
+        Target::ClickHouse => sql.matches("{p").count(),
+        Target::PostgreSQL => {
+            let mut count = 0usize;
+            let bytes = sql.as_bytes();
+            let mut i = 0usize;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'$' && bytes[i + 1].is_ascii_digit() {
+                    count += 1;
+                    i += 2;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            count
+        }
+    }
+}
+
+fn typed_raw_schema() -> Schema {
+    Schema::from_document(
+        &json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "service",
+                            "field_type": "string",
+                            "physical": {"column": "service", "storage": "projection"}
+                        },
+                        {
+                            "name": "timestamp",
+                            "field_type": "timestamp",
+                            "physical": {"column": "ts", "storage": "projection"}
+                        },
+                        {
+                            "name": "deployment.environment",
+                            "field_type": "string",
+                            "physical": {"column": "raw", "storage": "raw"}
+                        },
+                        {
+                            "name": "delivery_attempts",
+                            "field_type": "int",
+                            "physical": {"column": "raw", "storage": "raw"}
+                        },
+                        {
+                            "name": "latency.p99_ms",
+                            "field_type": "float",
+                            "physical": {"column": "raw", "storage": "raw"}
+                        },
+                        {
+                            "name": "billing.amount",
+                            "field_type": "decimal",
+                            "physical": {"column": "raw", "storage": "raw"}
+                        },
+                        {
+                            "name": "error.retriable",
+                            "field_type": "bool",
+                            "physical": {"column": "raw", "storage": "raw"}
+                        },
+                        {
+                            "name": "meta.ingested_at",
+                            "field_type": "timestamp",
+                            "physical": {"column": "raw", "storage": "raw"}
+                        },
+                        {
+                            "name": "attrs",
+                            "field_type": "object",
+                            "physical": {"column": "raw", "storage": "raw"}
+                        },
+                        {
+                            "name": "checkpoints",
+                            "field_type": "array<dynamic>",
+                            "physical": {"column": "raw", "storage": "raw"}
+                        },
+                        {
+                            "name": "source.sdk",
+                            "field_type": "dynamic",
+                            "physical": {"column": "raw", "storage": "raw"}
+                        }
+                    ]
+                }
+            }
+        }),
+        "events",
+    )
+    .expect("valid test schema")
+}
+
+// ── Requirement 1 & 2: Nested JSON paths and typed raw extraction ───────────
+
+#[test]
+fn nested_and_typed_raw_json_fields_render_golden_sql_across_targets() {
+    let schema = typed_raw_schema();
+
+    let duckdb = render_query_with_options(
+        r#"from events | where deployment.environment = "prod" and delivery_attempts >= 2 | project deployment.environment, delivery_attempts, latency.p99_ms, billing.amount, error.retriable, meta.ingested_at, attrs, checkpoints, source.sdk"#,
+        Target::DuckDB,
+        &Value::Null,
+        &Value::Null,
+        schema.clone(),
+        QueryPolicy::default(),
+    )
+    .unwrap();
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN json_extract_string("events"."raw", '$.deployment.environment') END AS "deployment.environment""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.delivery_attempts') AS BIGINT) END AS "delivery_attempts""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.latency.p99_ms') AS DOUBLE) END AS "latency.p99_ms""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.billing.amount') AS DECIMAL(38, 9)) END AS "billing.amount""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.error.retriable') AS BOOLEAN) END AS "error.retriable""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.meta.ingested_at') AS TIMESTAMPTZ) END AS "meta.ingested_at""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN CASE WHEN json_type(json_extract("events"."raw", '$.attrs')) = 'OBJECT' THEN json_extract("events"."raw", '$.attrs') END END AS "attrs""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract("events"."raw", '$.checkpoints') AS JSON[]) END AS "checkpoints""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"CASE WHEN json_valid("events"."raw") THEN json_extract_string("events"."raw", '$.source.sdk') END AS "source.sdk""#
+    ));
+
+    let clickhouse = render_query_with_options(
+        r#"from events | where deployment.environment = "prod" and delivery_attempts >= 2 | project deployment.environment, delivery_attempts, latency.p99_ms, billing.amount, error.retriable, meta.ingested_at, attrs, checkpoints, source.sdk"#,
+        Target::ClickHouse,
+        &Value::Null,
+        &Value::Null,
+        schema.clone(),
+        QueryPolicy::default(),
+    )
+    .unwrap();
+    assert!(clickhouse.sql.contains(
+        "JSONExtract(`events`.`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`"
+    ));
+    assert!(clickhouse.sql.contains(
+        "JSONExtract(`events`.`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
+    ));
+    assert!(clickhouse.sql.contains(
+        "JSONExtract(`events`.`raw`, 'latency', 'p99_ms', 'Nullable(Float64)') AS `latency.p99_ms`"
+    ));
+    assert!(clickhouse.sql.contains(
+        "toDecimal128OrNull(JSONExtractRaw(`events`.`raw`, 'billing', 'amount'), 9) AS `billing.amount`"
+    ));
+    assert!(clickhouse.sql.contains(
+        "JSONExtract(`events`.`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
+    ));
+    assert!(clickhouse.sql.contains(
+        "parseDateTime64BestEffortOrNull(JSONExtract(`events`.`raw`, 'meta', 'ingested_at', 'Nullable(String)'), 3) AS `meta.ingested_at`"
+    ));
+    assert!(clickhouse.sql.contains(
+        "if(JSONType(`events`.`raw`, 'attrs') = 'Object', JSONExtractRaw(`events`.`raw`, 'attrs'), NULL) AS `attrs`"
+    ));
+    assert!(clickhouse.sql.contains(
+        "if(JSONType(`events`.`raw`, 'checkpoints') = 'Array', JSONExtractRaw(`events`.`raw`, 'checkpoints'), NULL) AS `checkpoints`"
+    ));
+    assert!(clickhouse.sql.contains(
+        "multiIf(NOT JSONHas(`events`.`raw`, 'source', 'sdk') OR JSONType(`events`.`raw`, 'source', 'sdk') = 'Null', NULL, JSONType(`events`.`raw`, 'source', 'sdk') = 'String', JSONExtractString(`events`.`raw`, 'source', 'sdk'), JSONExtractRaw(`events`.`raw`, 'source', 'sdk')) AS `source.sdk`"
+    ));
+
+    let postgres = render_query_with_options(
+        r#"from events | where deployment.environment = "prod" and delivery_attempts >= 2 | project deployment.environment, delivery_attempts, latency.p99_ms, billing.amount, error.retriable, meta.ingested_at, attrs, checkpoints, source.sdk"#,
+        Target::PostgreSQL,
+        &Value::Null,
+        &Value::Null,
+        schema,
+        QueryPolicy::default(),
+    )
+    .unwrap();
+    assert!(postgres.sql.contains(
+        r#"("events"."raw"::jsonb -> 'deployment' ->> 'environment') AS "deployment.environment""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'delivery_attempts') = 'number' AND ("events"."raw"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN ("events"."raw"::jsonb ->> 'delivery_attempts')::bigint END AS "delivery_attempts""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'latency' -> 'p99_ms') = 'number' THEN ("events"."raw"::jsonb -> 'latency' ->> 'p99_ms')::float8 END AS "latency.p99_ms""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'billing' -> 'amount') = 'number' THEN ("events"."raw"::jsonb -> 'billing' ->> 'amount')::numeric END AS "billing.amount""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN ("events"."raw"::jsonb -> 'error' ->> 'retriable')::boolean END AS "error.retriable""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'meta' -> 'ingested_at') = 'string' AND ("events"."raw"::jsonb -> 'meta' ->> 'ingested_at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?$' THEN ("events"."raw"::jsonb -> 'meta' ->> 'ingested_at')::timestamptz END AS "meta.ingested_at""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'attrs') = 'object' THEN ("events"."raw"::jsonb -> 'attrs') END AS "attrs""#
+    ));
+    assert!(postgres.sql.contains(
+        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'checkpoints') = 'array' THEN ("events"."raw"::jsonb -> 'checkpoints') END AS "checkpoints""#
+    ));
+    assert!(postgres
+        .sql
+        .contains(r#"("events"."raw"::jsonb -> 'source' ->> 'sdk') AS "source.sdk""#));
+}
+
+// ── Requirement 3: Aggregate group aliases & ClickHouse parameter dedup ─────
+
+#[test]
+fn aggregate_emits_group_aliases_and_single_bind_parameter_on_clickhouse() {
+    let query = "from events | summarize total = count() by bin(timestamp, 5m) | sort bin asc";
+
+    let duckdb = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duckdb.sql.contains(
+            r#"time_bucket((? * INTERVAL '1 minute'), q."timestamp") AS "bin", COUNT(*) AS "total""#
+        ),
+        "{}",
+        duckdb.sql
+    );
+    assert!(duckdb.sql.contains("GROUP BY 1"), "{}", duckdb.sql);
+    assert_eq!(duckdb.parameters.len(), 1);
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse
+            .sql
+            .contains("toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `bin`, COUNT(*) AS `total`"),
+        "{}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains("GROUP BY `bin`"),
+        "{}",
+        clickhouse.sql
+    );
+    assert!(
+        !clickhouse.sql.contains("{p1:"),
+        "ClickHouse GROUP BY must not duplicate bind parameters: {}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 1);
+
+    let postgres = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        postgres.sql.contains(
+            r#"date_bin(($1 * INTERVAL '1 minute'), q."timestamp", TIMESTAMP 'epoch') AS "bin", COUNT(*) AS "total""#
+        ),
+        "{}",
+        postgres.sql
+    );
+    assert!(postgres.sql.contains("GROUP BY 1"), "{}", postgres.sql);
+    assert_eq!(postgres.parameters.len(), 1);
+}
+
+#[test]
+fn aggregate_emits_aliases_for_multiple_group_columns_across_targets() {
+    let query = "from events | summarize count() by bin(timestamp, 10m), service";
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse
+            .sql
+            .contains("AS `bin`, q.`service` AS `service`, COUNT(*) AS `count`"),
+        "{}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains("GROUP BY `bin`, `service`"),
+        "{}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 1);
+
+    for target in [Target::DuckDB, Target::PostgreSQL] {
+        let plan = render_query(query, target).unwrap();
+        assert!(
+            plan.sql
+                .contains(r#"AS "bin", q."service" AS "service", COUNT(*) AS "count""#),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert!(
+            plan.sql.contains("GROUP BY 1, 2"),
+            "{target:?}: {}",
+            plan.sql
+        );
+        assert_eq!(plan.parameters.len(), 1);
+    }
+}
+
+// ── Requirement 4: ClickHouse-compatible OFFSET syntax ──────────────────────
+
+#[test]
+fn offset_emits_rows_clause_on_clickhouse() {
+    let query = "from events | sort timestamp desc | offset 25";
+
+    let duckdb = render_query(query, Target::DuckDB).unwrap();
+    assert!(duckdb.sql.ends_with("OFFSET ?"), "{}", duckdb.sql);
+
+    let postgres = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(postgres.sql.ends_with("OFFSET $1"), "{}", postgres.sql);
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse.sql.ends_with("OFFSET {p0:Int64} ROWS"),
+        "{}",
+        clickhouse.sql
+    );
+    assert_eq!(clickhouse.parameters.len(), 1);
+    assert_eq!(clickhouse.parameters[0].value, json!(25));
+
+    let clickhouse_inlined = compile_to_clickhouse(query).unwrap();
+    assert!(
+        clickhouse_inlined.ends_with("OFFSET 25 ROWS"),
+        "{clickhouse_inlined}"
+    );
+}
+
+// ── Requirement 5: TimeSeries ClickHouse alias & deterministic ORDER BY ─────
+
+#[test]
+fn timeseries_uses_single_bind_parameter_and_orders_by_timestamp_asc() {
+    let query = "from events | timeseries 5m";
+
+    for target in Target::ALL {
+        let plan = render_query(query, target).unwrap();
+        assert_eq!(
+            plan.parameters.len(),
+            1,
+            "{target:?} must bind interval once: {}",
+            plan.sql
+        );
+        assert_eq!(plan.parameters[0].value, json!(5));
+        let expected_order = match target {
+            Target::ClickHouse => "ORDER BY `timestamp` ASC",
+            Target::DuckDB | Target::PostgreSQL => r#"ORDER BY "timestamp" ASC"#,
+        };
+        assert!(
+            plan.sql.ends_with(expected_order),
+            "{target:?} must deterministically order time buckets: {}",
+            plan.sql
+        );
+        assert_eq!(
+            count_placeholders(&plan.sql, target),
+            plan.parameters.len(),
+            "{target:?}: {}",
+            plan.sql
+        );
+    }
+
+    let clickhouse = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        clickhouse
+            .sql
+            .contains("GROUP BY b.`timestamp` ORDER BY `timestamp` ASC"),
+        "{}",
+        clickhouse.sql
+    );
+    assert!(!clickhouse.sql.contains("{p1:"), "{}", clickhouse.sql);
+}
+
+// ── Requirement 6: PostgreSQL startswith & endswith wildcard safety ─────────
+
+#[test]
+fn postgres_startswith_and_endswith_handle_like_wildcards_safely() {
+    let starts_query = r#"from events | where service startswith "100%_api\\""#;
+    let ends_query = r#"from events | where service endswith "100%_api\\""#;
+
+    let pg_starts = render_query(starts_query, Target::PostgreSQL).unwrap();
+    assert!(
+        pg_starts.sql.contains(r#"starts_with(q."service", $1)"#),
+        "{}",
+        pg_starts.sql
+    );
+    assert!(!pg_starts.sql.contains("LIKE"), "{}", pg_starts.sql);
+    assert_eq!(pg_starts.parameters.len(), 1);
+    assert_eq!(pg_starts.parameters[0].value, json!(r"100%_api\"));
+
+    let pg_ends = render_query(ends_query, Target::PostgreSQL).unwrap();
+    assert!(
+        pg_ends
+            .sql
+            .contains(r#"starts_with(reverse(q."service"), reverse($1))"#),
+        "{}",
+        pg_ends.sql
+    );
+    assert!(!pg_ends.sql.contains("LIKE"), "{}", pg_ends.sql);
+    assert_eq!(pg_ends.parameters.len(), 1);
+    assert_eq!(pg_ends.parameters[0].value, json!(r"100%_api\"));
+
+    let duckdb_starts = compile_to_duckdb(starts_query).unwrap();
+    assert!(duckdb_starts.contains("starts_with("), "{duckdb_starts}");
+    let ch_starts = compile_to_clickhouse(starts_query).unwrap();
+    assert!(ch_starts.contains("startsWith("), "{ch_starts}");
+
+    let duckdb_ends = compile_to_duckdb(ends_query).unwrap();
+    assert!(duckdb_ends.contains("ends_with("), "{duckdb_ends}");
+    let ch_ends = compile_to_clickhouse(ends_query).unwrap();
+    assert!(ch_ends.contains("endsWith("), "{ch_ends}");
+}
+
+// ── Requirement 7: PostgreSQL numeric /, %, and 2-arg round ─────────────────
+
+#[test]
+fn postgres_numeric_division_modulo_and_round_emit_valid_sql() {
+    let div_pg = render_query(
+        "from events | project status_code / delivery_attempts",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        div_pg
+            .sql
+            .contains(r#"(CAST(q."status_code" AS DOUBLE PRECISION) / q."delivery_attempts")"#),
+        "{}",
+        div_pg.sql
+    );
+    assert_eq!(div_pg.output_schema[0].field_type, ValueType::Float);
+
+    let mod_pg = render_query("from events | project 5.5 % 2.0", Target::PostgreSQL).unwrap();
+    assert!(
+        mod_pg
+            .sql
+            .contains("(MOD(CAST($1 AS numeric), CAST($2 AS numeric)))"),
+        "{}",
+        mod_pg.sql
+    );
+    assert_eq!(mod_pg.parameters.len(), 2);
+
+    let round2_pg = render_query(
+        "from events | project round(duration_ms, 2)",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        round2_pg
+            .sql
+            .contains(r#"CAST(ROUND(CAST(q."duration_ms" AS NUMERIC), CAST($1 AS INTEGER)) AS DOUBLE PRECISION)"#),
+        "{}",
+        round2_pg.sql
+    );
+
+    let round1_pg = render_query(
+        "from events | project round(duration_ms)",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        round1_pg.sql.contains(r#"ROUND(q."duration_ms")"#),
+        "{}",
+        round1_pg.sql
+    );
+
+    let round2_duck = compile_to_duckdb("from events | project round(duration_ms, 2)").unwrap();
+    assert!(
+        round2_duck.contains(r#"ROUND(q."duration_ms", 2)"#),
+        "{round2_duck}"
+    );
+    let round2_ch = compile_to_clickhouse("from events | project round(duration_ms, 2)").unwrap();
+    assert!(
+        round2_ch.contains("ROUND(q.`duration_ms`, 2)"),
+        "{round2_ch}"
+    );
+}
+
+// ── Requirement 8: ClickHouse UTF-8 strlen and substring ────────────────────
+
+#[test]
+fn clickhouse_uses_utf8_strlen_and_substring() {
+    let query = r#"from events | project len = strlen(message), slice = substring(message, 1, 3)"#;
+
+    let ch = render_query(query, Target::ClickHouse).unwrap();
+    assert!(
+        ch.sql.contains("lengthUTF8(q.`message`) AS `len`"),
+        "{}",
+        ch.sql
+    );
+    assert!(
+        ch.sql
+            .contains("substringUTF8(q.`message`, {p0:Int64}, {p1:Int64}) AS `slice`"),
+        "{}",
+        ch.sql
+    );
+
+    let duck = render_query(query, Target::DuckDB).unwrap();
+    assert!(
+        duck.sql.contains(r#"LENGTH(q."message") AS "len""#),
+        "{}",
+        duck.sql
+    );
+    assert!(
+        duck.sql
+            .contains(r#"SUBSTRING(q."message", ?, ?) AS "slice""#),
+        "{}",
+        duck.sql
+    );
+
+    let pg = render_query(query, Target::PostgreSQL).unwrap();
+    assert!(
+        pg.sql.contains(r#"LENGTH(q."message") AS "len""#),
+        "{}",
+        pg.sql
+    );
+    assert!(
+        pg.sql.contains(r#"SUBSTR(q."message", $1, $2) AS "slice""#),
+        "{}",
+        pg.sql
+    );
+}
+
+// ── Requirement 9: Cross-target parity corpus across all eight fixes ────────
+
+#[test]
+fn cross_target_parity_corpus_matches_schema_and_bindings() {
+    let queries = [
+        r#"from events | where deployment.environment = "prod" and delivery_attempts > 1 | project deployment.environment, delivery_attempts"#,
+        r#"from events | summarize total = count(), avg_attempts = avg(delivery_attempts) by deployment.environment | sort total desc"#,
+        r#"from events | summarize count() by bin(timestamp, 5m)"#,
+        r#"from events | sort timestamp desc | offset 10"#,
+        r#"from events | timeseries 15m"#,
+        r#"from events | where service startswith "100%_" and service endswith "_v2%""#,
+        r#"from events | project ratio = 5 / 2, rem = 5.5 % 2.0, rounded = round(5.555, 2)"#,
+        r#"from events | project chars = strlen(message), prefix = substring(message, 1, 4)"#,
+    ];
+
+    for query in queries {
+        let duckdb = render_query(query, Target::DuckDB)
+            .unwrap_or_else(|err| panic!("DuckDB failed for `{query}`: {err}"));
+        let clickhouse = render_query(query, Target::ClickHouse)
+            .unwrap_or_else(|err| panic!("ClickHouse failed for `{query}`: {err}"));
+        let postgres = render_query(query, Target::PostgreSQL)
+            .unwrap_or_else(|err| panic!("PostgreSQL failed for `{query}`: {err}"));
+
+        for plan in [&duckdb, &clickhouse, &postgres] {
+            assert_eq!(
+                count_placeholders(&plan.sql, plan.target),
+                plan.parameters.len(),
+                "placeholder count mismatch on {:?} for `{query}`: {}",
+                plan.target,
+                plan.sql
+            );
+        }
+
+        // Parameter lists must match in count, type, and value across all three dialects.
+        assert_eq!(
+            duckdb.parameters, clickhouse.parameters,
+            "DuckDB vs ClickHouse parameters diverged for `{query}`"
+        );
+        assert_eq!(
+            duckdb.parameters, postgres.parameters,
+            "DuckDB vs PostgreSQL parameters diverged for `{query}`"
+        );
+
+        // Output column names must match across all three dialects.
+        fn names(plan: &lql::CompiledQuery) -> Vec<&str> {
+            plan.output_schema.iter().map(|c| c.name.as_str()).collect()
+        }
+        assert_eq!(
+            names(&duckdb),
+            names(&clickhouse),
+            "DuckDB vs ClickHouse output column names diverged for `{query}`"
+        );
+        assert_eq!(
+            names(&duckdb),
+            names(&postgres),
+            "DuckDB vs PostgreSQL output column names diverged for `{query}`"
+        );
+
+        // Compatibility inlining wrappers must also succeed on all three dialects.
+        assert!(
+            compile_to_duckdb(query).is_ok(),
+            "DuckDB inline failed: {query}"
+        );
+        assert!(
+            compile_to_clickhouse(query).is_ok(),
+            "ClickHouse inline failed: {query}"
+        );
+        assert!(
+            compile_to_postgres(query).is_ok(),
+            "PostgreSQL inline failed: {query}"
+        );
+    }
+}

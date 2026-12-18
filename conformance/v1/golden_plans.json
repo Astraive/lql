@@ -6,7 +6,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT q.`service` AS `service`, COUNT(DISTINCT q.`event`) AS `distinct_events` FROM (SELECT `loza_events`.`event_name` AS `event`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q GROUP BY q.`service`) AS q ORDER BY q.`service` ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT q.`service` AS `service`, COUNT(DISTINCT q.`event`) AS `distinct_events` FROM (SELECT `loza_events`.`event_name` AS `event`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q GROUP BY `service`) AS q ORDER BY q.`service` ASC NULLS LAST",
         "parameters": [],
         "output_schema": [
           {
@@ -151,7 +151,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT q.`service` AS `service`, COUNT(*) AS `cnt`, SUM(q.`duration_ms`) AS `total_ms` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q GROUP BY q.`service`) AS q ORDER BY q.`service` ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT q.`service` AS `service`, COUNT(*) AS `cnt`, SUM(q.`duration_ms`) AS `total_ms` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q GROUP BY `service`) AS q ORDER BY q.`service` ASC NULLS LAST",
         "parameters": [],
         "output_schema": [
           {
@@ -1275,7 +1275,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT LOWER(q.`service`) AS `lo`, UPPER(q.`service`) AS `up`, TRIM(q.`message`) AS `tr`, LENGTH(q.`service`) AS `ln` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, JSONExtract(`loza_events`.`raw`, 'message', 'Nullable(String)') AS `message`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q",
+        "sql": "SELECT LOWER(q.`service`) AS `lo`, UPPER(q.`service`) AS `up`, TRIM(q.`message`) AS `tr`, lengthUTF8(q.`service`) AS `ln` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id`, JSONExtract(`loza_events`.`raw`, 'message', 'Nullable(String)') AS `message`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -1391,7 +1391,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT substring(q.`service`, {p0:Int64}, {p1:Int64}) AS `sub`, replaceAll(q.`event`, {p2:String}, {p3:String}) AS `rep` FROM (SELECT * FROM (SELECT `loza_events`.`event_name` AS `event`, `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`event_id` = {p4:String})) AS q",
+        "sql": "SELECT substringUTF8(q.`service`, {p0:Int64}, {p1:Int64}) AS `sub`, replaceAll(q.`event`, {p2:String}, {p3:String}) AS `rep` FROM (SELECT * FROM (SELECT `loza_events`.`event_name` AS `event`, `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE (q.`event_id` = {p4:String})) AS q",
         "parameters": [
           {
             "logical_type": "int",
@@ -3617,6 +3617,128 @@
         "language_version": "0.1"
       }
     },
+    "loza_v1_raw_error_fields": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`error.stack` AS `error.stack`, q.`error.type` AS `error.type` FROM (SELECT * FROM (SELECT JSONExtract(`loza_events`.`raw`, 'error', 'stack', 'Nullable(String)') AS `error.stack`, JSONExtract(`loza_events`.`raw`, 'error', 'type', 'Nullable(String)') AS `error.type`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE q.`event_id` IN ({p0:String}, {p1:String}, {p2:String})) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-06"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "error.stack",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "error.type",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"error.stack\" AS \"error.stack\", q.\"error.type\" AS \"error.type\" FROM (SELECT * FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.stack') END AS \"error.stack\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.type') END AS \"error.type\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE q.\"event_id\" IN (?, ?, ?)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-06"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "error.stack",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "error.type",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"error.stack\" AS \"error.stack\", q.\"error.type\" AS \"error.type\" FROM (SELECT * FROM (SELECT (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'stack') AS \"error.stack\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'type') AS \"error.type\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($1, $2, $3)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "evt-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "evt-06"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "error.stack",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "error.type",
+            "field_type": "string",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
     "loza_v1_raw_null_message": {
       "clickhouse": {
         "status": "compiled",
@@ -5055,7 +5177,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT b.`timestamp` AS `timestamp`, COUNT(*) AS `count` FROM (SELECT toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64})) AS `timestamp` FROM (SELECT * FROM (SELECT `loza_events`.`level` AS `level`, `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q WHERE (q.`level` = {p1:String})) AS q) AS b GROUP BY b.`timestamp`) AS q ORDER BY q.`timestamp` ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT b.`timestamp` AS `timestamp`, COUNT(*) AS `count` FROM (SELECT toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64})) AS `timestamp` FROM (SELECT * FROM (SELECT `loza_events`.`level` AS `level`, `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q WHERE (q.`level` = {p1:String})) AS q) AS b GROUP BY b.`timestamp` ORDER BY `timestamp` ASC) AS q ORDER BY q.`timestamp` ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",
@@ -5085,7 +5207,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT \"events\".\"level\" AS \"level\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"level\" = ?)) AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT \"events\".\"level\" AS \"level\", \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q WHERE (q.\"level\" = ?)) AS q GROUP BY 1 ORDER BY \"timestamp\" ASC) AS q ORDER BY q.\"timestamp\" ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",
@@ -5115,7 +5237,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT \"loza_events\".\"level\" AS \"level\", \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q WHERE (q.\"level\" = $2)) AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT * FROM (SELECT \"loza_events\".\"level\" AS \"level\", \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q WHERE (q.\"level\" = $2)) AS q GROUP BY 1 ORDER BY \"timestamp\" ASC) AS q ORDER BY q.\"timestamp\" ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",
@@ -5642,7 +5764,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT q.`service` AS `service`, COUNT(*) AS `total` FROM (SELECT * FROM (SELECT JSONExtract(`loza_events`.`raw`, 'collector', 'Nullable(String)') AS `collector`, JSONExtract(`loza_events`.`raw`, 'environment', 'Nullable(String)') AS `environment`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE ((q.`collector` = {p0:String}) AND (q.`environment` = {p1:String}))) AS q GROUP BY q.`service`) AS q ORDER BY q.`service` ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT q.`service` AS `service`, COUNT(*) AS `total` FROM (SELECT * FROM (SELECT JSONExtract(`loza_events`.`raw`, 'collector', 'Nullable(String)') AS `collector`, JSONExtract(`loza_events`.`raw`, 'environment', 'Nullable(String)') AS `environment`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q WHERE ((q.`collector` = {p0:String}) AND (q.`environment` = {p1:String}))) AS q GROUP BY `service`) AS q ORDER BY q.`service` ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "string",
@@ -5953,7 +6075,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`service` AS `service`, COUNT(*) AS `total` FROM (SELECT `loza_events`.`service` AS `service` FROM `loza_events`) AS q GROUP BY q.`service`) AS q WHERE (q.`total` >= {p0:Int64})) AS q ORDER BY q.`service` ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`service` AS `service`, COUNT(*) AS `total` FROM (SELECT `loza_events`.`service` AS `service` FROM `loza_events`) AS q GROUP BY `service`) AS q WHERE (q.`total` >= {p0:Int64})) AS q ORDER BY q.`service` ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "int",
@@ -6113,7 +6235,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q) AS q ORDER BY q.`event_id` DESC NULLS LAST) AS q OFFSET {p0:Int64}) AS q LIMIT {p1:Int64}",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q) AS q ORDER BY q.`event_id` DESC NULLS LAST) AS q OFFSET {p0:Int64} ROWS) AS q LIMIT {p1:Int64}",
         "parameters": [
           {
             "logical_type": "int",
@@ -6267,7 +6389,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT q.`bucket` AS `bucket`, COUNT(*) AS `cnt` FROM (SELECT toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64})) AS `bucket` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS q GROUP BY q.`bucket`) AS q ORDER BY q.`bucket` ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT q.`bucket` AS `bucket`, COUNT(*) AS `cnt` FROM (SELECT toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64})) AS `bucket` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS q GROUP BY `bucket`) AS q ORDER BY q.`bucket` ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",
@@ -6409,7 +6531,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT b.`timestamp` AS `timestamp`, COUNT(*) AS `count` FROM (SELECT toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64})) AS `timestamp` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS b GROUP BY b.`timestamp`) AS q ORDER BY q.`timestamp` ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT b.`timestamp` AS `timestamp`, COUNT(*) AS `count` FROM (SELECT toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64})) AS `timestamp` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS b GROUP BY b.`timestamp` ORDER BY `timestamp` ASC) AS q ORDER BY q.`timestamp` ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",
@@ -6435,7 +6557,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q GROUP BY 1 ORDER BY \"timestamp\" ASC) AS q ORDER BY q.\"timestamp\" ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",
@@ -6461,7 +6583,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q GROUP BY 1) AS q ORDER BY q.\"timestamp\" ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"timestamp\", COUNT(*) AS \"count\" FROM (SELECT \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q GROUP BY 1 ORDER BY \"timestamp\" ASC) AS q ORDER BY q.\"timestamp\" ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",

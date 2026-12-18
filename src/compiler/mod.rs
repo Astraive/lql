@@ -405,6 +405,9 @@ fn render_relation(
                 sql.push_fragment(inner);
                 sql.push_str(") AS q OFFSET ");
                 sql.push_fragment(placeholder);
+                if ctx.target == Target::ClickHouse {
+                    sql.push_str(" ROWS");
+                }
                 sql
             }
             RelationNode::TimeSeries { interval, .. } => {
@@ -419,7 +422,7 @@ fn render_relation(
                             ", q.{ts_col}) AS {ts_col}, COUNT(*) AS {count_col} FROM ("
                         ));
                         sql.push_fragment(inner);
-                        sql.push_str(") AS q GROUP BY 1");
+                        sql.push_str(&format!(") AS q GROUP BY 1 ORDER BY {ts_col} ASC"));
                         sql
                     }
                     Target::ClickHouse => {
@@ -429,7 +432,9 @@ fn render_relation(
                         sql.push_fragment(duration);
                         sql.push_str(&format!(") AS {ts_col} FROM ("));
                         sql.push_fragment(inner);
-                        sql.push_str(&format!(") AS q) AS b GROUP BY b.{ts_col}"));
+                        sql.push_str(&format!(
+                            ") AS q) AS b GROUP BY b.{ts_col} ORDER BY {ts_col} ASC"
+                        ));
                         sql
                     }
                     Target::PostgreSQL => {
@@ -439,7 +444,7 @@ fn render_relation(
                             ", q.{ts_col}, TIMESTAMP 'epoch') AS {ts_col}, COUNT(*) AS {count_col} FROM ("
                         ));
                         sql.push_fragment(inner);
-                        sql.push_str(") AS q GROUP BY 1");
+                        sql.push_str(&format!(") AS q GROUP BY 1 ORDER BY {ts_col} ASC"));
                         sql
                     }
                 }
@@ -557,20 +562,21 @@ fn render_aggregate_relation(
         .collect::<Result<Vec<_>, _>>()?;
 
     if !needs_outer {
-        let mut values = group_exprs
-            .iter()
-            .enumerate()
-            .map(|(index, expr)| {
-                if let Some(column) = columns.get(index) {
-                    let mut item = expr.clone();
-                    item.push_str(" AS ");
-                    item.push_str(&quote_identifier(&column.name, ctx.target));
-                    item
-                } else {
-                    expr.clone()
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut values = Vec::with_capacity(groups.len() + aggregations.len());
+        let mut group_aliases = Vec::with_capacity(groups.len());
+        for (index, expr) in group_exprs.iter().enumerate() {
+            let alias_name = columns
+                .get(index)
+                .map(|column| column.name.as_str())
+                .or_else(|| groups.get(index).and_then(|g| g.symbol.as_deref()))
+                .unwrap_or("group");
+            let quoted_alias = quote_identifier(alias_name, ctx.target);
+            let mut item = expr.clone();
+            item.push_str(" AS ");
+            item.push_str(&quoted_alias);
+            values.push(item);
+            group_aliases.push(quoted_alias);
+        }
         values.extend(
             aggregations
                 .iter()
@@ -586,7 +592,7 @@ fn render_aggregate_relation(
             sql.push_str(" GROUP BY ");
             match ctx.target {
                 Target::ClickHouse => {
-                    sql.push_joined(&group_exprs, ", ");
+                    sql.push_str(&group_aliases.join(", "));
                 }
                 Target::DuckDB | Target::PostgreSQL => {
                     let ordinals = (1..=groups.len())
@@ -1121,6 +1127,14 @@ fn render_expr_with_depth(
                     out.push_fragment(right_value);
                     out
                 }
+                BinOp::Mod if ctx.target == Target::PostgreSQL => {
+                    let mut out = SqlFragment::literal("MOD(CAST(");
+                    out.push_fragment(left_value);
+                    out.push_str(" AS numeric), CAST(");
+                    out.push_fragment(right_value);
+                    out.push_str(" AS numeric))");
+                    out
+                }
                 _ => {
                     let mut out = left_value;
                     out.push_str(&format!(" {} ", op));
@@ -1276,12 +1290,17 @@ fn render_expr_with_depth(
                 },
                 "tolower" => SqlFragment::wrap("LOWER(", next_arg(), ")"),
                 "toupper" => SqlFragment::wrap("UPPER(", next_arg(), ")"),
-                "strlen" => SqlFragment::wrap("LENGTH(", next_arg(), ")"),
+                "strlen" => match ctx.target {
+                    Target::ClickHouse => SqlFragment::wrap("lengthUTF8(", next_arg(), ")"),
+                    Target::DuckDB | Target::PostgreSQL => {
+                        SqlFragment::wrap("LENGTH(", next_arg(), ")")
+                    }
+                },
                 "trim" => SqlFragment::wrap("TRIM(", next_arg(), ")"),
                 "substring" => {
                     let prefix = match ctx.target {
                         Target::DuckDB => "SUBSTRING(",
-                        Target::ClickHouse => "substring(",
+                        Target::ClickHouse => "substringUTF8(",
                         Target::PostgreSQL => "SUBSTR(",
                     };
                     let mut out = SqlFragment::literal(prefix);
@@ -2054,8 +2073,8 @@ mod tests {
             "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
         );
         assert!(
-            ch_sql.contains("GROUP BY JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
-            "expected unaliased GROUP BY expression in ClickHouse SQL: {ch_sql}"
+            ch_sql.contains("GROUP BY `attrs.http.host`"),
+            "expected aliased GROUP BY reference in ClickHouse SQL: {ch_sql}"
         );
 
         // PostgreSQL

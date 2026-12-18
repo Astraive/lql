@@ -286,9 +286,9 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
-    uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@589780b2b3f283e2af533d7c5c86c0de9d394c36 # main
+    uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@5d3cbed0606521ec2dd8bb7288ec637ece3090e9 # main
     with:
-      loza_ref: 589780b2b3f283e2af533d7c5c86c0de9d394c36
+      loza_ref: 5d3cbed0606521ec2dd8bb7288ec637ece3090e9
       lql_ref: ${{ github.sha }}
       lozana_ref: 776248acd0ca6840778bd3018568f31fe0112f31
       build_lql_from_source: true

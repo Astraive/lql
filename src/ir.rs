@@ -1607,8 +1607,13 @@ fn infer_expr_meta<'a>(
                     }),
                 };
             }
-            if let Some(root) = name.split('.').next() {
-                if root == "attrs" && columns.get("attrs").is_some() {
+            if let Some(path) = name.strip_prefix("attrs.") {
+                let valid_path = !path.is_empty()
+                    && crate::escape::is_safe_schema_name(path)
+                    && path.split('.').all(|segment| {
+                        !segment.is_empty() && crate::escape::is_safe_schema_name(segment)
+                    });
+                if valid_path && columns.get("attrs").is_some() {
                     return Ok(ExprMeta {
                         expr,
                         field_type: ValueType::Dynamic,

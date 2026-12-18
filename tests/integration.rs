@@ -2199,10 +2199,6 @@ fn loza_schema_with_private_fields(target: Target, private_fields: &[&str]) -> S
         }
     }
     let mut schema = Schema::from_document(&document, "events").expect("valid schema");
-    if let Some(col) = schema.columns.get_mut("collector") {
-        col.field_type = lql::schema::FieldType::String;
-        col.is_nested = false;
-    }
     if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
         schema.table = "loza_events".to_string();
     }

@@ -260,6 +260,24 @@ impl Schema {
                 name.to_string(),
                 (physical_column.to_string(), storage.to_string()),
             );
+            let (field_type, is_nested) = if name == "collector" && field_type == FieldType::Object
+            {
+                // Trusted scope filters (`apply_scope_filter`) and collector-synthesized
+                // v1 schema documents compare `collector` against a string slug
+                // (e.g. `collector = 'demo'`), even though the canonical event schema
+                // models `collector` as an object. Normalize it to `FieldType::String`
+                // so raw JSON extraction yields comparable text across DuckDB,
+                // ClickHouse, and PostgreSQL for both bundled and explicit schemas.
+                (FieldType::String, false)
+            } else {
+                (
+                    field_type,
+                    field
+                        .get("structured")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )
+            };
             columns.insert(
                 name.to_string(),
                 FieldInfo {
@@ -270,10 +288,7 @@ impl Schema {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string(),
-                    is_nested: field
-                        .get("structured")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    is_nested,
                 },
             );
         }
@@ -548,18 +563,7 @@ fn bundled_loza_v1_events() -> &'static Schema {
     SCHEMA.get_or_init(|| {
         let document: Value = serde_json::from_str(include_str!("../schemas/loza-v1.json"))
             .expect("valid bundled LOZA schema");
-        let mut schema =
-            Schema::from_document(&document, "events").expect("valid bundled LOZA events schema");
-        // Trusted scope filters (`apply_scope_filter`) compare `collector` against a
-        // string slug (e.g. `collector = 'col-a'`), even though the generated event
-        // schema models `collector` as an object. Treat it as `FieldType::String` in
-        // the bundled default schema so raw JSON extraction yields comparable text
-        // across DuckDB, ClickHouse, and PostgreSQL.
-        if let Some(col) = schema.columns.get_mut("collector") {
-            col.field_type = FieldType::String;
-            col.is_nested = false;
-        }
-        schema
+        Schema::from_document(&document, "events").expect("valid bundled LOZA events schema")
     })
 }
 
@@ -895,10 +899,6 @@ mod tests {
             .expect("valid bundled LOZA schema");
         for target in Target::ALL {
             let mut fresh = Schema::from_document(&document, "events").expect("fresh schema");
-            if let Some(col) = fresh.columns.get_mut("collector") {
-                col.field_type = FieldType::String;
-                col.is_nested = false;
-            }
             if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
                 fresh.table = "loza_events".to_string();
             }
@@ -1530,6 +1530,50 @@ mod sql_injection_regression_tests {
         assert_eq!(
             postgres.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
             "(\"loza_events\".\"raw\"::jsonb ->> 'collector')"
+        );
+    }
+
+    #[test]
+    fn explicit_schema_document_normalizes_raw_object_collector_to_string() {
+        let document = json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "fields": [
+                        {
+                            "name": "collector",
+                            "field_type": "object",
+                            "nullable": true,
+                            "structured": true,
+                            "physical": { "column": "raw", "storage": "raw" }
+                        },
+                        {
+                            "name": "event_id",
+                            "field_type": "string",
+                            "nullable": false,
+                            "structured": false,
+                            "physical": { "column": "event_id", "storage": "projection" }
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = Schema::from_document(&document, "events").expect("valid explicit schema");
+        let collector = schema.columns.get("collector").expect("collector field");
+        assert_eq!(collector.field_type, FieldType::String);
+        assert!(!collector.is_nested);
+        assert_eq!(
+            schema.qualified_column_expr("collector", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"events\".\"raw\", '$.collector')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("collector", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`events`.`raw`, 'collector', 'Nullable(String)')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
+            "(\"events\".\"raw\"::jsonb ->> 'collector')"
         );
     }
 

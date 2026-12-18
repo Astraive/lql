@@ -1238,8 +1238,9 @@ fn render_expr_into_with_depth(
                 "trim" => render_unary_fn_into("TRIM(", &args[0], ")", ctx, alias),
                 "substring" => {
                     let prefix = match ctx.target {
-                        Target::DuckDB | Target::PostgreSQL => "SUBSTRING(",
+                        Target::DuckDB => "SUBSTRING(",
                         Target::ClickHouse => "substring(",
+                        Target::PostgreSQL => "SUBSTR(",
                     };
                     render_args_fn_into(prefix, args, ctx, alias)
                 }

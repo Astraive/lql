@@ -1,10 +1,82 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 
 use lql::compiler::Target;
 use lql::lexer::Lexer;
 use lql::parser::Parser;
 use lql::schema::Schema;
-use lql::{compile_to_duckdb, parse};
+use lql::{compile_to_clickhouse, compile_to_duckdb, compile_to_postgres, parse, render_query};
+
+// ── Heap allocation tracker ──────────────────────────────────────────────────
+
+struct CountingAllocator;
+
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DEALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if TRACKING.load(Ordering::Relaxed) {
+            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            DEALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            DEALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AllocStats {
+    allocations: usize,
+    bytes_allocated: usize,
+    deallocations: usize,
+    bytes_deallocated: usize,
+}
+
+fn measure_allocations<F, R>(f: F) -> (R, AllocStats)
+where
+    F: FnOnce() -> R,
+{
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    DEALLOC_COUNT.store(0, Ordering::SeqCst);
+    DEALLOC_BYTES.store(0, Ordering::SeqCst);
+    TRACKING.store(true, Ordering::SeqCst);
+    let result = f();
+    TRACKING.store(false, Ordering::SeqCst);
+    let stats = AllocStats {
+        allocations: ALLOC_COUNT.load(Ordering::SeqCst),
+        bytes_allocated: ALLOC_BYTES.load(Ordering::SeqCst),
+        deallocations: DEALLOC_COUNT.load(Ordering::SeqCst),
+        bytes_deallocated: DEALLOC_BYTES.load(Ordering::SeqCst),
+    };
+    (result, stats)
+}
 
 // ── Query samples ────────────────────────────────────────────────────────────
 
@@ -31,10 +103,10 @@ const LARGE_QUERY: &str = r#"from events
     | where duration_ms > 500 and duration_ms < 30000
     | where status_code >= 400
     | where environment = "production"
-    | where region = "us-east-1" or region = "eu-west-1"
+    | where deployment.region = "us-east-1" or deployment.region = "eu-west-1"
     | extend error_bucket = (duration_ms / 1000)
     | extend is_critical = (level = "fatal" and status_code >= 500)
-    | summarize total = count(), errors = count(), avg_latency = avg(duration_ms), p50_latency = p50(duration_ms), p95_latency = p95(duration_ms), p99_latency = p99(duration_ms), max_latency = max(duration_ms), min_latency = min(duration_ms), unique_hosts = dcount(host), unique_services = dcount(service) by event
+    | summarize total = count(), errors = count(), avg_latency = avg(duration_ms), p50_latency = p50(duration_ms), p95_latency = p95(duration_ms), p99_latency = p99(duration_ms), max_latency = max(duration_ms), min_latency = min(duration_ms), unique_hosts = dcount(http.host), unique_services = dcount(service) by event
     | extend error_rate = (errors * 100.0 / total)
     | where total > 100
     | sort p99_latency desc
@@ -56,7 +128,7 @@ const PROJECT_EXTEND_QUERY: &str = r#"from events
 
 const FUNCTION_HEAVY_QUERY: &str = r#"from events
     | where tolower(service) = "payments" and strlen(message) > 10
-    | where not isempty(error_message)
+    | where not isempty(error.message)
     | extend upper_svc = toupper(service)
     | extend rounded = round(duration_ms, 2)
     | extend abs_val = abs(duration_ms - 1000)
@@ -64,186 +136,203 @@ const FUNCTION_HEAVY_QUERY: &str = r#"from events
     | sort count desc
     | limit 20"#;
 
+const POSITIVE_QUERIES: &[(&str, &str)] = &[
+    ("simple", SIMPLE_QUERY),
+    ("medium", MEDIUM_QUERY),
+    ("complex", COMPLEX_QUERY),
+    ("large", LARGE_QUERY),
+    ("timeseries", TIMESERIES_QUERY),
+    ("project_extend", PROJECT_EXTEND_QUERY),
+    ("function_heavy", FUNCTION_HEAVY_QUERY),
+];
+
 const INVALID_QUERY: &str = r#"from events | where @#$%"#;
 
 const SYNTAX_ERROR_QUERY: &str = r#"from events | where level = "#;
 
+fn assert_compiles_all_targets(name: &str, query: &str) {
+    for target in Target::ALL {
+        render_query(query, target).unwrap_or_else(|err| {
+            panic!(
+                "positive benchmark query '{name}' failed to compile for {}: {err}",
+                target.canonical_name()
+            )
+        });
+    }
+    compile_to_duckdb(query)
+        .unwrap_or_else(|err| panic!("'{name}' compile_to_duckdb failed: {err}"));
+    compile_to_clickhouse(query)
+        .unwrap_or_else(|err| panic!("'{name}' compile_to_clickhouse failed: {err}"));
+    compile_to_postgres(query)
+        .unwrap_or_else(|err| panic!("'{name}' compile_to_postgres failed: {err}"));
+}
+
 // ── LQL benchmarks ───────────────────────────────────────────────────────────
 
+fn bench_allocations_report(_c: &mut Criterion) {
+    let mut records = Vec::new();
+    eprintln!("\n=== LQL Compile Heap Allocation Metrics (render_query) ===");
+    eprintln!(
+        "{:<16} {:<12} {:>10} {:>14} {:>10} {:>14}",
+        "query", "target", "allocs", "alloc_bytes", "deallocs", "dealloc_bytes"
+    );
+    for &(name, query) in POSITIVE_QUERIES {
+        assert_compiles_all_targets(name, query);
+        for target in Target::ALL {
+            let (compiled, stats) = measure_allocations(|| render_query(black_box(query), target));
+            let plan = compiled.unwrap_or_else(|err| {
+                panic!(
+                    "allocation benchmark '{name}' failed for {}: {err}",
+                    target.canonical_name()
+                )
+            });
+            assert!(!plan.sql.is_empty());
+            eprintln!(
+                "{:<16} {:<12} {:>10} {:>14} {:>10} {:>14}",
+                name,
+                target.canonical_name(),
+                stats.allocations,
+                stats.bytes_allocated,
+                stats.deallocations,
+                stats.bytes_deallocated
+            );
+            records.push(serde_json::json!({
+                "query": name,
+                "target": target.canonical_name(),
+                "allocations": stats.allocations,
+                "bytes_allocated": stats.bytes_allocated,
+                "deallocations": stats.deallocations,
+                "bytes_deallocated": stats.bytes_deallocated,
+                "sql_bytes": plan.sql.len(),
+                "param_count": plan.parameters.len(),
+            }));
+        }
+    }
+    if let Ok(path) = std::env::var("LQL_BENCH_ALLOC_OUT") {
+        let payload = serde_json::to_string_pretty(&serde_json::json!({
+            "compile_allocations": records
+        }))
+        .expect("serialize allocation metrics");
+        std::fs::write(&path, payload)
+            .unwrap_or_else(|err| panic!("failed to write allocation metrics to {path}: {err}"));
+    }
+}
+
 fn bench_lexer(c: &mut Criterion) {
-    c.bench_function("lexer_simple", |b| {
-        b.iter(|| {
-            let tokens = Lexer::new(black_box(SIMPLE_QUERY)).tokenize();
-            let _ = black_box(tokens);
-        })
-    });
-
-    c.bench_function("lexer_complex", |b| {
-        b.iter(|| {
-            let tokens = Lexer::new(black_box(COMPLEX_QUERY)).tokenize();
-            let _ = black_box(tokens);
-        })
-    });
-
-    c.bench_function("lexer_large", |b| {
-        b.iter(|| {
-            let tokens = Lexer::new(black_box(LARGE_QUERY)).tokenize();
-            let _ = black_box(tokens);
-        })
-    });
+    for (name, query) in [
+        ("lexer_simple", SIMPLE_QUERY),
+        ("lexer_complex", COMPLEX_QUERY),
+        ("lexer_large", LARGE_QUERY),
+    ] {
+        assert!(
+            Lexer::new(query).tokenize().is_ok(),
+            "{name} must tokenize cleanly"
+        );
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                let tokens = Lexer::new(black_box(query)).tokenize().unwrap();
+                black_box(tokens);
+            })
+        });
+    }
 }
 
 fn bench_parser(c: &mut Criterion) {
-    c.bench_function("parser_simple", |b| {
-        let tokens = Lexer::new(SIMPLE_QUERY).tokenize().unwrap();
-        b.iter(|| {
-            let mut parser = Parser::new(black_box(tokens.clone()));
-            let pipeline = parser.parse();
-            let _ = black_box(pipeline);
-        })
-    });
-
-    c.bench_function("parser_complex", |b| {
-        let tokens = Lexer::new(COMPLEX_QUERY).tokenize().unwrap();
-        b.iter(|| {
-            let mut parser = Parser::new(black_box(tokens.clone()));
-            let pipeline = parser.parse();
-            let _ = black_box(pipeline);
-        })
-    });
-
-    c.bench_function("parser_large", |b| {
-        let tokens = Lexer::new(LARGE_QUERY).tokenize().unwrap();
-        b.iter(|| {
-            let mut parser = Parser::new(black_box(tokens.clone()));
-            let pipeline = parser.parse();
-            let _ = black_box(pipeline);
-        })
-    });
+    for (name, query) in [
+        ("parser_simple", SIMPLE_QUERY),
+        ("parser_complex", COMPLEX_QUERY),
+        ("parser_large", LARGE_QUERY),
+    ] {
+        let tokens = Lexer::new(query).tokenize().unwrap();
+        assert!(
+            Parser::new(tokens.clone()).parse().is_ok(),
+            "{name} must parse cleanly"
+        );
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                let mut parser = Parser::new(black_box(tokens.clone()));
+                let pipeline = parser.parse().unwrap();
+                black_box(pipeline);
+            })
+        });
+    }
 }
 
 fn bench_ast_build(c: &mut Criterion) {
-    // Full parse pipeline (lexer + parser) to produce AST
-    c.bench_function("ast_build_simple", |b| {
-        b.iter(|| {
-            let pipeline = parse(black_box(SIMPLE_QUERY));
-            let _ = black_box(pipeline);
-        })
-    });
-
-    c.bench_function("ast_build_medium", |b| {
-        b.iter(|| {
-            let pipeline = parse(black_box(MEDIUM_QUERY));
-            let _ = black_box(pipeline);
-        })
-    });
-
-    c.bench_function("ast_build_complex", |b| {
-        b.iter(|| {
-            let pipeline = parse(black_box(COMPLEX_QUERY));
-            let _ = black_box(pipeline);
-        })
-    });
-
-    c.bench_function("ast_build_timeseries", |b| {
-        b.iter(|| {
-            let pipeline = parse(black_box(TIMESERIES_QUERY));
-            let _ = black_box(pipeline);
-        })
-    });
-
-    c.bench_function("ast_build_project_extend", |b| {
-        b.iter(|| {
-            let pipeline = parse(black_box(PROJECT_EXTEND_QUERY));
-            let _ = black_box(pipeline);
-        })
-    });
-
-    c.bench_function("ast_build_function_heavy", |b| {
-        b.iter(|| {
-            let pipeline = parse(black_box(FUNCTION_HEAVY_QUERY));
-            let _ = black_box(pipeline);
-        })
-    });
+    for &(label, query) in POSITIVE_QUERIES {
+        assert!(parse(query).is_ok(), "ast_build_{label} must parse cleanly");
+        c.bench_function(&format!("ast_build_{label}"), |b| {
+            b.iter(|| {
+                let pipeline = parse(black_box(query)).unwrap();
+                black_box(pipeline);
+            })
+        });
+    }
 }
 
 fn bench_sql_compilation(c: &mut Criterion) {
-    c.bench_function("compile_duckdb_simple", |b| {
-        b.iter(|| {
-            let sql = compile_to_duckdb(black_box(SIMPLE_QUERY));
-            let _ = black_box(sql);
-        })
-    });
+    // DuckDB end-to-end compilation across all positive queries
+    for &(label, query) in POSITIVE_QUERIES {
+        assert_compiles_all_targets(label, query);
+        c.bench_function(&format!("compile_duckdb_{label}"), |b| {
+            b.iter(|| {
+                let plan = render_query(black_box(query), Target::DuckDB).unwrap();
+                black_box(plan);
+            })
+        });
+    }
 
-    c.bench_function("compile_duckdb_complex", |b| {
-        b.iter(|| {
-            let sql = compile_to_duckdb(black_box(COMPLEX_QUERY));
-            let _ = black_box(sql);
-        })
-    });
+    // ClickHouse end-to-end compilation
+    for &(label, query) in &[
+        ("simple", SIMPLE_QUERY),
+        ("complex", COMPLEX_QUERY),
+        ("large", LARGE_QUERY),
+        ("function_heavy", FUNCTION_HEAVY_QUERY),
+    ] {
+        c.bench_function(&format!("compile_clickhouse_{label}"), |b| {
+            b.iter(|| {
+                let plan = render_query(black_box(query), Target::ClickHouse).unwrap();
+                black_box(plan);
+            })
+        });
+    }
 
-    c.bench_function("compile_duckdb_large", |b| {
-        b.iter(|| {
-            let sql = compile_to_duckdb(black_box(LARGE_QUERY));
-            let _ = black_box(sql);
-        })
-    });
+    // PostgreSQL end-to-end compilation
+    for &(label, query) in &[
+        ("simple", SIMPLE_QUERY),
+        ("complex", COMPLEX_QUERY),
+        ("large", LARGE_QUERY),
+        ("function_heavy", FUNCTION_HEAVY_QUERY),
+    ] {
+        c.bench_function(&format!("compile_postgresql_{label}"), |b| {
+            b.iter(|| {
+                let plan = render_query(black_box(query), Target::PostgreSQL).unwrap();
+                black_box(plan);
+            })
+        });
+    }
 
-    c.bench_function("compile_duckdb_timeseries", |b| {
-        b.iter(|| {
-            let sql = compile_to_duckdb(black_box(TIMESERIES_QUERY));
-            let _ = black_box(sql);
-        })
-    });
-
-    c.bench_function("compile_duckdb_project_extend", |b| {
-        b.iter(|| {
-            let sql = compile_to_duckdb(black_box(PROJECT_EXTEND_QUERY));
-            let _ = black_box(sql);
-        })
-    });
-
-    c.bench_function("compile_duckdb_function_heavy", |b| {
-        b.iter(|| {
-            let sql = compile_to_duckdb(black_box(FUNCTION_HEAVY_QUERY));
-            let _ = black_box(sql);
-        })
-    });
-
-    // ClickHouse compilation
-    c.bench_function("compile_clickhouse_complex", |b| {
-        b.iter(|| {
-            let sql = lql::compile_to_clickhouse(black_box(COMPLEX_QUERY));
-            let _ = black_box(sql);
-        })
-    });
-
-    // Compile-only (pre-parsed AST)
+    // Compile-only (pre-parsed AST) across all three targets
     let pipeline = parse(COMPLEX_QUERY).unwrap();
-    let schema = Schema::default_for(Target::DuckDB);
-    c.bench_function("compile_only_duckdb", |b| {
-        b.iter(|| {
-            let sql =
-                lql::compiler::compile(black_box(&pipeline), Target::DuckDB, black_box(&schema));
-            let _ = black_box(sql);
-        })
-    });
-
-    let pipeline_ch = parse(COMPLEX_QUERY).unwrap();
-    let schema_ch = Schema::default_for(Target::ClickHouse);
-    c.bench_function("compile_only_clickhouse", |b| {
-        b.iter(|| {
-            let sql = lql::compiler::compile(
-                black_box(&pipeline_ch),
-                Target::ClickHouse,
-                black_box(&schema_ch),
-            );
-            let _ = black_box(sql);
-        })
-    });
+    for target in Target::ALL {
+        let schema = Schema::default_for(target);
+        assert!(
+            lql::compiler::compile(&pipeline, target, &schema).is_ok(),
+            "compile_only_{} must succeed",
+            target.canonical_name()
+        );
+        c.bench_function(&format!("compile_only_{}", target.canonical_name()), |b| {
+            b.iter(|| {
+                let sql = lql::compiler::compile(black_box(&pipeline), target, black_box(&schema))
+                    .unwrap();
+                black_box(sql);
+            })
+        });
+    }
 }
 
 fn bench_invalid_query(c: &mut Criterion) {
+    assert!(Lexer::new(INVALID_QUERY).tokenize().is_err());
     c.bench_function("lexer_invalid_chars", |b| {
         b.iter(|| {
             let tokens = Lexer::new(black_box(INVALID_QUERY)).tokenize();
@@ -253,7 +342,6 @@ fn bench_invalid_query(c: &mut Criterion) {
 
     c.bench_function("parser_syntax_error", |b| {
         b.iter(|| {
-            // Tokenize first (this succeeds), then parse (this fails)
             if let Ok(tokens) = Lexer::new(black_box(SYNTAX_ERROR_QUERY)).tokenize() {
                 let mut parser = Parser::new(tokens);
                 let result = parser.parse();
@@ -262,6 +350,7 @@ fn bench_invalid_query(c: &mut Criterion) {
         })
     });
 
+    assert!(compile_to_duckdb(INVALID_QUERY).is_err());
     c.bench_function("compile_invalid_query", |b| {
         b.iter(|| {
             let result = compile_to_duckdb(black_box(INVALID_QUERY));
@@ -292,16 +381,12 @@ fn bench_large_query(c: &mut Criterion) {
     }
     large_where.push_str(" | summarize count() by service | sort count desc | limit 100");
 
-    // Smoke assertion: the generated query must compile against the default schema.
-    assert!(
-        compile_to_duckdb(&large_where).is_ok(),
-        "50-where-clause benchmark query must compile against the default schema"
-    );
+    assert_compiles_all_targets("50_where_clauses", &large_where);
 
     c.bench_function("lexer_50_where_clauses", |b| {
         b.iter(|| {
-            let tokens = Lexer::new(black_box(&large_where)).tokenize();
-            let _ = black_box(tokens);
+            let tokens = Lexer::new(black_box(&large_where)).tokenize().unwrap();
+            black_box(tokens);
         })
     });
 
@@ -309,17 +394,22 @@ fn bench_large_query(c: &mut Criterion) {
         let tokens = Lexer::new(&large_where).tokenize().unwrap();
         b.iter(|| {
             let mut parser = Parser::new(black_box(tokens.clone()));
-            let pipeline = parser.parse();
-            let _ = black_box(pipeline);
+            let pipeline = parser.parse().unwrap();
+            black_box(pipeline);
         })
     });
 
-    c.bench_function("compile_50_where_clauses", |b| {
-        b.iter(|| {
-            let sql = compile_to_duckdb(black_box(&large_where));
-            let _ = black_box(sql);
-        })
-    });
+    for target in Target::ALL {
+        c.bench_function(
+            &format!("compile_50_where_clauses_{}", target.canonical_name()),
+            |b| {
+                b.iter(|| {
+                    let plan = render_query(black_box(&large_where), target).unwrap();
+                    black_box(plan);
+                })
+            },
+        );
+    }
 
     // Large summarize with many aggregation functions
     let large_summarize = r#"from events
@@ -327,22 +417,24 @@ fn bench_large_query(c: &mut Criterion) {
         | sort count desc
         | limit 200"#;
 
-    // Keep the aggregation benchmark on the successful compile path.
-    assert!(
-        compile_to_duckdb(large_summarize).is_ok(),
-        "many-aggregation benchmark query must compile against the default schema"
-    );
+    assert_compiles_all_targets("many_aggregations", large_summarize);
 
-    c.bench_function("compile_many_aggregations", |b| {
-        b.iter(|| {
-            let sql = compile_to_duckdb(black_box(large_summarize));
-            let _ = black_box(sql);
-        })
-    });
+    for target in Target::ALL {
+        c.bench_function(
+            &format!("compile_many_aggregations_{}", target.canonical_name()),
+            |b| {
+                b.iter(|| {
+                    let plan = render_query(black_box(large_summarize), target).unwrap();
+                    black_box(plan);
+                })
+            },
+        );
+    }
 }
 
 criterion_group!(
     benches,
+    bench_allocations_report,
     bench_lexer,
     bench_parser,
     bench_ast_build,

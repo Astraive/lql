@@ -76,6 +76,7 @@ Every public entry point (`render_query`, CLI, WASM, and JSON-RPC when `params.s
   - PostgreSQL: `loza_events` (`timestamp` -> `ts` projection column; all other logical fields -> `raw` JSON extraction)
   - ClickHouse: `loza_events` (`timestamp` -> `ts` projection column; all other logical fields -> `raw` JSON extraction)
 - **Implicit system columns:** `ts` (`timestamp`, nullable) and `raw` (`json`, nullable) are added to the scan relation if not already declared in `fields`.
+- **Collector compatibility:** The bundled schema reads `error.stack` and `error.type` from raw JSON. Older collector tables may lack their dedicated columns. Use an explicit schema to read those columns if your deployment provides them.
 - **Schema regeneration:** `schemas/loza-v1.json` is generated from LOZA's canonical `event.schema.json` using `scripts/generate_loza_schema.py`.
 
 ## 4. Safety Limits

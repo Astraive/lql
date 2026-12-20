@@ -49,6 +49,16 @@ pub struct LozaEventRow {
     pub raw: Value,
 }
 
+impl LozaEventRow {
+    pub fn error_stack(&self) -> Option<&str> {
+        self.raw.get("error")?.get("stack")?.as_str()
+    }
+
+    pub fn error_type(&self) -> Option<&str> {
+        self.raw.get("error")?.get("type")?.as_str()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ConformanceCase {
     pub id: String,

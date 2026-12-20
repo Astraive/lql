@@ -135,6 +135,31 @@ impl Parser {
                 max_depth: self.max_stages,
             });
         }
+        // Optional leading `let` bindings before `from`
+        while self.check(&Token::Let) {
+            if statements.len() >= self.max_stages {
+                return Err(LqlError::RecursionLimitExceeded {
+                    max_depth: self.max_stages,
+                });
+            }
+            let start = self.pos;
+            let expr_start = self.expression_spans.len();
+            let agg_start = self.aggregate_spans.len();
+            let statement = self.parse_let()?;
+            self.push_statement_span(start, self.pos, &statement, expr_start, agg_start);
+            statements.push(statement);
+            if self.check(&Token::Semicolon) || self.check(&Token::Pipe) {
+                self.advance();
+            }
+        }
+
+        if statements.len() >= self.max_stages {
+            return Err(LqlError::RecursionLimitExceeded {
+                max_depth: self.max_stages,
+            });
+        }
+
+        // First relational stage must be 'from'
         let start = self.pos;
         let expr_start = self.expression_spans.len();
         let agg_start = self.aggregate_spans.len();
@@ -240,14 +265,16 @@ impl Parser {
             return Ok(None);
         }
         self.advance();
-        if self.check(&Token::First) {
-            self.advance();
-            Ok(Some(NullsOrder::First))
-        } else if self.check(&Token::Last) {
-            self.advance();
-            Ok(Some(NullsOrder::Last))
-        } else {
-            Err(self.unexpected("'first' or 'last' after 'nulls'"))
+        match self.current() {
+            Token::Ident(word) if word.eq_ignore_ascii_case("first") => {
+                self.advance();
+                Ok(Some(NullsOrder::First))
+            }
+            Token::Ident(word) if word.eq_ignore_ascii_case("last") => {
+                self.advance();
+                Ok(Some(NullsOrder::Last))
+            }
+            _ => Err(self.unexpected("'first' or 'last' after 'nulls'")),
         }
     }
 
@@ -257,6 +284,9 @@ impl Parser {
 
     fn parse_sort(&mut self) -> Result<Statement, LqlError> {
         self.expect_keyword(&Token::Sort)?;
+        if self.check(&Token::By) {
+            self.advance();
+        }
         let mut keys = Vec::new();
         loop {
             let field = self.parse_expr()?;
@@ -286,6 +316,19 @@ impl Parser {
         } else {
             Ok(Statement::SortBy { keys })
         }
+    }
+
+    fn parse_let(&mut self) -> Result<Statement, LqlError> {
+        self.expect_keyword(&Token::Let)?;
+        let alias_pos = self.pos;
+        let name = self.expect_ident()?;
+        self.expect_token(&Token::Eq)?;
+        let expr = self.parse_expr()?;
+        let alias_span = self.token_span(alias_pos);
+        if let Some(span) = self.expression_spans.last_mut() {
+            span.alias = Some(alias_span);
+        }
+        Ok(Statement::Let { name, expr })
     }
 
     fn parse_from(&mut self) -> Result<Statement, LqlError> {
@@ -339,21 +382,46 @@ impl Parser {
             }
             Token::Project => {
                 self.advance();
+                if self.check(&Token::Minus) {
+                    if let Some(Token::Ident(sub)) = self.tokens.get(self.pos + 1).cloned() {
+                        if sub.eq_ignore_ascii_case("away") {
+                            self.advance();
+                            self.advance();
+                            return Ok(Statement::ProjectAway(self.parse_project_away_list()?));
+                        }
+                        if sub.eq_ignore_ascii_case("rename") {
+                            self.advance();
+                            self.advance();
+                            return Ok(Statement::ProjectRename(
+                                self.parse_project_rename_list()?,
+                            ));
+                        }
+                    }
+                }
                 let fields = self.parse_project_list()?;
                 Ok(Statement::Project(fields))
             }
             Token::Extend => {
                 self.advance();
-                let alias_pos = self.pos;
-                let name = self.expect_ident()?;
-                self.expect_token(&Token::Eq)?;
-                let expr = self.parse_expr()?;
-                let alias_span = self.token_span(alias_pos);
-                if let Some(span) = self.expression_spans.last_mut() {
-                    span.alias = Some(alias_span);
+                let mut assignments = Vec::new();
+                loop {
+                    let alias_pos = self.pos;
+                    let name = self.expect_ident()?;
+                    self.expect_token(&Token::Eq)?;
+                    let expr = self.parse_expr()?;
+                    let alias_span = self.token_span(alias_pos);
+                    if let Some(span) = self.expression_spans.last_mut() {
+                        span.alias = Some(alias_span);
+                    }
+                    assignments.push(ExtendAssignment { name, expr });
+                    if !self.check(&Token::Comma) {
+                        break;
+                    }
+                    self.advance();
                 }
-                Ok(Statement::Extend { name, expr })
+                Ok(Statement::Extend { assignments })
             }
+            Token::Let => self.parse_let(),
             Token::Top => {
                 self.advance();
                 let n = self.expect_integer()?;
@@ -438,113 +506,49 @@ impl Parser {
         let function_start = self.pos;
         let expr_start = self.expression_spans.len();
 
-        let (function, arg) = match self.current().clone() {
-            Token::Count => {
+        let name = match self.current().clone() {
+            Token::Ident(name) => {
                 self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = if !self.check(&Token::RParen) {
-                    Some(self.parse_expr()?)
-                } else {
-                    None
-                };
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::Count, arg)
-            }
-            Token::Sum => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::Sum, Some(arg))
-            }
-            Token::Avg => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::Avg, Some(arg))
-            }
-            Token::Min => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::Min, Some(arg))
-            }
-            Token::Max => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::Max, Some(arg))
-            }
-            Token::P50 => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::P50, Some(arg))
-            }
-            Token::P95 => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::P95, Some(arg))
-            }
-            Token::P99 => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::P99, Some(arg))
-            }
-            Token::Percentile => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::Comma)?;
-                let percentile = match self.parse_expr()? {
-                    Expr::Literal(Literal::Float(value)) => value,
-                    Expr::Literal(Literal::Integer(value)) => value as f64,
-                    _ => {
-                        return Err(LqlError::Compile {
-                            message: "percentile() requires a numeric percentile".to_string(),
-                            span: None,
-                        })
-                    }
-                };
-                if !(0.0..=100.0).contains(&percentile) {
-                    return Err(LqlError::Compile {
-                        message: "percentile() must be between 0 and 100".to_string(),
-                        span: None,
-                    });
-                }
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::Percentile(percentile), Some(arg))
-            }
-            Token::DCount => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::DCount, Some(arg))
-            }
-            Token::First => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::First, Some(arg))
-            }
-            Token::Last => {
-                self.advance();
-                self.expect_token(&Token::LParen)?;
-                let arg = self.parse_expr()?;
-                self.expect_token(&Token::RParen)?;
-                (AggFunction::Last, Some(arg))
+                name
             }
             _ => return Err(self.unexpected("aggregation function")),
+        };
+        self.expect_token(&Token::LParen)?;
+        let args = if !self.check(&Token::RParen) {
+            self.parse_expr_list()?
+        } else {
+            Vec::new()
+        };
+        self.expect_token(&Token::RParen)?;
+
+        let function = match crate::functions::aggregate_signature(&name) {
+            Some(signature) => match signature.kind {
+                crate::functions::AggregateKind::Count => AggFunction::Count,
+                crate::functions::AggregateKind::CountIf => AggFunction::CountIf,
+                crate::functions::AggregateKind::Sum => AggFunction::Sum,
+                crate::functions::AggregateKind::SumIf => AggFunction::SumIf,
+                crate::functions::AggregateKind::Avg => AggFunction::Avg,
+                crate::functions::AggregateKind::Min => AggFunction::Min,
+                crate::functions::AggregateKind::Max => AggFunction::Max,
+                crate::functions::AggregateKind::DCount => AggFunction::DCount,
+                crate::functions::AggregateKind::P50 => AggFunction::P50,
+                crate::functions::AggregateKind::P95 => AggFunction::P95,
+                crate::functions::AggregateKind::P99 => AggFunction::P99,
+                crate::functions::AggregateKind::Percentile => {
+                    let percentile = match args.get(1) {
+                        Some(Expr::Literal(Literal::Float(value))) => *value,
+                        Some(Expr::Literal(Literal::Integer(value))) => *value as f64,
+                        _ => f64::NAN,
+                    };
+                    AggFunction::Percentile(percentile)
+                }
+                crate::functions::AggregateKind::ArgMin => AggFunction::ArgMin,
+                crate::functions::AggregateKind::ArgMax => AggFunction::ArgMax,
+                crate::functions::AggregateKind::First => AggFunction::First,
+                crate::functions::AggregateKind::Last => AggFunction::Last,
+                crate::functions::AggregateKind::Histogram => AggFunction::Histogram,
+            },
+            None => AggFunction::Unknown(name),
         };
 
         // Optional trailing alias: "as name"
@@ -563,30 +567,72 @@ impl Parser {
         let alias_span = leading_alias_start
             .map(|index| self.token_span(index))
             .or(trailing_alias_span);
-        let mut parsed_exprs = self.expression_spans.split_off(expr_start);
-        let argument = if arg.is_some() {
-            if parsed_exprs.is_empty() {
-                None
-            } else {
-                Some(parsed_exprs.remove(0))
-            }
-        } else {
-            None
-        };
+        let arguments = self.expression_spans.split_off(expr_start);
         let span_start = leading_alias_start.unwrap_or(function_start);
         let span = self.range_span(span_start, self.pos);
         self.aggregate_spans.push(AggregateNodeSpans {
             span,
             function: self.token_span(function_start),
-            argument,
+            arguments,
             alias: alias_span,
         });
 
         Ok(AggExpr {
             function,
-            arg,
+            args,
             alias,
         })
+    }
+
+    fn parse_dotted_name(&mut self) -> Result<(String, Span), LqlError> {
+        let start = self.pos;
+        let mut full_name = self.expect_ident()?;
+        while self.check(&Token::Dot) {
+            self.advance();
+            let part = self.expect_ident()?;
+            full_name.push('.');
+            full_name.push_str(&part);
+        }
+        Ok((full_name, self.range_span(start, self.pos)))
+    }
+
+    fn parse_project_away_list(&mut self) -> Result<Vec<String>, LqlError> {
+        let mut cols = Vec::new();
+        loop {
+            let (name, span) = self.parse_dotted_name()?;
+            self.push_leaf(span, Some(span));
+            cols.push(name);
+            if !self.check(&Token::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        Ok(cols)
+    }
+
+    fn parse_project_rename_list(&mut self) -> Result<Vec<RenameAssignment>, LqlError> {
+        let mut renames = Vec::new();
+        loop {
+            let start = self.pos;
+            let new_pos = self.pos;
+            let new_name = self.expect_ident()?;
+            let new_span = self.token_span(new_pos);
+            self.expect_token(&Token::Eq)?;
+            let (old_name, old_span) = self.parse_dotted_name()?;
+            let full_span = self.range_span(start, self.pos);
+            self.expression_spans.push(ExprNodeSpans {
+                span: full_span,
+                name: Some(old_span),
+                alias: Some(new_span),
+                children: Vec::new(),
+            });
+            renames.push(RenameAssignment { new_name, old_name });
+            if !self.check(&Token::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        Ok(renames)
     }
 
     fn parse_expr_list(&mut self) -> Result<Vec<Expr>, LqlError> {
@@ -1015,32 +1061,6 @@ impl Parser {
                 self.compose_expr(self.range_span(start, self.pos), Some(name_span), 1);
                 return Ok(expr);
             }
-            Token::Count | Token::Sum | Token::Avg | Token::Min | Token::Max => {
-                let name = self.current().to_string();
-                self.advance();
-                if self.check(&Token::LParen) {
-                    self.advance();
-                    let mut args = Vec::new();
-                    if !self.check(&Token::RParen) {
-                        args = self.parse_expr_list()?;
-                    }
-                    self.expect_token(&Token::RParen)?;
-                    let count = args.len();
-                    let expr = Expr::Function { name, args };
-                    self.compose_expr(
-                        self.range_span(start, self.pos),
-                        Some(self.token_span(start)),
-                        count,
-                    );
-                    return Ok(expr);
-                }
-                let expr = Expr::Column(name);
-                self.push_leaf(
-                    self.range_span(start, self.pos),
-                    Some(self.token_span(start)),
-                );
-                return Ok(expr);
-            }
             _ => return Err(self.unexpected("expression")),
         };
         self.push_leaf(self.range_span(start, self.pos), None);
@@ -1081,27 +1101,6 @@ impl Parser {
             Token::Ident(name) => {
                 self.advance();
                 Ok(name)
-            }
-            // Aggregate names are valid output aliases (notably `as count`).
-            Token::Count => {
-                self.advance();
-                Ok("count".to_string())
-            }
-            Token::Sum => {
-                self.advance();
-                Ok("sum".to_string())
-            }
-            Token::Avg => {
-                self.advance();
-                Ok("avg".to_string())
-            }
-            Token::Min => {
-                self.advance();
-                Ok("min".to_string())
-            }
-            Token::Max => {
-                self.advance();
-                Ok("max".to_string())
             }
             _ => Err(self.unexpected("identifier")),
         }
@@ -1242,7 +1241,7 @@ mod tests {
         let sum_pos = input.find("sum(").unwrap();
         assert_eq!(sum.function, Span::new(sum_pos, sum_pos + 3));
         assert_eq!(sum.alias, Some(source_span(input, "total")));
-        let arg = sum.argument.as_ref().unwrap();
+        let arg = sum.arguments.first().unwrap();
         assert_eq!(arg.span, source_span(input, "f(value)"));
         let f_pos = input.find("f(").unwrap();
         assert_eq!(arg.name, Some(Span::new(f_pos, f_pos + 1)));
@@ -1252,7 +1251,7 @@ mod tests {
         assert_eq!(count.function, source_span(input, "count"));
         let alias_pos = input.find("as n").unwrap() + 3;
         assert_eq!(count.alias, Some(Span::new(alias_pos, alias_pos + 1)));
-        assert!(count.argument.is_none());
+        assert!(count.arguments.is_empty());
     }
 
     #[test]

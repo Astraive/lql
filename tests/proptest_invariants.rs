@@ -55,7 +55,7 @@ fn assert_expr_spans_valid(input: &str, expr: &ExprNodeSpans) {
 fn assert_agg_spans_valid(input: &str, agg: &AggregateNodeSpans) {
     assert_span_valid(input, agg.span, "agg.span");
     assert_span_valid(input, agg.function, "agg.function");
-    if let Some(arg) = &agg.argument {
+    for arg in &agg.arguments {
         assert_expr_spans_valid(input, arg);
     }
     if let Some(alias) = agg.alias {

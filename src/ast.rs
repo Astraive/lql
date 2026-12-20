@@ -90,8 +90,17 @@ impl Drop for ExprNodeSpans {
 pub struct AggregateNodeSpans {
     pub span: crate::error::Span,
     pub function: crate::error::Span,
-    pub argument: Option<ExprNodeSpans>,
+    pub arguments: Vec<ExprNodeSpans>,
     pub alias: Option<crate::error::Span>,
+}
+
+impl AggregateNodeSpans {
+    /// Returns the first aggregate argument span, preserving a migration accessor
+    /// for callers previously reading the single-argument `argument` field.
+    #[inline]
+    pub fn argument(&self) -> Option<&ExprNodeSpans> {
+        self.arguments.first()
+    }
 }
 
 impl Default for AggregateNodeSpans {
@@ -99,10 +108,22 @@ impl Default for AggregateNodeSpans {
         Self {
             span: crate::error::Span::empty(0),
             function: crate::error::Span::empty(0),
-            argument: None,
+            arguments: Vec::new(),
             alias: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtendAssignment {
+    pub name: String,
+    pub expr: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenameAssignment {
+    pub new_name: String,
+    pub old_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,7 +148,12 @@ pub enum Statement {
     Offset(usize),
     Distinct(Vec<Expr>),
     Project(Vec<Expr>),
+    ProjectAway(Vec<String>),
+    ProjectRename(Vec<RenameAssignment>),
     Extend {
+        assignments: Vec<ExtendAssignment>,
+    },
+    Let {
         name: String,
         expr: Expr,
     },
@@ -364,19 +390,49 @@ where
         })
         .collect())
 }
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AggArgsCompat<E> {
+    Many(Vec<E>),
+    Single(Option<E>),
+}
+
+pub(crate) fn deserialize_agg_args<'de, D, E>(deserializer: D) -> Result<Vec<E>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    E: Deserialize<'de>,
+{
+    match AggArgsCompat::<E>::deserialize(deserializer)? {
+        AggArgsCompat::Many(items) => Ok(items),
+        AggArgsCompat::Single(Some(item)) => Ok(vec![item]),
+        AggArgsCompat::Single(None) => Ok(Vec::new()),
+    }
+}
 
 /// An aggregation expression used in `summarize`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AggExpr {
     pub function: AggFunction,
-    pub arg: Option<Expr>,
+    #[serde(alias = "arg", default, deserialize_with = "deserialize_agg_args")]
+    pub args: Vec<Expr>,
     pub alias: Option<String>,
+}
+
+impl AggExpr {
+    /// Returns the first aggregate argument, preserving a migration accessor
+    /// for callers previously reading the single-argument `arg` field.
+    #[inline]
+    pub fn arg(&self) -> Option<&Expr> {
+        self.args.first()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AggFunction {
     Count,
+    CountIf,
     Sum,
+    SumIf,
     Avg,
     Min,
     Max,
@@ -385,8 +441,12 @@ pub enum AggFunction {
     P99,
     Percentile(f64),
     DCount,
+    ArgMin,
+    ArgMax,
     First,
     Last,
+    Histogram,
+    Unknown(String),
 }
 
 impl Duration {
@@ -470,5 +530,88 @@ impl std::fmt::Display for BinOp {
             BinOp::Div => write!(f, "/"),
             BinOp::Mod => write!(f, "%"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Span;
+    use crate::ir::{TypedAggregation, TypedExpr, ValueType};
+
+    #[test]
+    fn agg_expr_deserializes_legacy_single_arg_and_new_args_vec() {
+        let legacy_none: AggExpr =
+            serde_json::from_str(r#"{"function":"Count","arg":null,"alias":null}"#).unwrap();
+        assert!(legacy_none.args.is_empty());
+        assert_eq!(legacy_none.arg(), None);
+
+        let legacy_some: AggExpr = serde_json::from_str(
+            r#"{"function":"Sum","arg":{"Column":"duration_ms"},"alias":"total"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_some.args, vec![Expr::Column("duration_ms".into())]);
+        assert_eq!(legacy_some.arg(), Some(&Expr::Column("duration_ms".into())));
+        assert_eq!(legacy_some.alias.as_deref(), Some("total"));
+
+        let multi = AggExpr {
+            function: AggFunction::SumIf,
+            args: vec![
+                Expr::Column("duration_ms".into()),
+                Expr::Literal(Literal::Bool(true)),
+            ],
+            alias: Some("err_ms".into()),
+        };
+        let json = serde_json::to_string(&multi).unwrap();
+        assert!(json.contains("\"args\":["), "{json}");
+        let roundtrip: AggExpr = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, multi);
+        assert_eq!(roundtrip.arg(), Some(&Expr::Column("duration_ms".into())));
+    }
+
+    #[test]
+    fn typed_aggregation_deserializes_legacy_single_arg() {
+        let legacy_none: TypedAggregation = serde_json::from_str(
+            r#"{"function":"Count","arg":null,"alias":"count","field_type":"int","nullable":false,"span":{"start":0,"end":7}}"#,
+        )
+        .unwrap();
+        assert!(legacy_none.args.is_empty());
+        assert_eq!(legacy_none.arg(), None);
+
+        let legacy_some: TypedAggregation = serde_json::from_str(
+            r#"{"function":"Sum","arg":{"expr":{"Column":"duration_ms"},"field_type":"int","nullable":false,"symbol":"duration_ms","span":{"start":4,"end":15}},"alias":"sum","field_type":"int","nullable":true,"span":{"start":0,"end":16}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_some.args.len(), 1);
+        assert_eq!(
+            legacy_some.arg(),
+            Some(&TypedExpr {
+                expr: Expr::Column("duration_ms".into()),
+                field_type: ValueType::Int,
+                nullable: false,
+                symbol: Some("duration_ms".into()),
+                span: Span::new(4, 15),
+            })
+        );
+    }
+
+    #[test]
+    fn aggregate_node_spans_argument_accessor_returns_first_span() {
+        let empty = AggregateNodeSpans::default();
+        assert_eq!(empty.argument(), None);
+
+        let first = ExprNodeSpans {
+            span: Span::new(4, 15),
+            name: None,
+            alias: None,
+            children: Vec::new(),
+        };
+        let spans = AggregateNodeSpans {
+            span: Span::new(0, 16),
+            function: Span::new(0, 3),
+            arguments: vec![first.clone()],
+            alias: None,
+        };
+        assert_eq!(spans.argument(), Some(&first));
     }
 }

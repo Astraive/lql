@@ -163,7 +163,7 @@ fn optimize_node(
                 }
             }
             for agg in aggregations {
-                if let Some(arg) = &agg.arg {
+                for arg in &agg.args {
                     if collect_expr_columns(&arg.expr, &mut req, budget)? {
                         needs_all = true;
                     }
@@ -273,55 +273,155 @@ fn optimize_node(
                 columns: kept_columns,
             })
         }
+        RelationNode::ProjectAway {
+            input,
+            excluded,
+            columns,
+        } => match required {
+            RequiredColumns::All => {
+                let child_req: HashSet<String> =
+                    columns.iter().map(|column| column.name.clone()).collect();
+                let optimized_input =
+                    optimize_node(input, RequiredColumns::Subset(child_req), budget)?;
+                Ok(RelationNode::ProjectAway {
+                    input: Box::new(optimized_input),
+                    excluded: excluded.clone(),
+                    columns: columns.clone(),
+                })
+            }
+            RequiredColumns::Subset(req) => {
+                let mut kept_columns = columns.clone();
+                kept_columns.retain(|column| req.contains(&column.name));
+                if kept_columns.is_empty() {
+                    return optimize_node(input, RequiredColumns::Subset(req), budget);
+                }
+                let optimized_input = optimize_node(input, RequiredColumns::Subset(req), budget)?;
+                Ok(RelationNode::ProjectAway {
+                    input: Box::new(optimized_input),
+                    excluded: excluded.clone(),
+                    columns: kept_columns,
+                })
+            }
+        },
+        RelationNode::ProjectRename {
+            input,
+            renames,
+            columns,
+        } => match required {
+            RequiredColumns::All => {
+                let optimized_input = optimize_node(input, RequiredColumns::All, budget)?;
+                Ok(RelationNode::ProjectRename {
+                    input: Box::new(optimized_input),
+                    renames: renames.clone(),
+                    columns: columns.clone(),
+                })
+            }
+            RequiredColumns::Subset(req) => {
+                let mut kept_columns = columns.clone();
+                kept_columns.retain(|column| req.contains(&column.name));
+                if kept_columns.is_empty() {
+                    return optimize_node(input, RequiredColumns::Subset(HashSet::new()), budget);
+                }
+                let mut child_req = HashSet::with_capacity(kept_columns.len());
+                for column in &kept_columns {
+                    let source_name = renames
+                        .iter()
+                        .find(|(new_name, _)| *new_name == column.name)
+                        .map(|(_, old_name)| old_name.as_str())
+                        .unwrap_or(column.name.as_str());
+                    child_req.insert(source_name.to_string());
+                }
+                let optimized_input =
+                    optimize_node(input, RequiredColumns::Subset(child_req), budget)?;
+                Ok(RelationNode::ProjectRename {
+                    input: Box::new(optimized_input),
+                    renames: renames.clone(),
+                    columns: kept_columns,
+                })
+            }
+        },
+        RelationNode::Let {
+            input, name, expr, ..
+        } => {
+            let optimized_input = optimize_node(input, required, budget)?;
+            let columns = optimized_input.columns().to_vec();
+            Ok(RelationNode::Let {
+                input: Box::new(optimized_input),
+                name: name.clone(),
+                expr: expr.clone(),
+                columns,
+            })
+        }
         RelationNode::Extend {
             input,
-            name,
-            expr,
+            assignments,
             columns,
         } => match required {
             RequiredColumns::All => {
                 let optimized_input = optimize_node(input, RequiredColumns::All, budget)?;
                 Ok(RelationNode::Extend {
                     input: Box::new(optimized_input),
-                    name: name.clone(),
-                    expr: expr.clone(),
+                    assignments: assignments.clone(),
                     columns: columns.clone(),
                 })
             }
             RequiredColumns::Subset(req) => {
-                let is_name_required = req.contains(name);
-                if !is_name_required && is_safe_to_eliminate_with_budget(&expr.expr, budget)? {
+                let mut needed = req.clone();
+                let mut needs_all = false;
+                let mut kept_rev = Vec::with_capacity(assignments.len());
+
+                for assignment in assignments.iter().rev() {
+                    let is_required = needed.contains(&assignment.name);
+                    if !is_required
+                        && is_safe_to_eliminate_with_budget(&assignment.expr.expr, budget)?
+                    {
+                        continue;
+                    }
+                    // Shadowing: this assignment defines `assignment.name`, so
+                    // upstream stages do not need `assignment.name` unless its
+                    // own expression references it.
+                    needed.remove(&assignment.name);
+                    if collect_expr_columns(&assignment.expr.expr, &mut needed, budget)? {
+                        needs_all = true;
+                    }
+                    kept_rev.push(assignment.clone());
+                }
+
+                if kept_rev.is_empty() {
                     return optimize_node(input, RequiredColumns::Subset(req), budget);
                 }
 
-                // Shadowing: this `Extend` defines `name`, so downstream
-                // references to `name` do not require `name` from `input`
-                // unless `expr` itself references `name`.
-                let mut child_req = req.clone();
-                child_req.remove(name);
-                let needs_all = collect_expr_columns(&expr.expr, &mut child_req, budget)?;
+                kept_rev.reverse();
+                let kept_assignments = kept_rev;
+
                 let child_required = if needs_all {
                     RequiredColumns::All
                 } else {
-                    RequiredColumns::Subset(child_req)
+                    RequiredColumns::Subset(needed)
                 };
                 let optimized_input = optimize_node(input, child_required, budget)?;
 
                 let preserves_wildcard = optimized_input.preserves_wildcard_output()
-                    && !optimized_input
-                        .columns()
-                        .iter()
-                        .any(|column| column.name == *name);
-                let mut columns = columns.clone();
+                    && !kept_assignments.iter().any(|assignment| {
+                        optimized_input
+                            .columns()
+                            .iter()
+                            .any(|column| column.name == assignment.name)
+                    });
+                let mut kept_columns = columns.clone();
                 if !preserves_wildcard {
-                    columns.retain(|column| req.contains(&column.name) || column.name == *name);
+                    kept_columns.retain(|column| {
+                        req.contains(&column.name)
+                            || kept_assignments
+                                .iter()
+                                .any(|assignment| assignment.name == column.name)
+                    });
                 }
 
                 Ok(RelationNode::Extend {
                     input: Box::new(optimized_input),
-                    name: name.clone(),
-                    expr: expr.clone(),
-                    columns,
+                    assignments: kept_assignments,
+                    columns: kept_columns,
                 })
             }
         },
@@ -445,6 +545,8 @@ fn is_safe_to_eliminate_with_budget(
                     | "replace"
                     | "isempty"
                     | "isnotempty"
+                    | "is_null"
+                    | "is_not_null"
                     | "coalesce"
                     | "if"
                     | "abs"
@@ -479,6 +581,9 @@ mod tests {
             RelationNode::Filter { input, .. }
             | RelationNode::Extend { input, .. }
             | RelationNode::Project { input, .. }
+            | RelationNode::ProjectAway { input, .. }
+            | RelationNode::ProjectRename { input, .. }
+            | RelationNode::Let { input, .. }
             | RelationNode::Aggregate { input, .. }
             | RelationNode::Distinct { input, .. }
             | RelationNode::Sort { input, .. }

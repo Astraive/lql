@@ -109,6 +109,12 @@ pub struct TypedExpr {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypedAssignment {
+    pub name: String,
+    pub expr: TypedExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RelationNode {
     Scan {
         source: String,
@@ -124,13 +130,22 @@ pub enum RelationNode {
     },
     Extend {
         input: Box<RelationNode>,
-        name: String,
-        expr: TypedExpr,
+        assignments: Vec<TypedAssignment>,
         columns: Vec<TypedColumn>,
     },
     Project {
         input: Box<RelationNode>,
         expressions: Vec<TypedExpr>,
+        columns: Vec<TypedColumn>,
+    },
+    ProjectAway {
+        input: Box<RelationNode>,
+        excluded: Vec<String>,
+        columns: Vec<TypedColumn>,
+    },
+    ProjectRename {
+        input: Box<RelationNode>,
+        renames: Vec<(String, String)>,
         columns: Vec<TypedColumn>,
     },
     Aggregate {
@@ -148,6 +163,12 @@ pub enum RelationNode {
         input: Box<RelationNode>,
         #[serde(deserialize_with = "crate::ast::deserialize_sort_keys")]
         keys: Vec<(TypedExpr, Order, NullsOrder)>,
+        columns: Vec<TypedColumn>,
+    },
+    Let {
+        input: Box<RelationNode>,
+        name: String,
+        expr: TypedExpr,
         columns: Vec<TypedColumn>,
     },
     Limit {
@@ -174,9 +195,12 @@ impl RelationNode {
             | Self::Filter { columns, .. }
             | Self::Extend { columns, .. }
             | Self::Project { columns, .. }
+            | Self::ProjectAway { columns, .. }
+            | Self::ProjectRename { columns, .. }
             | Self::Aggregate { columns, .. }
             | Self::Distinct { columns, .. }
             | Self::Sort { columns, .. }
+            | Self::Let { columns, .. }
             | Self::Limit { columns, .. }
             | Self::Offset { columns, .. }
             | Self::TimeSeries { columns, .. } => columns,
@@ -193,12 +217,18 @@ impl RelationNode {
                 }
                 Self::Filter { input, .. }
                 | Self::Sort { input, .. }
+                | Self::Let { input, .. }
                 | Self::Limit { input, .. }
                 | Self::Offset { input, .. } => {
                     current = input;
                 }
-                Self::Extend { input, name, .. } => {
-                    if input.columns().iter().any(|column| column.name == *name) {
+                Self::Extend {
+                    input, assignments, ..
+                } => {
+                    if assignments
+                        .iter()
+                        .any(|assignment| input.columns().iter().any(|c| c.name == assignment.name))
+                    {
                         return false;
                     }
                     current = input;
@@ -226,9 +256,12 @@ impl Drop for RelationNode {
                 RelationNode::Filter { input, .. }
                 | RelationNode::Extend { input, .. }
                 | RelationNode::Project { input, .. }
+                | RelationNode::ProjectAway { input, .. }
+                | RelationNode::ProjectRename { input, .. }
                 | RelationNode::Aggregate { input, .. }
                 | RelationNode::Distinct { input, .. }
                 | RelationNode::Sort { input, .. }
+                | RelationNode::Let { input, .. }
                 | RelationNode::Limit { input, .. }
                 | RelationNode::Offset { input, .. }
                 | RelationNode::TimeSeries { input, .. } => input,
@@ -262,11 +295,25 @@ impl Drop for RelationNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypedAggregation {
     pub function: AggFunction,
-    pub arg: Option<TypedExpr>,
+    #[serde(
+        alias = "arg",
+        default,
+        deserialize_with = "crate::ast::deserialize_agg_args"
+    )]
+    pub args: Vec<TypedExpr>,
     pub alias: String,
     pub field_type: ValueType,
     pub nullable: bool,
     pub span: Span,
+}
+
+impl TypedAggregation {
+    /// Returns the first typed aggregate argument, preserving a migration
+    /// accessor for callers previously reading the single-argument `arg` field.
+    #[inline]
+    pub fn arg(&self) -> Option<&TypedExpr> {
+        self.args.first()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -401,7 +448,7 @@ fn flatten_node_spans(statements: &[StatementNodeSpans]) -> Vec<&ExprNodeSpans> 
     let mut expression_nodes = Vec::new();
     for statement in statements {
         for aggregation in &statement.aggregations {
-            if let Some(argument) = &aggregation.argument {
+            for argument in &aggregation.arguments {
                 flatten(argument, &mut expression_nodes);
             }
         }
@@ -620,6 +667,73 @@ pub(crate) fn analyze_with_node_spans_and_schema(
     )
 }
 
+#[derive(Debug, Clone)]
+struct LetBinding {
+    expr: Expr,
+    field_type: ValueType,
+    nullable: bool,
+    referenced_columns: Vec<String>,
+}
+
+fn collect_expr_columns(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Column(name) => {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => collect_expr_columns(expr, out),
+        Expr::BinaryOp { left, right, .. } => {
+            collect_expr_columns(left, out);
+            collect_expr_columns(right, out);
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_expr_columns(arg, out);
+            }
+        }
+        Expr::InList { expr, values, .. } => {
+            collect_expr_columns(expr, out);
+            for value in values {
+                collect_expr_columns(value, out);
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_columns(expr, out);
+            collect_expr_columns(low, out);
+            collect_expr_columns(high, out);
+        }
+        Expr::Parameter(_) | Expr::Literal(_) | Expr::Wildcard => {}
+    }
+}
+
+fn expr_references_ident(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Column(name) => name == target,
+        Expr::Alias { expr, .. } | Expr::UnaryOp { expr, .. } => {
+            expr_references_ident(expr, target)
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            expr_references_ident(left, target) || expr_references_ident(right, target)
+        }
+        Expr::Function { args, .. } => args.iter().any(|arg| expr_references_ident(arg, target)),
+        Expr::InList { expr, values, .. } => {
+            expr_references_ident(expr, target)
+                || values.iter().any(|v| expr_references_ident(v, target))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_ident(expr, target)
+                || expr_references_ident(low, target)
+                || expr_references_ident(high, target)
+        }
+        Expr::Parameter(_) | Expr::Literal(_) | Expr::Wildcard => false,
+    }
+}
+
 fn analyze_internal(
     pipeline: &Pipeline,
     options: AnalysisContext<'_>,
@@ -659,14 +773,82 @@ pub(crate) fn analyze_borrowed(
     budget: &mut CompileBudget,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
     budget.check().map_err(|error| error.bundle())?;
-    let first_statement_span = node_spans
-        .and_then(|nodes| nodes.statements.first())
+    let flattened_nodes = node_spans.map(|nodes| flatten_node_spans(&nodes.statements));
+    let mut source_spans = flattened_nodes.as_deref().map_or_else(
+        || SourceSpanCursor::new(source, token_spans),
+        |nodes| SourceSpanCursor::from_flattened(source, token_spans, nodes),
+    );
+    let mut source_policy_spans = flattened_nodes.as_deref().map_or_else(
+        || SourceSpanCursor::new(source, token_spans),
+        |nodes| SourceSpanCursor::from_flattened(source, token_spans, nodes),
+    );
+    let mut let_bindings: HashMap<String, LetBinding> = HashMap::new();
+    let mut derived_fields = HashSet::new();
+    let mut leading_lets: Vec<(String, TypedExpr)> = Vec::new();
+    let empty_column_index = ColumnIndex::from_columns(&[]);
+    let mut from_index = 0usize;
+    while let Some(Statement::Let { name, expr }) = pipeline.statements.get(from_index) {
+        budget.check().map_err(|error| error.bundle())?;
+        validate_policy_fields(
+            &pipeline.statements[from_index],
+            &derived_fields,
+            &let_bindings,
+            policy,
+            schema,
+            &mut source_policy_spans,
+            budget,
+        )?;
+        let name_span = if source_spans.structural() {
+            source_spans
+                .peek_expression_alias()
+                .or_else(|| source_spans.peek_expression_span())
+                .unwrap_or_else(|| Span::empty(0))
+        } else {
+            source_spans.identifier(name)
+        };
+        if let_bindings.contains_key(name) {
+            return Err(type_error_at(
+                &format!("duplicate let binding '{name}'"),
+                name_span,
+            ));
+        }
+        if expr_references_ident(expr, name) {
+            return Err(type_error_at(
+                &format!("cyclic reference in let binding '{name}'"),
+                name_span,
+            ));
+        }
+        let typed = type_expr(
+            expr,
+            &empty_column_index,
+            &let_bindings,
+            target,
+            &mut source_spans,
+            budget,
+        )?;
+        let mut referenced_columns = Vec::new();
+        collect_expr_columns(&typed.expr, &mut referenced_columns);
+        let_bindings.insert(
+            name.clone(),
+            LetBinding {
+                expr: typed.expr.clone(),
+                field_type: typed.field_type.clone(),
+                nullable: typed.nullable,
+                referenced_columns,
+            },
+        );
+        leading_lets.push((name.clone(), typed));
+        from_index += 1;
+    }
+
+    let from_statement_span = node_spans
+        .and_then(|nodes| nodes.statements.get(from_index))
         .map_or_else(|| Span::empty(0), |statement| statement.span);
-    let Some(Statement::From(source_kind)) = pipeline.statements.first() else {
+    let Some(Statement::From(source_kind)) = pipeline.statements.get(from_index) else {
         return Err(DiagnosticBundle::one(Diagnostic::error(
             "LQL100",
             "query must start with a source",
-            Some(first_statement_span),
+            Some(from_statement_span),
         )));
     };
     let source_name = match source_kind {
@@ -676,9 +858,9 @@ pub(crate) fn analyze_borrowed(
         Source::Table(name) => name.as_str(),
     };
     let source_span = node_spans
-        .and_then(|nodes| nodes.statements.first())
+        .and_then(|nodes| nodes.statements.get(from_index))
         .and_then(|statement| statement.source)
-        .unwrap_or(first_statement_span);
+        .unwrap_or(from_statement_span);
     if !policy
         .allowed_sources
         .iter()
@@ -711,15 +893,6 @@ pub(crate) fn analyze_borrowed(
             Some(span),
         )));
     }
-    let flattened_nodes = node_spans.map(|nodes| flatten_node_spans(&nodes.statements));
-    let mut source_spans = flattened_nodes.as_deref().map_or_else(
-        || SourceSpanCursor::new(source, token_spans),
-        |nodes| SourceSpanCursor::from_flattened(source, token_spans, nodes),
-    );
-    let mut source_policy_spans = flattened_nodes.as_deref().map_or_else(
-        || SourceSpanCursor::new(source, token_spans),
-        |nodes| SourceSpanCursor::from_flattened(source, token_spans, nodes),
-    );
     let all_columns = schema_columns(schema);
     let restricted = has_field_restriction(policy, schema);
     let permitted_columns = if restricted {
@@ -771,8 +944,16 @@ pub(crate) fn analyze_borrowed(
         physical_columns,
         filtered: restricted,
     };
-    let mut derived_fields = HashSet::new();
-    for (statement_index, statement) in pipeline.statements.iter().enumerate().skip(1) {
+    for (name, expr) in leading_lets {
+        root = RelationNode::Let {
+            input: Box::new(root),
+            name,
+            expr,
+            columns: columns.clone(),
+        };
+    }
+    for (statement_index, statement) in pipeline.statements.iter().enumerate().skip(from_index + 1)
+    {
         budget.check().map_err(|error| error.bundle())?;
         let mut synthetic_spans = if node_spans.is_some() {
             SourceSpanCursor::from_flattened("", &[], &[])
@@ -794,6 +975,7 @@ pub(crate) fn analyze_borrowed(
             validate_policy_fields(
                 statement,
                 &derived_fields,
+                &let_bindings,
                 policy,
                 schema,
                 policy_spans,
@@ -815,9 +997,9 @@ pub(crate) fn analyze_borrowed(
                         })
                         .collect();
                     let scope_index = ColumnIndex::from_columns(&scope_columns);
-                    type_expr(expr, &scope_index, target, spans, budget)?
+                    type_expr(expr, &scope_index, &let_bindings, target, spans, budget)?
                 } else {
-                    type_expr(expr, &column_index, target, spans, budget)?
+                    type_expr(expr, &column_index, &let_bindings, target, spans, budget)?
                 };
                 if typed.field_type != ValueType::Bool {
                     return Err(type_error_at("where predicate must be bool", typed.span));
@@ -828,7 +1010,7 @@ pub(crate) fn analyze_borrowed(
                     columns: columns.clone(),
                 }
             }
-            Statement::Extend { name, expr } => {
+            Statement::Let { name, expr } => {
                 let name_span = if spans.structural() {
                     spans
                         .peek_expression_alias()
@@ -837,38 +1019,117 @@ pub(crate) fn analyze_borrowed(
                 } else {
                     spans.identifier(name)
                 };
-                let can_pass_wildcard =
-                    !column_index.contains_key(name.as_str()) && root.preserves_wildcard_output();
-                if let Some(duplicate) = duplicate_column_name(&columns) {
-                    if !can_pass_wildcard {
-                        return Err(type_error_at(
-                            &format!(
-                                "EXTEND cannot safely reproject duplicate output column '{duplicate}'; disambiguate the projection first"
-                            ),
-                            name_span,
-                        ));
-                    }
+                if let_bindings.contains_key(name) {
+                    return Err(type_error_at(
+                        &format!("duplicate let binding '{name}'"),
+                        name_span,
+                    ));
                 }
-                let typed = type_expr(expr, &column_index, target, spans, budget)?;
-                columns.retain(|c| c.name != *name);
-                columns.push(TypedColumn {
-                    name: name.clone(),
-                    field_type: typed.field_type.clone(),
-                    nullable: typed.nullable,
-                    origin: "extend".to_string(),
-                });
-                column_index.set_unique(name.clone(), typed.field_type.clone(), typed.nullable);
-                RelationNode::Extend {
+                if expr_references_ident(expr, name) {
+                    return Err(type_error_at(
+                        &format!("cyclic reference in let binding '{name}'"),
+                        name_span,
+                    ));
+                }
+                let typed = type_expr(expr, &column_index, &let_bindings, target, spans, budget)?;
+                let mut referenced_columns = Vec::new();
+                collect_expr_columns(&typed.expr, &mut referenced_columns);
+                let_bindings.insert(
+                    name.clone(),
+                    LetBinding {
+                        expr: typed.expr.clone(),
+                        field_type: typed.field_type.clone(),
+                        nullable: typed.nullable,
+                        referenced_columns,
+                    },
+                );
+                RelationNode::Let {
                     input: Box::new(root),
                     name: name.clone(),
                     expr: typed,
                     columns: columns.clone(),
                 }
             }
+            Statement::Extend { assignments } => {
+                let is_multi = assignments.len() > 1;
+                let mut seen_aliases = HashSet::new();
+                let mut typed_assignments = Vec::with_capacity(assignments.len());
+                let duplicate_input = duplicate_column_name(&columns);
+                for assignment in assignments {
+                    let name_span = if spans.structural() {
+                        spans
+                            .peek_expression_alias()
+                            .or_else(|| spans.peek_expression_span())
+                            .unwrap_or_else(|| Span::empty(0))
+                    } else {
+                        spans.identifier(&assignment.name)
+                    };
+                    if !seen_aliases.insert(assignment.name.clone()) {
+                        return Err(type_error_at(
+                            &format!("duplicate alias '{}' in extend", assignment.name),
+                            name_span,
+                        ));
+                    }
+                    if is_multi && column_index.contains_key(assignment.name.as_str()) {
+                        return Err(type_error_at(
+                            &format!(
+                                "alias '{}' shadows an existing column in multi-assignment extend",
+                                assignment.name
+                            ),
+                            name_span,
+                        ));
+                    }
+                    let can_pass_wildcard = !column_index.contains_key(assignment.name.as_str())
+                        && root.preserves_wildcard_output();
+                    if let Some(duplicate) = duplicate_input {
+                        if !can_pass_wildcard {
+                            return Err(type_error_at(
+                                &format!(
+                                    "EXTEND cannot safely reproject duplicate output column '{duplicate}'; disambiguate the projection first"
+                                ),
+                                name_span,
+                            ));
+                        }
+                    }
+                    let typed = type_expr(
+                        &assignment.expr,
+                        &column_index,
+                        &let_bindings,
+                        target,
+                        spans,
+                        budget,
+                    )?;
+                    typed_assignments.push(TypedAssignment {
+                        name: assignment.name.clone(),
+                        expr: typed,
+                    });
+                }
+                for assignment in &typed_assignments {
+                    columns.retain(|c| c.name != assignment.name);
+                    columns.push(TypedColumn {
+                        name: assignment.name.clone(),
+                        field_type: assignment.expr.field_type.clone(),
+                        nullable: assignment.expr.nullable,
+                        origin: "extend".to_string(),
+                    });
+                    column_index.set_unique(
+                        assignment.name.clone(),
+                        assignment.expr.field_type.clone(),
+                        assignment.expr.nullable,
+                    );
+                }
+                RelationNode::Extend {
+                    input: Box::new(root),
+                    assignments: typed_assignments,
+                    columns: columns.clone(),
+                }
+            }
             Statement::Project(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|expr| type_expr(expr, &column_index, target, spans, budget))
+                    .map(|expr| {
+                        type_expr(expr, &column_index, &let_bindings, target, spans, budget)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let projected = projection_columns(&typed, &columns, "project");
                 columns = projected.clone();
@@ -879,10 +1140,177 @@ pub(crate) fn analyze_borrowed(
                     columns: projected,
                 }
             }
+            Statement::ProjectAway(excluded) => {
+                let mut seen = HashSet::new();
+                for name in excluded {
+                    let span = if spans.structural() {
+                        spans
+                            .expression()
+                            .map_or_else(|| Span::empty(0), |node| node.name.unwrap_or(node.span))
+                    } else {
+                        spans.identifier(name)
+                    };
+                    if !seen.insert(name.as_str()) {
+                        return Err(type_error_at(
+                            &format!("duplicate column '{name}' in project-away"),
+                            span,
+                        ));
+                    }
+                    if !columns.iter().any(|column| column.name == *name) {
+                        return Err(DiagnosticBundle::one(Diagnostic::error(
+                            "LQL102",
+                            format!("unknown field '{name}' in project-away"),
+                            Some(span),
+                        )));
+                    }
+                }
+                let remaining: Vec<TypedColumn> = columns
+                    .iter()
+                    .filter(|column| !seen.contains(column.name.as_str()))
+                    .cloned()
+                    .collect();
+                let statement_span = node_spans
+                    .and_then(|nodes| nodes.statements.get(statement_index))
+                    .map_or_else(|| Span::empty(0), |statement| statement.span);
+                if remaining.is_empty() {
+                    return Err(type_error_at(
+                        "project-away cannot remove all columns",
+                        statement_span,
+                    ));
+                }
+                if !policy.sensitive_fields.is_empty() || !policy.allowed_fields.is_empty() {
+                    for column in &remaining {
+                        if derived_fields.contains(&column.name) {
+                            continue;
+                        }
+                        if policy
+                            .sensitive_fields
+                            .iter()
+                            .any(|field| field == &column.name)
+                        {
+                            return Err(DiagnosticBundle::one(Diagnostic::error(
+                                "LQL120",
+                                format!(
+                                    "field '{}' is sensitive and unavailable after project-away",
+                                    column.name
+                                ),
+                                Some(statement_span),
+                            )));
+                        }
+                        if !policy.allowed_fields.is_empty()
+                            && !policy.allowed_fields.iter().any(|field| {
+                                column.name == *field
+                                    || column.name.starts_with(&format!("{field}."))
+                            })
+                        {
+                            return Err(DiagnosticBundle::one(Diagnostic::error(
+                                "LQL121",
+                                format!(
+                                    "field '{}' is not allowed by policy after project-away",
+                                    column.name
+                                ),
+                                Some(statement_span),
+                            )));
+                        }
+                    }
+                }
+                columns = remaining.clone();
+                column_index = ColumnIndex::from_columns(&columns);
+                RelationNode::ProjectAway {
+                    input: Box::new(root),
+                    excluded: excluded.clone(),
+                    columns: remaining,
+                }
+            }
+            Statement::ProjectRename(renames) => {
+                let mut seen_sources = HashSet::new();
+                let mut seen_targets = HashSet::new();
+                let mut rename_pairs = Vec::with_capacity(renames.len());
+                for rename in renames {
+                    let (new_span, old_span) = if spans.structural() {
+                        let node = spans.expression();
+                        (
+                            node.and_then(|n| n.alias)
+                                .unwrap_or_else(|| node.map_or(Span::empty(0), |n| n.span)),
+                            node.and_then(|n| n.name)
+                                .unwrap_or_else(|| node.map_or(Span::empty(0), |n| n.span)),
+                        )
+                    } else {
+                        let new_span = spans.identifier(&rename.new_name);
+                        let old_span = spans.identifier(&rename.old_name);
+                        (new_span, old_span)
+                    };
+                    if !columns.iter().any(|column| column.name == rename.old_name) {
+                        return Err(DiagnosticBundle::one(Diagnostic::error(
+                            "LQL102",
+                            format!("unknown field '{}' in project-rename", rename.old_name),
+                            Some(old_span),
+                        )));
+                    }
+                    if !seen_sources.insert(rename.old_name.as_str()) {
+                        return Err(type_error_at(
+                            &format!(
+                                "duplicate source column '{}' in project-rename",
+                                rename.old_name
+                            ),
+                            old_span,
+                        ));
+                    }
+                    if !seen_targets.insert(rename.new_name.as_str()) {
+                        return Err(type_error_at(
+                            &format!("duplicate column '{}' in project-rename", rename.new_name),
+                            new_span,
+                        ));
+                    }
+                    rename_pairs.push((rename.new_name.clone(), rename.old_name.clone()));
+                }
+                // Check collision between new names and untouched existing columns
+                for (new_name, old_name) in &rename_pairs {
+                    if new_name != old_name
+                        && columns.iter().any(|column| {
+                            column.name == *new_name && !seen_sources.contains(column.name.as_str())
+                        })
+                    {
+                        let statement_span = node_spans
+                            .and_then(|nodes| nodes.statements.get(statement_index))
+                            .map_or_else(|| Span::empty(0), |statement| statement.span);
+                        return Err(type_error_at(
+                            &format!("column '{}' already exists in project-rename", new_name),
+                            statement_span,
+                        ));
+                    }
+                }
+                let rename_map: HashMap<&str, &str> = rename_pairs
+                    .iter()
+                    .map(|(new_name, old_name)| (old_name.as_str(), new_name.as_str()))
+                    .collect();
+                let updated: Vec<TypedColumn> = columns
+                    .iter()
+                    .map(|column| {
+                        if let Some(new_name) = rename_map.get(column.name.as_str()) {
+                            TypedColumn {
+                                name: (*new_name).to_string(),
+                                field_type: column.field_type.clone(),
+                                nullable: column.nullable,
+                                origin: "project-rename".to_string(),
+                            }
+                        } else {
+                            column.clone()
+                        }
+                    })
+                    .collect();
+                columns = updated.clone();
+                column_index = ColumnIndex::from_columns(&columns);
+                RelationNode::ProjectRename {
+                    input: Box::new(root),
+                    renames: rename_pairs,
+                    columns: updated,
+                }
+            }
             Statement::Distinct(exprs) => {
                 let typed = exprs
                     .iter()
-                    .map(|e| type_expr(e, &column_index, target, spans, budget))
+                    .map(|e| type_expr(e, &column_index, &let_bindings, target, spans, budget))
                     .collect::<Result<Vec<_>, _>>()?;
                 let output = projection_columns(&typed, &columns, "distinct");
                 columns = output.clone();
@@ -894,19 +1322,21 @@ pub(crate) fn analyze_borrowed(
                 }
             }
             Statement::Summarize { aggregations, by } => {
-                let typed_args = aggregations
+                let typed_args_list = aggregations
                     .iter()
                     .map(|aggregation| {
                         aggregation
-                            .arg
-                            .as_ref()
-                            .map(|expr| type_expr(expr, &column_index, target, spans, budget))
-                            .transpose()
+                            .args
+                            .iter()
+                            .map(|expr| {
+                                type_expr(expr, &column_index, &let_bindings, target, spans, budget)
+                            })
+                            .collect::<Result<Vec<_>, _>>()
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let groups = by
                     .iter()
-                    .map(|e| type_expr(e, &column_index, target, spans, budget))
+                    .map(|e| type_expr(e, &column_index, &let_bindings, target, spans, budget))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut output = groups
                     .iter()
@@ -922,26 +1352,20 @@ pub(crate) fn analyze_borrowed(
                     .iter()
                     .map(|column| (column.name.clone(), ()))
                     .collect::<HashMap<_, _>>();
-                for (aggregate_index, (agg, arg)) in aggregations.iter().zip(typed_args).enumerate()
+                for (aggregate_index, (agg, typed_args)) in
+                    aggregations.iter().zip(typed_args_list).enumerate()
                 {
                     let aggregate_spans = node_spans
                         .and_then(|nodes| nodes.statements.get(statement_index))
                         .and_then(|statement| statement.aggregations.get(aggregate_index));
-                    let diagnostic_span = aggregate_spans.map_or_else(
-                        || Span::empty(0),
-                        |spans| arg.as_ref().map_or(spans.function, |arg| arg.span),
-                    );
-                    let (ty, nullable) = aggregate_type(&agg.function, arg.as_ref(), target)
-                        .map_err(|mut error| {
-                            for diagnostic in &mut error.diagnostics {
-                                diagnostic.primary_span = Some(diagnostic_span);
-                            }
-                            error
-                        })?;
+                    let fn_span =
+                        aggregate_spans.map_or_else(|| Span::empty(0), |spans| spans.function);
+                    let (resolved_function, ty, nullable) =
+                        validate_and_type_aggregate(&agg.function, &typed_args, target, fn_span)?;
                     let alias = agg
                         .alias
                         .clone()
-                        .unwrap_or_else(|| aggregate_name(&agg.function, arg.as_ref()));
+                        .unwrap_or_else(|| aggregate_name(&resolved_function, &typed_args));
                     if seen.insert(alias.clone(), ()).is_some() {
                         let span = aggregate_spans
                             .and_then(|spans| spans.alias)
@@ -957,8 +1381,8 @@ pub(crate) fn analyze_borrowed(
                         origin: "aggregate".to_string(),
                     });
                     typed_aggs.push(TypedAggregation {
-                        function: agg.function.clone(),
-                        arg,
+                        function: resolved_function,
+                        args: typed_args,
                         alias,
                         field_type: ty,
                         nullable,
@@ -979,7 +1403,7 @@ pub(crate) fn analyze_borrowed(
                 order,
                 nulls,
             } => {
-                let typed = type_expr(field, &column_index, target, spans, budget)?;
+                let typed = type_expr(field, &column_index, &let_bindings, target, spans, budget)?;
                 RelationNode::Sort {
                     input: Box::new(root),
                     keys: vec![(typed, *order, *nulls)],
@@ -990,7 +1414,7 @@ pub(crate) fn analyze_borrowed(
                 let typed = keys
                     .iter()
                     .map(|(field, order, nulls)| {
-                        type_expr(field, &column_index, target, spans, budget)
+                        type_expr(field, &column_index, &let_bindings, target, spans, budget)
                             .map(|typed| (typed, *order, *nulls))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1009,7 +1433,7 @@ pub(crate) fn analyze_borrowed(
                 let keys = by
                     .iter()
                     .map(|e| {
-                        type_expr(e, &column_index, target, spans, budget)
+                        type_expr(e, &column_index, &let_bindings, target, spans, budget)
                             .map(|t| (t, *order, *nulls))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1097,8 +1521,15 @@ pub(crate) fn analyze_borrowed(
             };
         }
         match statement {
-            Statement::Extend { name, .. } => {
-                derived_fields.insert(name.clone());
+            Statement::Extend { assignments } => {
+                for assignment in assignments {
+                    derived_fields.insert(assignment.name.clone());
+                }
+            }
+            Statement::ProjectRename(renames) => {
+                for rename in renames {
+                    derived_fields.insert(rename.new_name.clone());
+                }
             }
             Statement::Project(_)
             | Statement::Distinct(_)
@@ -1107,6 +1538,8 @@ pub(crate) fn analyze_borrowed(
                 derived_fields = columns.iter().map(|column| column.name.clone()).collect();
             }
             Statement::Where(_)
+            | Statement::ProjectAway(_)
+            | Statement::Let { .. }
             | Statement::Sort { .. }
             | Statement::SortBy { .. }
             | Statement::Top { .. }
@@ -1231,38 +1664,100 @@ fn collect_statement_columns(statement: &Statement) -> HashSet<String> {
 fn validate_policy_fields(
     statement: &Statement,
     derived_fields: &HashSet<String>,
+    let_bindings: &HashMap<String, LetBinding>,
     policy: &QueryPolicy,
     schema: &Schema,
     spans: &mut SourceSpanCursor<'_, '_>,
     budget: &mut CompileBudget,
 ) -> Result<(), DiagnosticBundle> {
+    match statement {
+        Statement::ProjectAway(excluded) => {
+            // Advance policy span cursor in lockstep with parsed column spans.
+            for name in excluded {
+                let _ = spans.expression().or_else(|| {
+                    let _ = spans.identifier(name);
+                    None
+                });
+            }
+            return Ok(());
+        }
+        Statement::ProjectRename(renames) => {
+            for rename in renames {
+                let node = spans.expression();
+                let span = node.map_or_else(
+                    || spans.identifier(&rename.old_name),
+                    |node| node.name.unwrap_or(node.span),
+                );
+                if derived_fields.contains(&rename.old_name) {
+                    continue;
+                }
+                let has_sensitivity_restriction =
+                    !policy.sensitive_fields.is_empty() || schema.has_sensitive_fields();
+                if is_field_sensitive(&rename.old_name, policy, schema)
+                    || (has_sensitivity_restriction && is_raw_column(&rename.old_name, schema))
+                {
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL120",
+                        format!("field '{}' is sensitive and unavailable", rename.old_name),
+                        Some(span),
+                    )));
+                }
+                if !policy.allowed_fields.is_empty()
+                    && (is_raw_column(&rename.old_name, schema)
+                        || !is_field_allowlisted(&rename.old_name, &policy.allowed_fields))
+                {
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL121",
+                        format!("field '{}' is not allowed by policy", rename.old_name),
+                        Some(span),
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let expressions: Vec<&Expr> = match statement {
         Statement::Where(expr) | Statement::Sort { field: expr, .. } => vec![expr],
         Statement::SortBy { keys } => keys.iter().map(|(expr, _, _)| expr).collect(),
         Statement::Summarize { aggregations, by } => aggregations
             .iter()
-            .filter_map(|aggregation| aggregation.arg.as_ref())
+            .flat_map(|aggregation| aggregation.args.iter())
             .chain(by.iter())
             .collect(),
         Statement::Distinct(exprs) | Statement::Project(exprs) => exprs.iter().collect(),
-        Statement::Extend { expr, .. } => vec![expr],
+        Statement::Extend { assignments } => assignments.iter().map(|a| &a.expr).collect(),
+        Statement::Let { expr, .. } => vec![expr],
         Statement::Top { by, .. } => by.iter().collect(),
         Statement::From(_)
+        | Statement::ProjectAway(_)
+        | Statement::ProjectRename(_)
         | Statement::Limit(_)
         | Statement::Offset(_)
         | Statement::Timeseries { .. } => Vec::new(),
     };
     for expression in expressions {
-        validate_policy_expr(expression, policy, schema, derived_fields, spans, budget, 0)?;
+        validate_policy_expr(
+            expression,
+            policy,
+            schema,
+            derived_fields,
+            let_bindings,
+            spans,
+            budget,
+            0,
+        )?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_policy_expr(
     expression: &Expr,
     policy: &QueryPolicy,
     schema: &Schema,
     derived_fields: &HashSet<String>,
+    let_bindings: &HashMap<String, LetBinding>,
     spans: &mut SourceSpanCursor<'_, '_>,
     budget: &mut CompileBudget,
     depth: usize,
@@ -1290,7 +1785,7 @@ fn validate_policy_expr(
             }
             return Ok(());
         }
-        if derived_fields.contains(name) {
+        if derived_fields.contains(name) || let_bindings.contains_key(name) {
             return Ok(());
         }
         let has_sensitivity_restriction =
@@ -1326,6 +1821,7 @@ fn validate_policy_expr(
                 policy,
                 schema,
                 derived_fields,
+                let_bindings,
                 spans,
                 budget,
                 next_depth,
@@ -1336,6 +1832,7 @@ fn validate_policy_expr(
             policy,
             schema,
             derived_fields,
+            let_bindings,
             spans,
             budget,
             next_depth,
@@ -1346,6 +1843,7 @@ fn validate_policy_expr(
                 policy,
                 schema,
                 derived_fields,
+                let_bindings,
                 spans,
                 budget,
                 next_depth,
@@ -1355,6 +1853,7 @@ fn validate_policy_expr(
                 policy,
                 schema,
                 derived_fields,
+                let_bindings,
                 spans,
                 budget,
                 next_depth,
@@ -1370,6 +1869,7 @@ fn validate_policy_expr(
                     policy,
                     schema,
                     derived_fields,
+                    let_bindings,
                     spans,
                     budget,
                     next_depth,
@@ -1382,6 +1882,7 @@ fn validate_policy_expr(
                 policy,
                 schema,
                 derived_fields,
+                let_bindings,
                 spans,
                 budget,
                 next_depth,
@@ -1392,6 +1893,7 @@ fn validate_policy_expr(
                     policy,
                     schema,
                     derived_fields,
+                    let_bindings,
                     spans,
                     budget,
                     next_depth,
@@ -1406,6 +1908,7 @@ fn validate_policy_expr(
                 policy,
                 schema,
                 derived_fields,
+                let_bindings,
                 spans,
                 budget,
                 next_depth,
@@ -1415,6 +1918,7 @@ fn validate_policy_expr(
                 policy,
                 schema,
                 derived_fields,
+                let_bindings,
                 spans,
                 budget,
                 next_depth,
@@ -1424,6 +1928,7 @@ fn validate_policy_expr(
                 policy,
                 schema,
                 derived_fields,
+                let_bindings,
                 spans,
                 budget,
                 next_depth,
@@ -1539,7 +2044,7 @@ impl ColumnIndex {
 }
 
 struct ExprMeta<'a> {
-    expr: &'a Expr,
+    expr: std::borrow::Cow<'a, Expr>,
     field_type: ValueType,
     nullable: bool,
     symbol: Option<&'a str>,
@@ -1547,7 +2052,7 @@ struct ExprMeta<'a> {
 }
 
 fn is_unbound_parameter(expr: &ExprMeta<'_>) -> bool {
-    matches!(expr.expr, Expr::Parameter(_))
+    matches!(expr.expr.as_ref(), Expr::Parameter(_))
 }
 
 pub(crate) fn common_value_type(left: &ValueType, right: &ValueType) -> Option<ValueType> {
@@ -1604,10 +2109,29 @@ fn is_string_operand(expr: &ExprMeta<'_>) -> bool {
 }
 
 fn matches_param_type(arg: &ExprMeta<'_>, expected: crate::functions::ParamType) -> bool {
-    if is_unbound_parameter(arg)
-        || matches!(arg.field_type, ValueType::Dynamic | ValueType::Unknown)
-    {
+    if expected == crate::functions::ParamType::DatePartLiteral {
+        return matches!(
+            arg.expr.as_ref(),
+            Expr::Literal(Literal::String(part)) if crate::functions::is_valid_date_part(part)
+        );
+    }
+    if expected == crate::functions::ParamType::ObjectOrDynamic {
+        return is_unbound_parameter(arg)
+            || matches!(
+                arg.field_type,
+                ValueType::Object | ValueType::Dynamic | ValueType::Json
+            );
+    }
+    if is_unbound_parameter(arg) || arg.field_type == ValueType::Unknown {
         return true;
+    }
+    if arg.field_type == ValueType::Dynamic {
+        return matches!(
+            expected,
+            crate::functions::ParamType::Any
+                | crate::functions::ParamType::String
+                | crate::functions::ParamType::Array
+        );
     }
     match expected {
         crate::functions::ParamType::Any => true,
@@ -1620,6 +2144,8 @@ fn matches_param_type(arg: &ExprMeta<'_>, expected: crate::functions::ParamType)
         }
         crate::functions::ParamType::Duration => arg.field_type == ValueType::Duration,
         crate::functions::ParamType::Array => arg.field_type == ValueType::Array,
+        crate::functions::ParamType::ObjectOrDynamic
+        | crate::functions::ParamType::DatePartLiteral => unreachable!(),
     }
 }
 
@@ -1635,13 +2161,14 @@ fn resolve_common_expr_type(args: &[ExprMeta<'_>]) -> Option<ValueType> {
 fn type_expr(
     expr: &Expr,
     columns: &ColumnIndex,
+    let_bindings: &HashMap<String, LetBinding>,
     target: Target,
     spans: &mut SourceSpanCursor<'_, '_>,
     budget: &mut CompileBudget,
 ) -> Result<TypedExpr, DiagnosticBundle> {
-    let meta = infer_expr_meta(expr, columns, target, spans, budget, 0)?;
+    let meta = infer_expr_meta(expr, columns, let_bindings, target, spans, budget, 0)?;
     Ok(TypedExpr {
-        expr: meta.expr.clone(),
+        expr: meta.expr.into_owned(),
         field_type: meta.field_type,
         nullable: meta.nullable,
         symbol: meta.symbol.map(str::to_string),
@@ -1652,6 +2179,7 @@ fn type_expr(
 fn infer_expr_meta<'a>(
     expr: &'a Expr,
     columns: &ColumnIndex,
+    let_bindings: &HashMap<String, LetBinding>,
     target: Target,
     spans: &mut SourceSpanCursor<'_, '_>,
     budget: &mut CompileBudget,
@@ -1687,8 +2215,23 @@ fn infer_expr_meta<'a>(
         )))
     };
     match expr {
-        Expr::Alias { name, expr } => {
-            let mut meta = infer_expr_meta(expr, columns, target, spans, budget, next_depth)?;
+        Expr::Alias { name, expr: inner } => {
+            let mut meta = infer_expr_meta(
+                inner,
+                columns,
+                let_bindings,
+                target,
+                spans,
+                budget,
+                next_depth,
+            )?;
+            meta.expr = match meta.expr {
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(expr),
+                std::borrow::Cow::Owned(rewritten) => std::borrow::Cow::Owned(Expr::Alias {
+                    name: name.clone(),
+                    expr: Box::new(rewritten),
+                }),
+            };
             meta.span = span;
             meta.symbol = Some(name.as_str());
             Ok(meta)
@@ -1703,13 +2246,31 @@ fn infer_expr_meta<'a>(
                         field_type,
                         nullable,
                     } => Ok(ExprMeta {
-                        expr,
+                        expr: std::borrow::Cow::Borrowed(expr),
                         field_type: field_type.clone(),
                         nullable: *nullable,
                         symbol: Some(name.as_str()),
                         span,
                     }),
                 };
+            }
+            if let Some(binding) = let_bindings.get(name) {
+                for referenced in &binding.referenced_columns {
+                    let available = columns.contains_key(referenced.as_str())
+                        || (referenced.starts_with("attrs.") && columns.contains_key("attrs"));
+                    if !available {
+                        return fail(format!(
+                            "let binding '{name}' references field '{referenced}' which is not available in the current stage"
+                        ));
+                    }
+                }
+                return Ok(ExprMeta {
+                    expr: std::borrow::Cow::Owned(binding.expr.clone()),
+                    field_type: binding.field_type.clone(),
+                    nullable: binding.nullable,
+                    symbol: Some(name.as_str()),
+                    span,
+                });
             }
             if let Some(path) = name.strip_prefix("attrs.") {
                 let valid_path = !path.is_empty()
@@ -1719,7 +2280,7 @@ fn infer_expr_meta<'a>(
                     });
                 if valid_path && columns.get("attrs").is_some() {
                     return Ok(ExprMeta {
-                        expr,
+                        expr: std::borrow::Cow::Borrowed(expr),
                         field_type: ValueType::Dynamic,
                         nullable: true,
                         symbol: Some(name.as_str()),
@@ -1733,7 +2294,7 @@ fn infer_expr_meta<'a>(
             ))
         }
         Expr::Parameter(_) => Ok(ExprMeta {
-            expr,
+            expr: std::borrow::Cow::Borrowed(expr),
             field_type: ValueType::Dynamic,
             nullable: true,
             symbol: None,
@@ -1767,7 +2328,7 @@ fn infer_expr_meta<'a>(
                 Literal::Duration(_) => ValueType::Duration,
             };
             Ok(ExprMeta {
-                expr,
+                expr: std::borrow::Cow::Borrowed(expr),
                 field_type: ty,
                 nullable: matches!(lit, Literal::Null),
                 symbol: None,
@@ -1775,7 +2336,7 @@ fn infer_expr_meta<'a>(
             })
         }
         Expr::Wildcard => Ok(ExprMeta {
-            expr,
+            expr: std::borrow::Cow::Borrowed(expr),
             field_type: ValueType::Unknown,
             nullable: true,
             symbol: Some("*"),
@@ -1785,7 +2346,15 @@ fn infer_expr_meta<'a>(
             op,
             expr: inner_expr,
         } => {
-            let inner = infer_expr_meta(inner_expr, columns, target, spans, budget, next_depth)?;
+            let inner = infer_expr_meta(
+                inner_expr,
+                columns,
+                let_bindings,
+                target,
+                spans,
+                budget,
+                next_depth,
+            )?;
             if !spans.structural() {
                 let operator = spans.preceding_operator(
                     inner.span.start,
@@ -1806,8 +2375,15 @@ fn infer_expr_meta<'a>(
             if matches!(op, UnaryOp::Not) && inner.field_type != ValueType::Bool {
                 return Err(type_error_at("not requires a bool operand", span));
             }
+            let resolved_expr = match inner.expr {
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(expr),
+                std::borrow::Cow::Owned(rewritten) => std::borrow::Cow::Owned(Expr::UnaryOp {
+                    op: *op,
+                    expr: Box::new(rewritten),
+                }),
+            };
             Ok(ExprMeta {
-                expr,
+                expr: resolved_expr,
                 field_type: if matches!(op, UnaryOp::Not) {
                     ValueType::Bool
                 } else {
@@ -1819,8 +2395,24 @@ fn infer_expr_meta<'a>(
             })
         }
         Expr::BinaryOp { left, op, right } => {
-            let l = infer_expr_meta(left, columns, target, spans, budget, next_depth)?;
-            let r = infer_expr_meta(right, columns, target, spans, budget, next_depth)?;
+            let l = infer_expr_meta(
+                left,
+                columns,
+                let_bindings,
+                target,
+                spans,
+                budget,
+                next_depth,
+            )?;
+            let r = infer_expr_meta(
+                right,
+                columns,
+                let_bindings,
+                target,
+                spans,
+                budget,
+                next_depth,
+            )?;
             if !spans.structural() {
                 span = Span::new(l.span.start, r.span.end);
             }
@@ -1879,6 +2471,14 @@ fn infer_expr_meta<'a>(
                     ValueType::Bool
                 }
                 BinOp::Gt | BinOp::Lt | BinOp::Gte | BinOp::Lte => {
+                    if (!is_unbound_parameter(&l) && l.field_type == ValueType::Dynamic)
+                        || (!is_unbound_parameter(&r) && r.field_type == ValueType::Dynamic)
+                    {
+                        return Err(type_error_at(
+                            "dynamic values must be explicitly cast before ordering comparison",
+                            span,
+                        ));
+                    }
                     if !are_order_compatible(&l, &r) {
                         return Err(type_error_at(
                             &format!(
@@ -1912,8 +2512,19 @@ fn infer_expr_meta<'a>(
                     ValueType::Bool
                 }
             };
+            let resolved_expr = if matches!(l.expr, std::borrow::Cow::Borrowed(_))
+                && matches!(r.expr, std::borrow::Cow::Borrowed(_))
+            {
+                std::borrow::Cow::Borrowed(expr)
+            } else {
+                std::borrow::Cow::Owned(Expr::BinaryOp {
+                    left: Box::new(l.expr.into_owned()),
+                    op: *op,
+                    right: Box::new(r.expr.into_owned()),
+                })
+            };
             Ok(ExprMeta {
-                expr,
+                expr: resolved_expr,
                 field_type: result_type,
                 nullable: l.nullable || r.nullable,
                 symbol: None,
@@ -1923,14 +2534,30 @@ fn infer_expr_meta<'a>(
         Expr::InList {
             expr: value,
             values,
-            ..
+            negated,
         } => {
-            let left = infer_expr_meta(value, columns, target, spans, budget, next_depth)?;
+            let left = infer_expr_meta(
+                value,
+                columns,
+                let_bindings,
+                target,
+                spans,
+                budget,
+                next_depth,
+            )?;
             let mut end = left.span.end;
             let mut any_item_nullable = false;
             let mut typed_items = Vec::with_capacity(values.len());
             for item in values {
-                let typed_item = infer_expr_meta(item, columns, target, spans, budget, next_depth)?;
+                let typed_item = infer_expr_meta(
+                    item,
+                    columns,
+                    let_bindings,
+                    target,
+                    spans,
+                    budget,
+                    next_depth,
+                )?;
                 end = typed_item.span.end;
                 any_item_nullable |= typed_item.nullable;
                 typed_items.push(typed_item);
@@ -1950,8 +2577,25 @@ fn infer_expr_meta<'a>(
                     ));
                 }
             }
+            let any_rewritten = matches!(left.expr, std::borrow::Cow::Owned(_))
+                || typed_items
+                    .iter()
+                    .any(|item| matches!(item.expr, std::borrow::Cow::Owned(_)));
+            let resolved_expr = if any_rewritten {
+                let typed_values = typed_items
+                    .into_iter()
+                    .map(|item| item.expr.into_owned())
+                    .collect();
+                std::borrow::Cow::Owned(Expr::InList {
+                    expr: Box::new(left.expr.into_owned()),
+                    values: typed_values,
+                    negated: *negated,
+                })
+            } else {
+                std::borrow::Cow::Borrowed(expr)
+            };
             Ok(ExprMeta {
-                expr,
+                expr: resolved_expr,
                 field_type: ValueType::Bool,
                 nullable: left.nullable || any_item_nullable,
                 symbol: None,
@@ -1962,13 +2606,46 @@ fn infer_expr_meta<'a>(
             expr: value,
             low,
             high,
-            ..
+            negated,
         } => {
-            let left = infer_expr_meta(value, columns, target, spans, budget, next_depth)?;
-            let low = infer_expr_meta(low, columns, target, spans, budget, next_depth)?;
-            let high = infer_expr_meta(high, columns, target, spans, budget, next_depth)?;
+            let left = infer_expr_meta(
+                value,
+                columns,
+                let_bindings,
+                target,
+                spans,
+                budget,
+                next_depth,
+            )?;
+            let low = infer_expr_meta(
+                low,
+                columns,
+                let_bindings,
+                target,
+                spans,
+                budget,
+                next_depth,
+            )?;
+            let high = infer_expr_meta(
+                high,
+                columns,
+                let_bindings,
+                target,
+                spans,
+                budget,
+                next_depth,
+            )?;
             if !spans.structural() {
                 span = Span::new(left.span.start, high.span.end);
+            }
+            if (!is_unbound_parameter(&left) && left.field_type == ValueType::Dynamic)
+                || (!is_unbound_parameter(&low) && low.field_type == ValueType::Dynamic)
+                || (!is_unbound_parameter(&high) && high.field_type == ValueType::Dynamic)
+            {
+                return Err(type_error_at(
+                    "dynamic values must be explicitly cast before between comparison",
+                    span,
+                ));
             }
             if !are_order_compatible(&left, &low)
                 || !are_order_compatible(&left, &high)
@@ -1984,8 +2661,21 @@ fn infer_expr_meta<'a>(
                     span,
                 ));
             }
+            let resolved_expr = if matches!(left.expr, std::borrow::Cow::Borrowed(_))
+                && matches!(low.expr, std::borrow::Cow::Borrowed(_))
+                && matches!(high.expr, std::borrow::Cow::Borrowed(_))
+            {
+                std::borrow::Cow::Borrowed(expr)
+            } else {
+                std::borrow::Cow::Owned(Expr::Between {
+                    expr: Box::new(left.expr.into_owned()),
+                    low: Box::new(low.expr.into_owned()),
+                    high: Box::new(high.expr.into_owned()),
+                    negated: *negated,
+                })
+            };
             Ok(ExprMeta {
-                expr,
+                expr: resolved_expr,
                 field_type: ValueType::Bool,
                 nullable: left.nullable || low.nullable || high.nullable,
                 symbol: None,
@@ -1993,23 +2683,37 @@ fn infer_expr_meta<'a>(
             })
         }
         Expr::Function { name, args } => {
+            let fn_span = node.and_then(|node| node.name).unwrap_or(span);
             let Some(signature) = crate::functions::function_signature(name) else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL101",
                     format!("unknown function '{}'", name),
-                    Some(node.and_then(|node| node.name).unwrap_or(span)),
+                    Some(fn_span),
                 )));
             };
+            if !signature.targets.supports(target) {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL202",
+                    format!(
+                        "function '{}' is not supported on target '{}'",
+                        signature.name,
+                        target.canonical_name()
+                    ),
+                    Some(fn_span),
+                )));
+            }
             if !signature.arity.accepts(args.len()) {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
                     "LQL104",
                     format!("invalid argument count for {}()", name),
-                    Some(node.and_then(|node| node.name).unwrap_or(span)),
+                    Some(fn_span),
                 )));
             }
             let typed_args = args
                 .iter()
-                .map(|a| infer_expr_meta(a, columns, target, spans, budget, next_depth))
+                .map(|a| {
+                    infer_expr_meta(a, columns, let_bindings, target, spans, budget, next_depth)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             if !spans.structural() {
                 if let Some(last) = typed_args.last() {
@@ -2052,14 +2756,29 @@ fn infer_expr_meta<'a>(
             };
             let nullable = match signature.nullability {
                 crate::functions::NullabilityRule::NonNull => false,
+                crate::functions::NullabilityRule::Always => true,
                 crate::functions::NullabilityRule::AnyArg => typed_args.iter().any(|a| a.nullable),
                 crate::functions::NullabilityRule::AllArgs => typed_args.iter().all(|a| a.nullable),
                 crate::functions::NullabilityRule::AnyArgFrom(start) => typed_args
                     .get(start..)
                     .is_some_and(|slice| slice.iter().any(|a| a.nullable)),
             };
+            let any_rewritten = typed_args
+                .iter()
+                .any(|a| matches!(a.expr, std::borrow::Cow::Owned(_)));
+            let resolved_expr = if any_rewritten {
+                std::borrow::Cow::Owned(Expr::Function {
+                    name: name.clone(),
+                    args: typed_args
+                        .into_iter()
+                        .map(|a| a.expr.into_owned())
+                        .collect(),
+                })
+            } else {
+                std::borrow::Cow::Borrowed(expr)
+            };
             Ok(ExprMeta {
-                expr,
+                expr: resolved_expr,
                 field_type: ty,
                 nullable,
                 symbol: None,
@@ -2069,8 +2788,67 @@ fn infer_expr_meta<'a>(
     }
 }
 
-fn type_error(message: &str) -> DiagnosticBundle {
-    type_error_at(message, Span::empty(0))
+fn validate_arg_type(
+    func_name: &str,
+    index: usize,
+    expected: crate::functions::ArgType,
+    arg: &TypedExpr,
+) -> Result<(), DiagnosticBundle> {
+    use crate::functions::ArgType;
+    match expected {
+        ArgType::DatePartLiteral => match &arg.expr {
+            Expr::Literal(Literal::String(part)) if crate::functions::is_valid_date_part(part) => {
+                Ok(())
+            }
+            _ => Err(type_error_at(
+                &format!(
+                    "{func_name}() argument {} requires {}",
+                    index + 1,
+                    expected.description()
+                ),
+                arg.span,
+            )),
+        },
+        ArgType::PercentileLiteral => {
+            let value = match &arg.expr {
+                Expr::Literal(Literal::Float(v)) => Some(*v),
+                Expr::Literal(Literal::Integer(v)) => Some(*v as f64),
+                _ => None,
+            };
+            match value {
+                Some(v) if v.is_finite() && (0.0..=100.0).contains(&v) => Ok(()),
+                _ => Err(type_error_at(
+                    "percentile() requires a numeric percentile between 0 and 100",
+                    arg.span,
+                )),
+            }
+        }
+        ArgType::PositiveIntLiteral => match &arg.expr {
+            Expr::Literal(Literal::Integer(n)) if *n > 0 => Ok(()),
+            _ => Err(type_error_at(
+                &format!(
+                    "{func_name}() argument {} requires {}",
+                    index + 1,
+                    expected.description()
+                ),
+                arg.span,
+            )),
+        },
+        _ => {
+            if expected.accepts_value_type(&arg.field_type) {
+                Ok(())
+            } else {
+                Err(type_error_at(
+                    &format!(
+                        "{func_name}() argument {} requires {}",
+                        index + 1,
+                        expected.description()
+                    ),
+                    arg.span,
+                ))
+            }
+        }
+    }
 }
 
 fn type_error_at(message: &str, span: Span) -> DiagnosticBundle {
@@ -2119,13 +2897,16 @@ fn expression_name(expr: &Expr) -> String {
         _ => "expression".to_string(),
     }
 }
-fn aggregate_name(func: &AggFunction, arg: Option<&TypedExpr>) -> String {
-    let argument = arg
+fn aggregate_name(func: &AggFunction, args: &[TypedExpr]) -> String {
+    let argument = args
+        .first()
         .map(|a| expression_name(&a.expr))
         .unwrap_or_else(|| "aggregate".to_string());
     match func {
         AggFunction::Count => "count".to_string(),
+        AggFunction::CountIf => "countif".to_string(),
         AggFunction::Sum => "sum".to_string(),
+        AggFunction::SumIf => format!("sumif_{argument}"),
         AggFunction::Avg => "avg".to_string(),
         AggFunction::Min => "min".to_string(),
         AggFunction::Max => "max".to_string(),
@@ -2141,85 +2922,101 @@ fn aggregate_name(func: &AggFunction, arg: Option<&TypedExpr>) -> String {
         AggFunction::P95 => format!("p95_{argument}"),
         AggFunction::P99 => format!("p99_{argument}"),
         AggFunction::DCount => format!("dcount_{argument}"),
+        AggFunction::ArgMin => format!("arg_min_{argument}"),
+        AggFunction::ArgMax => format!("arg_max_{argument}"),
         AggFunction::First => format!("first_{argument}"),
         AggFunction::Last => format!("last_{argument}"),
+        AggFunction::Histogram => format!("histogram_{argument}"),
+        AggFunction::Unknown(name) => name.clone(),
     }
 }
-fn aggregate_type(
+
+fn validate_and_type_aggregate(
     func: &AggFunction,
-    arg: Option<&TypedExpr>,
+    args: &[TypedExpr],
     target: Target,
-) -> Result<(ValueType, bool), DiagnosticBundle> {
-    match func {
-        AggFunction::Count | AggFunction::DCount => Ok((ValueType::Int, false)),
-        AggFunction::Avg => {
-            let Some(arg) = arg else {
-                return Err(type_error("aggregate requires an argument"));
+    fn_span: Span,
+) -> Result<(AggFunction, ValueType, bool), DiagnosticBundle> {
+    if let AggFunction::Unknown(name) = func {
+        let message = if name.eq_ignore_ascii_case("dcountif") {
+            format!(
+                "unknown aggregate function '{name}' (the unapproved 'dcountif' alias was removed; use 'dcount(expr)' or filter with 'where' before 'summarize dcount(expr)')"
+            )
+        } else {
+            format!("unknown aggregate function '{name}'")
+        };
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL101",
+            message,
+            Some(fn_span),
+        )));
+    }
+    let signature = crate::functions::aggregate_signature_by_function(func)
+        .expect("known aggregate function must exist in AGGREGATE_CATALOG");
+    if !signature.targets.supports(target) {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL202",
+            format!(
+                "aggregate '{}' is not supported on target '{}'",
+                signature.name,
+                target.canonical_name()
+            ),
+            Some(fn_span),
+        )));
+    }
+    if !signature.arity.accepts(args.len()) {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL104",
+            format!(
+                "invalid argument count for {}(): received {}",
+                signature.name,
+                args.len()
+            ),
+            Some(fn_span),
+        )));
+    }
+    for (index, typed_arg) in args.iter().enumerate() {
+        if let Some(&expected) = signature.args.get(index) {
+            validate_arg_type(signature.name, index, expected, typed_arg)?;
+        }
+    }
+    let resolved_func = match func {
+        AggFunction::Percentile(_) => {
+            let pct = match args.get(1).map(|arg| &arg.expr) {
+                Some(Expr::Literal(Literal::Float(v))) => *v,
+                Some(Expr::Literal(Literal::Integer(v))) => *v as f64,
+                _ => f64::NAN,
             };
-            if !arg.field_type.is_numeric() {
-                return Err(type_error("numeric aggregate requires a numeric argument"));
-            }
-            let ty = if target == Target::PostgreSQL
-                && matches!(arg.field_type, ValueType::Int | ValueType::Decimal)
+            AggFunction::Percentile(pct)
+        }
+        other => other.clone(),
+    };
+    let ty = match &signature.returns {
+        crate::functions::AggregateReturnType::Fixed(value_type) => value_type.clone(),
+        crate::functions::AggregateReturnType::Arg(index) => args
+            .get(*index)
+            .map(|arg| arg.field_type.clone())
+            .unwrap_or(ValueType::Unknown),
+        crate::functions::AggregateReturnType::AvgNumeric => {
+            let input_ty = args
+                .first()
+                .map(|arg| &arg.field_type)
+                .unwrap_or(&ValueType::Float);
+            if target == Target::PostgreSQL
+                && matches!(input_ty, ValueType::Int | ValueType::Decimal)
             {
                 ValueType::Decimal
             } else {
                 ValueType::Float
-            };
-            Ok((ty, true))
-        }
-        AggFunction::Sum => {
-            let Some(arg) = arg else {
-                return Err(type_error("aggregate requires an argument"));
-            };
-            if !arg.field_type.is_numeric() {
-                return Err(type_error("numeric aggregate requires a numeric argument"));
             }
-            Ok((arg.field_type.clone(), true))
         }
-        AggFunction::Min | AggFunction::Max => {
-            let Some(arg) = arg else {
-                return Err(type_error("aggregate requires an argument"));
-            };
-            if !arg.field_type.is_ordered() {
-                return Err(type_error("min/max aggregate requires an ordered argument"));
-            }
-            Ok((arg.field_type.clone(), true))
-        }
-        AggFunction::First | AggFunction::Last => {
-            let Some(arg) = arg else {
-                return Err(type_error("aggregate requires an argument"));
-            };
-            Ok((arg.field_type.clone(), true))
-        }
-        AggFunction::P50 | AggFunction::P95 | AggFunction::P99 => {
-            let Some(arg) = arg else {
-                return Err(type_error("aggregate requires an argument"));
-            };
-            if !arg.field_type.is_numeric() {
-                return Err(type_error(
-                    "percentile aggregate requires a numeric argument",
-                ));
-            }
-            Ok((ValueType::Float, true))
-        }
-        AggFunction::Percentile(p) => {
-            if !p.is_finite() || !(0.0..=100.0).contains(p) {
-                return Err(type_error(
-                    "percentile() must be a finite number between 0 and 100",
-                ));
-            }
-            let Some(arg) = arg else {
-                return Err(type_error("aggregate requires an argument"));
-            };
-            if !arg.field_type.is_numeric() {
-                return Err(type_error(
-                    "percentile aggregate requires a numeric argument",
-                ));
-            }
-            Ok((ValueType::Float, true))
-        }
-    }
+    };
+    let nullable = match signature.nullability {
+        crate::functions::Nullability::Never => false,
+        crate::functions::Nullability::Always => true,
+        crate::functions::Nullability::IfAnyArgNullable => args.iter().any(|a| a.nullable),
+    };
+    Ok((resolved_func, ty, nullable))
 }
 
 #[cfg(test)]
@@ -2495,7 +3292,7 @@ mod policy_tests {
                     Statement::Summarize {
                         aggregations: vec![crate::ast::AggExpr {
                             function: AggFunction::Percentile(bad_pct),
-                            arg: Some(Expr::Column("duration_ms".to_string())),
+                            args: vec![Expr::Column("duration_ms".to_string())],
                             alias: Some("bad_pct".to_string()),
                         }],
                         by: Vec::new(),
@@ -2964,9 +3761,12 @@ mod policy_tests {
                 RelationNode::Filter { input, .. }
                 | RelationNode::Extend { input, .. }
                 | RelationNode::Project { input, .. }
+                | RelationNode::ProjectAway { input, .. }
+                | RelationNode::ProjectRename { input, .. }
                 | RelationNode::Aggregate { input, .. }
                 | RelationNode::Distinct { input, .. }
                 | RelationNode::Sort { input, .. }
+                | RelationNode::Let { input, .. }
                 | RelationNode::Limit { input, .. }
                 | RelationNode::Offset { input, .. }
                 | RelationNode::TimeSeries { input, .. } => find_scan(input),

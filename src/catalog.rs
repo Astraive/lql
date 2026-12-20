@@ -1,4 +1,4 @@
-use crate::functions::{Arity, ReturnType, FUNCTION_CATALOG};
+use crate::functions::{Arity, ReturnType, AGGREGATE_CATALOG, FUNCTION_CATALOG};
 use crate::ir::ValueType;
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +94,10 @@ fn function_description(name: &str) -> &'static str {
         "round" => "Rounds a number to the nearest integer or specified decimal places.",
         "floor" => "Rounds a number down to the nearest integer.",
         "ceil" => "Rounds a number up to the nearest integer.",
+        "is_null" => "Returns true if the expression evaluates to null.",
+        "is_not_null" => "Returns true if the expression does not evaluate to null.",
+        "date_part" => "Extracts a named date/time component from a timestamp.",
+        "get" => "Extracts a field value from an object or dynamic attribute map.",
         "log" => "Returns the natural logarithm of a positive number.",
         "sqrt" => "Returns the square root of a non-negative number.",
         _ => "Built-in LQL scalar function.",
@@ -129,6 +133,7 @@ pub fn language_catalog() -> LanguageCatalog {
             "project",
             "select",
             "extend",
+            "let",
             "top",
             "timeseries",
             "as",
@@ -147,23 +152,10 @@ pub fn language_catalog() -> LanguageCatalog {
         .into_iter()
         .map(String::from)
         .collect(),
-        aggregates: [
-            "count",
-            "sum",
-            "avg",
-            "min",
-            "max",
-            "p50",
-            "p95",
-            "p99",
-            "percentile",
-            "dcount",
-            "first",
-            "last",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
+        aggregates: AGGREGATE_CATALOG
+            .iter()
+            .map(|sig| sig.name.to_string())
+            .collect(),
         operators: ["contains", "has", "startswith", "endswith", "matches"]
             .into_iter()
             .map(String::from)
@@ -194,7 +186,7 @@ mod tests {
     fn catalog_matches_function_catalog_one_to_one() {
         let catalog = language_catalog();
         assert_eq!(catalog.functions.len(), FUNCTION_CATALOG.len());
-        assert_eq!(catalog.functions.len(), 25);
+        assert_eq!(catalog.functions.len(), 29);
 
         let names: Vec<&str> = catalog.functions.iter().map(|f| f.name.as_str()).collect();
         for sig in FUNCTION_CATALOG {

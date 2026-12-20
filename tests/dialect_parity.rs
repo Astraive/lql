@@ -227,7 +227,7 @@ fn aggregate_emits_group_aliases_and_single_bind_parameter_on_clickhouse() {
     let duckdb = render_query(query, Target::DuckDB).unwrap();
     assert!(
         duckdb.sql.contains(
-            r#"time_bucket((? * INTERVAL '1 minute'), q."timestamp") AS "bin", COUNT(*) AS "total""#
+            r#"time_bucket((? * INTERVAL '1 minute'), q."timestamp", TIMESTAMP '1970-01-01 00:00:00') AS "bin", COUNT(*) AS "total""#
         ),
         "{}",
         duckdb.sql
@@ -238,7 +238,7 @@ fn aggregate_emits_group_aliases_and_single_bind_parameter_on_clickhouse() {
     let clickhouse = render_query(query, Target::ClickHouse).unwrap();
     assert!(
         clickhouse.sql.contains(
-            "toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `__lql_g_0`"
+            "fromUnixTimestamp64Milli(toInt64(floor(toUnixTimestamp64Milli(toDateTime64(q.`timestamp`, 3, 'UTC')) / {p0:Int64})) * {p1:Int64}, 'UTC') AS `__lql_g_0`"
         ),
         "{}",
         clickhouse.sql
@@ -256,11 +256,11 @@ fn aggregate_emits_group_aliases_and_single_bind_parameter_on_clickhouse() {
         clickhouse.sql
     );
     assert!(
-        !clickhouse.sql.contains("{p1:"),
+        !clickhouse.sql.contains("{p2:"),
         "ClickHouse GROUP BY must not duplicate bind parameters: {}",
         clickhouse.sql
     );
-    assert_eq!(clickhouse.parameters.len(), 1);
+    assert_eq!(clickhouse.parameters.len(), 2);
 
     let postgres = render_query(query, Target::PostgreSQL).unwrap();
     assert!(
@@ -293,7 +293,7 @@ fn aggregate_emits_aliases_for_multiple_group_columns_across_targets() {
         "{}",
         clickhouse.sql
     );
-    assert_eq!(clickhouse.parameters.len(), 1);
+    assert_eq!(clickhouse.parameters.len(), 2);
 
     for target in [Target::DuckDB, Target::PostgreSQL] {
         let plan = render_query(query, target).unwrap();
@@ -348,13 +348,27 @@ fn timeseries_uses_single_bind_parameter_and_orders_by_timestamp_asc() {
 
     for target in Target::ALL {
         let plan = render_query(query, target).unwrap();
-        assert_eq!(
-            plan.parameters.len(),
-            1,
-            "{target:?} must bind interval once: {}",
-            plan.sql
-        );
-        assert_eq!(plan.parameters[0].value, json!(5));
+        match target {
+            Target::ClickHouse => {
+                assert_eq!(
+                    plan.parameters.len(),
+                    2,
+                    "ClickHouse must not duplicate UTC epoch bucket parameters across GROUP BY: {}",
+                    plan.sql
+                );
+                assert_eq!(plan.parameters[0].value, json!(300_000));
+                assert_eq!(plan.parameters[1].value, json!(300_000));
+            }
+            Target::DuckDB | Target::PostgreSQL => {
+                assert_eq!(
+                    plan.parameters.len(),
+                    1,
+                    "{target:?} must bind interval once: {}",
+                    plan.sql
+                );
+                assert_eq!(plan.parameters[0].value, json!(5));
+            }
+        }
         let expected_order = match target {
             Target::ClickHouse => "ORDER BY b.`timestamp` ASC",
             Target::DuckDB | Target::PostgreSQL => r#"ORDER BY "timestamp" ASC"#,
@@ -380,7 +394,7 @@ fn timeseries_uses_single_bind_parameter_and_orders_by_timestamp_asc() {
         "{}",
         clickhouse.sql
     );
-    assert!(!clickhouse.sql.contains("{p1:"), "{}", clickhouse.sql);
+    assert!(!clickhouse.sql.contains("{p2:"), "{}", clickhouse.sql);
 }
 
 // ── Requirement 6: PostgreSQL startswith & endswith wildcard safety ─────────
@@ -682,11 +696,21 @@ fn cross_target_parity_corpus_matches_schema_and_bindings() {
             );
         }
 
-        // Parameter lists must match in count, type, and value across all three dialects.
-        assert_eq!(
-            duckdb.parameters, clickhouse.parameters,
-            "DuckDB vs ClickHouse parameters diverged for `{query}`"
-        );
+        // Parameter lists must match in count, type, and value across DuckDB and PostgreSQL,
+        // and across ClickHouse as well except for UTC Unix-epoch millisecond bucketing.
+        if query.contains("bin(timestamp,") || query.contains("timeseries ") {
+            assert_eq!(
+                clickhouse.parameters.len(),
+                2,
+                "ClickHouse UTC epoch bucketing should bind bucket_ms once per expression for `{query}`"
+            );
+            assert_eq!(clickhouse.parameters[0], clickhouse.parameters[1]);
+        } else {
+            assert_eq!(
+                duckdb.parameters, clickhouse.parameters,
+                "DuckDB vs ClickHouse parameters diverged for `{query}`"
+            );
+        }
         assert_eq!(
             duckdb.parameters, postgres.parameters,
             "DuckDB vs PostgreSQL parameters diverged for `{query}`"
@@ -802,27 +826,27 @@ fn clickhouse_group_by_alias_collision_avoids_ambiguity_and_param_duplication() 
     let cases = [
         (
             "from events | extend bin = 5 | summarize count() by bin(timestamp, 5m) | sort bin asc",
-            1usize,
+            2usize,
             "GROUP BY b.`__lql_g_0`",
         ),
         (
             "from events | extend bin = 5 | where bin > 0 | summarize count() by bin(timestamp, 5m) | sort bin asc",
-            3usize,
+            4usize,
             "GROUP BY b.`__lql_g_0`",
         ),
         (
             "from events | extend bin = 5 | summarize total = sum(bin), c = count() by bin(timestamp, 5m) | sort bin asc",
-            2usize,
+            3usize,
             "GROUP BY b.`__lql_g_0`",
         ),
         (
             "from events | extend bin = 5 | where bin > 0 | summarize p50(duration_ms), p95(duration_ms) by bin(timestamp, 5m) | sort bin asc",
-            5usize,
+            6usize,
             "GROUP BY b.`__lql_g_0`",
         ),
         (
             "from events | extend __lql_g_0 = 5 | summarize total = sum(__lql_g_0), c = count() by bin(timestamp, 5m) | sort bin asc",
-            2usize,
+            3usize,
             "GROUP BY b.`__lql_g_0_`",
         ),
         (

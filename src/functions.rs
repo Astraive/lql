@@ -163,8 +163,8 @@ pub static FUNCTION_CATALOG: &[FunctionSignature] = &[
     FunctionSignature {
         name: "bin",
         arity: Arity::Exact(2),
-        params: ParamRule::Positional(&[ParamType::Timestamp, ParamType::Duration]),
-        returns: ReturnType::Fixed(ValueType::Timestamp),
+        params: ParamRule::Positional(&[ParamType::Any, ParamType::Any]),
+        returns: ReturnType::Arg(0),
         nullability: NullabilityRule::AnyArg,
     },
     FunctionSignature {

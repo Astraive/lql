@@ -156,6 +156,55 @@ impl ClickHouseEngine {
         }
         Ok(url)
     }
+
+    pub fn execute_with_settings(
+        &mut self,
+        plan: &CompiledQuery,
+        extra: &[(&str, &str)],
+    ) -> Result<QueryResult, String> {
+        let mut settings = Vec::with_capacity(extra.len() + 1);
+        settings.push(("default_format", "JSONCompact"));
+        settings.extend_from_slice(extra);
+        let url = self.build_param_url(&plan.parameters, &settings)?;
+        let resp = self
+            .client
+            .post(&url)
+            .body(plan.sql.clone())
+            .send()
+            .map_err(|e| format!("clickhouse query failed: {e}\nSQL: {}", plan.sql))?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "clickhouse query error ({status}): {body}\nSQL: {}\nParams: {:?}",
+                plan.sql, plan.parameters
+            ));
+        }
+
+        let parsed: ChJsonCompact = serde_json::from_str(&body)
+            .map_err(|e| format!("clickhouse JSONCompact decode: {e}\nBody: {body}"))?;
+        let columns: Vec<String> = parsed.meta.iter().map(|m| m.name.clone()).collect();
+        let mut out_rows = Vec::with_capacity(parsed.data.len());
+        for row in &parsed.data {
+            let mut cells = Vec::with_capacity(parsed.meta.len());
+            for (idx, meta) in parsed.meta.iter().enumerate() {
+                let val = row.get(idx).unwrap_or(&JsonValue::Null);
+                let mut cell = ch_json_to_cell(val, &meta.ch_type);
+                // If LQL output_schema declares Bool, normalize ClickHouse UInt8 (0/1) to Bool
+                if let Some(col_schema) = plan.output_schema.get(idx) {
+                    if col_schema.field_type == ValueType::Bool {
+                        if let CellValue::Int(n) = cell {
+                            cell = CellValue::Bool(n != 0);
+                        }
+                    }
+                }
+                cells.push(cell);
+            }
+            out_rows.push(cells);
+        }
+
+        Ok(QueryResult::from_plan(plan, columns, out_rows))
+    }
 }
 
 fn format_ch_param(param: &BoundValue) -> String {
@@ -390,45 +439,7 @@ impl Engine for ClickHouseEngine {
     }
 
     fn execute(&mut self, plan: &CompiledQuery) -> Result<QueryResult, String> {
-        let url = self.build_param_url(&plan.parameters, &[("default_format", "JSONCompact")])?;
-        let resp = self
-            .client
-            .post(&url)
-            .body(plan.sql.clone())
-            .send()
-            .map_err(|e| format!("clickhouse query failed: {e}\nSQL: {}", plan.sql))?;
-        let status = resp.status();
-        let body = resp.text().unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!(
-                "clickhouse query error ({status}): {body}\nSQL: {}\nParams: {:?}",
-                plan.sql, plan.parameters
-            ));
-        }
-
-        let parsed: ChJsonCompact = serde_json::from_str(&body)
-            .map_err(|e| format!("clickhouse JSONCompact decode: {e}\nBody: {body}"))?;
-        let columns: Vec<String> = parsed.meta.iter().map(|m| m.name.clone()).collect();
-        let mut out_rows = Vec::with_capacity(parsed.data.len());
-        for row in &parsed.data {
-            let mut cells = Vec::with_capacity(parsed.meta.len());
-            for (idx, meta) in parsed.meta.iter().enumerate() {
-                let val = row.get(idx).unwrap_or(&JsonValue::Null);
-                let mut cell = ch_json_to_cell(val, &meta.ch_type);
-                // If LQL output_schema declares Bool, normalize ClickHouse UInt8 (0/1) to Bool
-                if let Some(col_schema) = plan.output_schema.get(idx) {
-                    if col_schema.field_type == ValueType::Bool {
-                        if let CellValue::Int(n) = cell {
-                            cell = CellValue::Bool(n != 0);
-                        }
-                    }
-                }
-                cells.push(cell);
-            }
-            out_rows.push(cells);
-        }
-
-        Ok(QueryResult::from_plan(plan, columns, out_rows))
+        self.execute_with_settings(plan, &[])
     }
 
     fn explain(&mut self, plan: &CompiledQuery) -> Result<String, String> {

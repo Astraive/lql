@@ -69,7 +69,7 @@
             "environment": "prod",
             "collector": "col-a",
             "release": "v1.2.0",
-            "error": { "code": "E_TIMEOUT", "message": "connection timed out" },
+            "error": { "code": "E_TIMEOUT", "message": "connection timed out", "stack": "fixture-stack", "type": "TimeoutError" },
             "http": { "method": "POST", "path": "/api/v1/orders" },
             "sdk": { "name": "loza-rust", "version": "0.5.0" }
           }
@@ -191,7 +191,7 @@
             "environment": "prod",
             "collector": "col-a",
             "release": "v1.0.0",
-            "error": { "code": "E_AUTH", "message": "invalid signature" },
+            "error": { "code": "E_AUTH", "message": "invalid signature", "stack": null, "type": null },
             "http": { "method": "POST", "path": "/api/v1/token" },
             "sdk": { "name": "loza-ts", "version": "0.3.1" }
           }
@@ -1402,6 +1402,24 @@
         "rows": [
           ["evt-02", "E_TIMEOUT", "loza-rust", "POST"],
           ["evt-06", "E_AUTH", "loza-ts", "POST"]
+        ]
+      }
+    },
+    {
+      "id": "loza_v1_raw_error_fields",
+      "category": "loza_v1_raw",
+      "description": "The bundled schema reads raw error stack and type, including absent and explicit null values",
+      "schema": "loza-v1",
+      "dataset": "loza_events_v1",
+      "lql": "from events | where event_id in (\"evt-01\", \"evt-02\", \"evt-06\") | project event_id, error.stack, error.type | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "error.stack", "error.type"],
+        "rows": [
+          ["evt-01", null, null],
+          ["evt-02", "fixture-stack", "TimeoutError"],
+          ["evt-06", null, null]
         ]
       }
     },

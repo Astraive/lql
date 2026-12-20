@@ -1,5 +1,5 @@
 use crate::compiler::Target;
-use crate::error::{DiagnosticBundle, Span};
+use crate::error::{DiagnosticBundle, DiagnosticCode, Span};
 use crate::functions::FUNCTION_CATALOG;
 use crate::limits::{CompileBudget, CompileLimits};
 use crate::schema::Schema;
@@ -386,10 +386,14 @@ fn split_pipeline_stages<'a>(
 }
 
 fn is_resource_limit_error(bundle: &DiagnosticBundle) -> bool {
-    bundle
-        .diagnostics
-        .iter()
-        .any(|diag| matches!(diag.code.as_str(), "LQL005" | "LQL006" | "LQL124"))
+    bundle.diagnostics.iter().any(|diag| {
+        matches!(
+            diag.code,
+            DiagnosticCode::InputTooLarge
+                | DiagnosticCode::TokenLimitExceeded
+                | DiagnosticCode::CompileTimeout
+        )
+    })
 }
 
 /// Resolve the columns visible to the active stage by analyzing all completed
@@ -987,7 +991,8 @@ mod tests {
         let q = "from events | where level = \"error\" | project ser";
         let err = complete_with_limits(q, q.len(), Target::DuckDB, &schema, &limits)
             .expect_err("oversized query must be rejected");
-        assert_eq!(err.diagnostics[0].code, "LQL005");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::InputTooLarge);
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL005");
     }
 
     #[test]
@@ -1001,7 +1006,8 @@ mod tests {
         };
         let err = complete_with_limits(q, q.len(), Target::DuckDB, &schema, &token_limits)
             .expect_err("token limit exceeded must propagate instead of lexical fallback");
-        assert_eq!(err.diagnostics[0].code, "LQL006");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::TokenLimitExceeded);
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL006");
 
         let timeout_budget = CompileBudget::with_step_budget(5, 2);
         let err = complete_with_limits_and_budget(
@@ -1012,8 +1018,9 @@ mod tests {
             &CompileLimits::default(),
             timeout_budget,
         )
-        .expect_err("timeout budget exhaustion must return LQL124");
-        assert_eq!(err.diagnostics[0].code, "LQL124");
+        .expect_err("timeout budget exhaustion must return LQL1205/LQL124");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::CompileTimeout);
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL124");
     }
 
     #[test]

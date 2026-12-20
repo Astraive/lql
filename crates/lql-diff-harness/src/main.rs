@@ -293,7 +293,10 @@ fn run_case(
                     ));
                 }
                 Err(bundle) => {
-                    let has_code = bundle.diagnostics.iter().any(|d| d.code == *code);
+                    let has_code = bundle
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code.as_str() == code.as_str());
                     if !has_code {
                         let got: Vec<&str> =
                             bundle.diagnostics.iter().map(|d| d.code.as_str()).collect();

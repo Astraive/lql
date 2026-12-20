@@ -89,34 +89,45 @@ When a caller supplies a non-null `scope` object containing `collector` and/or `
 
 ## 6. Structured Diagnostics
 
-All parse, analysis, policy, and render errors serialize as `DiagnosticBundle { diagnostics: Vec<Diagnostic> }`:
+All parse, analysis, policy, and render errors serialize as `DiagnosticBundle { diagnostics: Vec<Diagnostic> }` in Rust (using typed 4-digit `DiagnosticCode` values) and as `WireDiagnostic` across CLI, JSON-RPC, and WebAssembly boundaries:
 
 ```json
 {
   "code": "LQL102",
+  "canonical_code": "LQL1002",
+  "legacy_code": "LQL102",
   "severity": "error",
   "message": "unknown field 'foo'; fields are resolved only from the current stage",
   "primary_span": { "start": 20, "end": 23 },
-  "labels": []
+  "line": 1,
+  "column": 21,
+  "labels": [],
+  "note": null,
+  "fix": null
 }
 ```
 
-| Code | Category | Meaning |
-| --- | --- | --- |
-| `LQL001` | Lexer | Unexpected character |
-| `LQL002` | Lexer / Parser | Unexpected end of input |
-| `LQL003` | Parser | Unexpected token |
-| `LQL004` | Parser | Expression nesting depth exceeds configured limit (`DEFAULT_MAX_DEPTH = 128`) |
-| `LQL100` | Analyzer | Query does not start with a `from` source |
-| `LQL101` | Analyzer / Compiler | Unknown or unsupported scalar function |
-| `LQL102` | Analyzer | Unknown or ambiguous field reference |
-| `LQL103` | Analyzer | Type mismatch, missing/invalid parameter value, duplicate aggregate alias, or policy complexity limit |
-| `LQL104` | Analyzer | Invalid function arity, invalid duration, or unknown/unused parameter |
-| `LQL105` | Analyzer | Invalid aggregation |
-| `LQL110` | Policy | Source is not declared in schema or not in `allowed_sources` |
-| `LQL120` | Policy | Sensitive field referenced (`sensitive_fields`) |
-| `LQL121` | Policy | Field not permitted by `allowed_fields` |
-| `LQL122` | Policy | Parameter count exceeds `max_parameters` |
-| `LQL123` | Policy | Wildcard projection (`*`) disallowed when field policy is active |
-| `LQL200` | Compiler | General compilation error |
-| `LQL201` | Compiler | Aggregate missing required argument |
+To support a non-breaking rollout from legacy 3-digit `LQLxxx` codes (`v1`) to typed 4-digit `LQLxxxx` codes (`v2`):
+- **CLI** defaults to `v1` (`code: "LQL102"`, `canonical_code: "LQL1002"`); pass `--diagnostic-codes v2` or set `LQL_DIAGNOSTIC_CODES=v2` to emit 4-digit `code` values.
+- **JSON-RPC (`lql serve --stdio`)** defaults to `v1` on `protocol_version: 1` and `v2` on `protocol_version: 2` (or via per-request `params.diagnostic_codes`).
+- **WebAssembly** defaults to `v1` and accepts `{ diagnostic_codes: "v2" }` in `compile` / `check` options.
+
+| Legacy (`v1`) | Canonical (`v2`) | Category | Meaning |
+| --- | --- | --- | --- |
+| `LQL001` | `LQL0001`, `LQL0006` | Lexer | Unexpected character (`LQL0001`) or invalid numeric literal (`LQL0006`) |
+| `LQL002` | `LQL0002`, `LQL0005` | Lexer / Parser | Unexpected end of input (`LQL0002`) or unterminated string literal (`LQL0005`) |
+| `LQL003` | `LQL0003` | Parser | Unexpected token |
+| `LQL004` | `LQL0004` | Parser | Expression nesting depth exceeds configured limit (`DEFAULT_MAX_DEPTH = 128`) |
+| `LQL100` | `LQL1000` | Analyzer | Query does not start with a `from` source |
+| `LQL101` | `LQL1001`, `LQL2002` | Analyzer / Compiler | Unknown (`LQL1001`) or target-unsupported (`LQL2002`) scalar function |
+| `LQL102` | `LQL1002`, `LQL1007` | Analyzer | Unknown (`LQL1002`) or ambiguous (`LQL1007`) field reference |
+| `LQL103` | `LQL1003`, `LQL1008`, `LQL1009`, `LQL1011`, `LQL1204` | Analyzer / Policy | Type mismatch (`LQL1003`), duplicate output column (`LQL1008`), missing parameter (`LQL1009`), invalid parameter value (`LQL1011`), or policy complexity limit (`LQL1204`) |
+| `LQL104` | `LQL1004`, `LQL1006`, `LQL1010` | Analyzer | Invalid duration (`LQL1004`), invalid function arity (`LQL1006`), or unknown/unused parameter (`LQL1010`) |
+| `LQL105` | `LQL1005` | Analyzer | Invalid aggregation |
+| `LQL110` | `LQL1100` | Policy | Source is not declared in schema or not in `allowed_sources` |
+| `LQL120` | `LQL1200` | Policy | Sensitive field referenced (`sensitive_fields`) |
+| `LQL121` | `LQL1201` | Policy | Field not permitted by `allowed_fields` |
+| `LQL122` | `LQL1202` | Policy | Parameter count exceeds `max_parameters` |
+| `LQL123` | `LQL1203` | Policy | Wildcard projection (`*`) disallowed when field policy is active |
+| `LQL200` | `LQL2000`, `LQL2003`, `LQL2004` | Compiler | General compilation error (`LQL2000`), missing raw schema expression (`LQL2003`), or invalid bind index (`LQL2004`) |
+| `LQL201` | `LQL2001` | Compiler | Aggregate missing required argument |

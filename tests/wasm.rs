@@ -122,7 +122,19 @@ fn wasm_validate_valid_and_invalid_queries() {
 
     let invalid = "from events | where nonexistent_field = 1";
     let err = lql::wasm::validate(invalid).expect_err("unknown field should fail validation");
-    assert_diagnostic_js_spans_valid(invalid, err);
+    assert_diagnostic_js_spans_valid(invalid, err.clone());
+    let v1_parsed: Value = serde_wasm_bindgen::from_value(err).unwrap();
+    assert_eq!(v1_parsed[0]["code"], "LQL102");
+    assert_eq!(v1_parsed[0]["canonical_code"], "LQL1002");
+    assert_eq!(v1_parsed[0]["legacy_code"], "LQL102");
+
+    let v2_opts = serde_wasm_bindgen::to_value(&serde_json::json!({"diagnostic_codes": "v2"}))
+        .expect("serialize options");
+    let v2_err = lql::wasm::check(invalid, v2_opts).expect_err("unknown field should fail check");
+    let v2_parsed: Value = serde_wasm_bindgen::from_value(v2_err).unwrap();
+    assert_eq!(v2_parsed[0]["code"], "LQL1002");
+    assert_eq!(v2_parsed[0]["canonical_code"], "LQL1002");
+    assert_eq!(v2_parsed[0]["legacy_code"], "LQL102");
 }
 
 #[wasm_bindgen_test]
@@ -179,25 +191,30 @@ fn wasm_panic_guard_diagnostic_contract_in_wasm() {
 
     let err = lql::wasm_adapter::run_guarded_result(|| {
         Err::<(), _>(lql::DiagnosticBundle::one(lql::Diagnostic::error(
-            "LQL001",
+            lql::DiagnosticCode::UnexpectedChar,
             "syntax error",
             None,
         )))
     })
     .expect_err("guarded Err should pass through");
     assert_eq!(err.diagnostics.len(), 1);
-    assert_eq!(err.diagnostics[0].code, "LQL001");
+    assert_eq!(err.diagnostics[0].code, lql::DiagnosticCode::UnexpectedChar);
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL001");
 
-    // Verify LQL900 panic diagnostic formatting and JS serialization in WebAssembly.
+    // Verify LQL9000/LQL900 panic diagnostic formatting and JS serialization in WebAssembly.
     let bundle = lql::wasm_adapter::panic_diagnostic_bundle(Box::new("simulated wasm panic"));
     assert_eq!(bundle.diagnostics.len(), 1);
-    assert_eq!(bundle.diagnostics[0].code, "LQL900");
+    assert_eq!(
+        bundle.diagnostics[0].code,
+        lql::DiagnosticCode::InternalError
+    );
+    assert_eq!(bundle.diagnostics[0].code.legacy_code(), "LQL900");
     assert!(bundle.diagnostics[0]
         .message
         .contains("simulated wasm panic"));
 
     let js_diags = bundle
-        .diagnostics
+        .to_wire(lql::DiagnosticCodeVersion::V1)
         .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
         .expect("LQL900 diagnostics should serialize to JsValue");
     let parsed = parse_js_diagnostics(js_diags);
@@ -214,8 +231,12 @@ fn wasm_panic_guard_diagnostic_contract_in_wasm() {
             lql::wasm_adapter::run_guarded_result(|| -> Result<(), lql::DiagnosticBundle> {
                 panic!("simulated wasm unwind panic")
             })
-            .expect_err("panic must be caught as LQL900");
-        assert_eq!(caught.diagnostics[0].code, "LQL900");
+            .expect_err("panic must be caught as LQL9000/LQL900");
+        assert_eq!(
+            caught.diagnostics[0].code,
+            lql::DiagnosticCode::InternalError
+        );
+        assert_eq!(caught.diagnostics[0].code.legacy_code(), "LQL900");
         assert!(caught.diagnostics[0]
             .message
             .contains("simulated wasm unwind panic"));

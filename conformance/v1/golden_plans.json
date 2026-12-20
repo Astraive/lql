@@ -1709,19 +1709,19 @@
       "clickhouse": {
         "status": "compile_error",
         "codes": [
-          "LQL104"
+          "LQL1006"
         ]
       },
       "duckdb": {
         "status": "compile_error",
         "codes": [
-          "LQL104"
+          "LQL1006"
         ]
       },
       "postgresql": {
         "status": "compile_error",
         "codes": [
-          "LQL104"
+          "LQL1006"
         ]
       }
     },
@@ -1729,19 +1729,19 @@
       "clickhouse": {
         "status": "compile_error",
         "codes": [
-          "LQL103"
+          "LQL1009"
         ]
       },
       "duckdb": {
         "status": "compile_error",
         "codes": [
-          "LQL103"
+          "LQL1009"
         ]
       },
       "postgresql": {
         "status": "compile_error",
         "codes": [
-          "LQL103"
+          "LQL1009"
         ]
       }
     },
@@ -1749,19 +1749,19 @@
       "clickhouse": {
         "status": "compile_error",
         "codes": [
-          "LQL102"
+          "LQL1002"
         ]
       },
       "duckdb": {
         "status": "compile_error",
         "codes": [
-          "LQL102"
+          "LQL1002"
         ]
       },
       "postgresql": {
         "status": "compile_error",
         "codes": [
-          "LQL102"
+          "LQL1002"
         ]
       }
     },
@@ -1769,19 +1769,19 @@
       "clickhouse": {
         "status": "compile_error",
         "codes": [
-          "LQL101"
+          "LQL1001"
         ]
       },
       "duckdb": {
         "status": "compile_error",
         "codes": [
-          "LQL101"
+          "LQL1001"
         ]
       },
       "postgresql": {
         "status": "compile_error",
         "codes": [
-          "LQL101"
+          "LQL1001"
         ]
       }
     },

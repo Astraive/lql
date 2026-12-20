@@ -197,8 +197,11 @@ fn golden_compiled_plans_match_snapshots_for_all_targets() {
                     GoldenTargetOutcome::Compiled(plan)
                 }
                 Err(bundle) => {
-                    let codes: Vec<String> =
-                        bundle.diagnostics.iter().map(|d| d.code.clone()).collect();
+                    let codes: Vec<String> = bundle
+                        .diagnostics
+                        .iter()
+                        .map(|d| d.code.as_str().to_string())
+                        .collect();
                     match &case.expect {
                         CorpusExpectation::CompileError { code } => {
                             assert!(

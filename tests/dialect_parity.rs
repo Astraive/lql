@@ -768,7 +768,8 @@ fn explicit_loza_v1_schema_preserves_collector_object_and_enforces_scope_separat
             QueryPolicy::default(),
         )
         .expect_err("user comparison of Object collector with string must fail");
-        assert_eq!(err.diagnostics[0].code, "LQL103");
+        assert_eq!(err.diagnostics[0].code, "LQL1003");
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL103");
 
         // Synthetic trusted scope compiles cleanly, binds collector & environment as strings,
         // and still preserves `collector: Object` in user projections.

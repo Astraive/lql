@@ -2,7 +2,7 @@ pub mod clickhouse;
 pub mod duckdb;
 
 use crate::ast::{AggFunction, BinOp, Expr, Literal, UnaryOp};
-use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
+use crate::error::{Diagnostic, DiagnosticBundle, DiagnosticCode, LqlError, Span};
 use crate::escape::{quote_identifier, quote_string_literal};
 use crate::functions::function_signature;
 use crate::ir::{
@@ -240,7 +240,7 @@ fn render_relation(
                                     let expression =
                                         mapping.expression.as_deref().ok_or_else(|| {
                                             DiagnosticBundle::one(Diagnostic::error(
-                                                "LQL202",
+                                                DiagnosticCode::MissingRawSchemaExpression,
                                                 format!(
                                                     "raw mapping for column '{}' is missing a schema expression",
                                                     column.name
@@ -519,7 +519,7 @@ fn percentile_fraction(func: &AggFunction) -> Result<Option<f64>, DiagnosticBund
         AggFunction::Percentile(p) => {
             if !p.is_finite() || !(0.0..=100.0).contains(p) {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL201",
+                    DiagnosticCode::CompileError,
                     "percentile() must be a finite number between 0 and 100",
                     Some(Span::empty(0)),
                 )));
@@ -1006,9 +1006,9 @@ fn render_aggregate_expr(
         }
         (_, None) => {
             return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL201",
+                DiagnosticCode::MissingAggregateArgument,
                 "aggregate requires an argument",
-                Some(Span::empty(0)),
+                Some(agg.span),
             )))
         }
     };
@@ -1042,7 +1042,7 @@ fn render_attrs_column(
             .any(|segment| segment.is_empty() || !crate::escape::is_safe_schema_name(segment))
     {
         return Err(DiagnosticBundle::one(Diagnostic::error(
-            "LQL102",
+            DiagnosticCode::UnknownField,
             format!("invalid attrs field path '{name}'"),
             Some(span),
         )));
@@ -1164,7 +1164,7 @@ fn render_expr_with_depth(
             }
         }
         Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
-            "LQL103",
+            DiagnosticCode::MissingParameter,
             format!("missing parameter '${name}'"),
             Some(span),
         ))),
@@ -1491,7 +1491,7 @@ fn render_expr_with_depth(
         Expr::Function { name, args } => {
             let Some(signature) = function_signature(name) else {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL101",
+                    DiagnosticCode::UnknownFunction,
                     format!("unknown function '{}'", name),
                     Some(span),
                 )));
@@ -1506,7 +1506,7 @@ fn render_expr_with_depth(
                     span: None,
                 };
                 return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL104",
+                    DiagnosticCode::InvalidArity,
                     error.to_string(),
                     Some(span),
                 )));
@@ -1738,7 +1738,7 @@ fn render_expr_with_depth(
                 }
                 _ => {
                     return Err(DiagnosticBundle::one(Diagnostic::error(
-                        "LQL101",
+                        DiagnosticCode::UnsupportedFunction,
                         format!("function '{}' cannot be rendered for this target", name),
                         Some(span),
                     )));
@@ -1872,7 +1872,7 @@ fn render_literal(
         Literal::Float(n) => {
             if !n.is_finite() {
                 return Err(DiagnosticBundle::one(Diagnostic::error(
-                    "LQL200",
+                    DiagnosticCode::CompileError,
                     format!("float literal '{n}' must be finite"),
                     Some(Span::empty(0)),
                 )));
@@ -1896,7 +1896,7 @@ fn render_duration(
 ) -> Result<SqlFragment, DiagnosticBundle> {
     if duration.value > i64::MAX as u64 {
         return Err(DiagnosticBundle::one(Diagnostic::error(
-            "LQL104",
+            DiagnosticCode::InvalidDuration,
             format!(
                 "duration value {} exceeds maximum supported 64-bit signed integer",
                 duration.value
@@ -1956,7 +1956,7 @@ fn finalize_parameters(
                     .get(*binding_index)
                     .ok_or_else(|| {
                         DiagnosticBundle::one(Diagnostic::error(
-                            "LQL203",
+                            DiagnosticCode::InvalidBindIndex,
                             format!("bind parameter index {binding_index} is out of bounds"),
                             Some(Span::empty(0)),
                         ))
@@ -2390,13 +2390,15 @@ mod tests {
         )
         .unwrap();
         let err = crate::ir::analyze(&after_summarize, &options).unwrap_err();
-        assert_eq!(err.diagnostics[0].code, "LQL102");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::UnknownField);
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL102");
 
         let after_project =
             crate::parse(r#"from events | project service, level | where attrs.http.host = "api""#)
                 .unwrap();
         let err = crate::ir::analyze(&after_project, &options).unwrap_err();
-        assert_eq!(err.diagnostics[0].code, "LQL102");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::UnknownField);
+        assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL102");
     }
 
     #[test]
@@ -2561,7 +2563,7 @@ mod tests {
             };
             let err =
                 render(&typed_ts, target).expect_err("duration > i64::MAX must fail during render");
-            assert_eq!(err.diagnostics[0].code, "LQL104");
+            assert_eq!(err.diagnostics[0].code, DiagnosticCode::InvalidDuration);
         }
     }
 
@@ -2588,7 +2590,10 @@ mod tests {
         };
         let err = render(&deep_rel_pipeline, Target::DuckDB)
             .expect_err("600-stage programmatic RelationNode must hit defensive ceiling");
-        assert_eq!(err.diagnostics[0].code, "LQL004");
+        assert_eq!(
+            err.diagnostics[0].code,
+            DiagnosticCode::RecursionLimitExceeded
+        );
 
         let mut deep_expr = Expr::Literal(Literal::Bool(true));
         for _ in 0..500 {
@@ -2621,7 +2626,10 @@ mod tests {
         };
         let err = render(&deep_expr_pipeline, Target::DuckDB)
             .expect_err("500-deep programmatic Expr must hit renderer defensive ceiling");
-        assert_eq!(err.diagnostics[0].code, "LQL004");
+        assert_eq!(
+            err.diagnostics[0].code,
+            DiagnosticCode::RecursionLimitExceeded
+        );
     }
 
     #[test]
@@ -2684,7 +2692,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_scan_mapping_without_expression_returns_lql202_diagnostic() {
+    fn raw_scan_mapping_without_expression_returns_lql2003_diagnostic() {
         use crate::ir::PhysicalColumn;
 
         let columns = vec![TypedColumn {
@@ -2713,7 +2721,11 @@ mod tests {
         let bundle = render(&pipeline, Target::DuckDB)
             .expect_err("missing raw schema expression should return a diagnostic bundle");
         assert_eq!(bundle.diagnostics.len(), 1);
-        assert_eq!(bundle.diagnostics[0].code, "LQL202");
+        assert_eq!(
+            bundle.diagnostics[0].code,
+            DiagnosticCode::MissingRawSchemaExpression
+        );
+        assert_eq!(bundle.diagnostics[0].code, "LQL2003");
     }
 
     #[test]
@@ -2730,7 +2742,8 @@ mod tests {
         let bundle = finalize_parameters(&fragment, &mut ctx)
             .expect_err("out-of-bounds bind index should return a diagnostic bundle");
         assert_eq!(bundle.diagnostics.len(), 1);
-        assert_eq!(bundle.diagnostics[0].code, "LQL203");
+        assert_eq!(bundle.diagnostics[0].code, DiagnosticCode::InvalidBindIndex);
+        assert_eq!(bundle.diagnostics[0].code, "LQL2004");
     }
 
     #[test]

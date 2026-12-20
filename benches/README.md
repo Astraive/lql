@@ -10,7 +10,7 @@ Heavy database drivers are isolated in `harness/Cargo.toml` so default `cargo te
 
 ## 1. Compile Benchmarks & Heap Allocations
 
-Run the smoke check (verifies all positive queries compile with zero `LQL102` errors across DuckDB, ClickHouse, and PostgreSQL, and prints heap allocation metrics):
+Run the smoke check (verifies all positive queries compile with zero `LQL1002` errors across DuckDB, ClickHouse, and PostgreSQL, and prints heap allocation metrics):
 
 ```bash
 cargo bench --bench lql_bench -- --test

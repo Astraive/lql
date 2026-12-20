@@ -281,10 +281,10 @@ fn unified_field_policy_and_scan_pruning_match_across_entry_points_and_targets()
 
         // Explicit references to schema-private child, its parent, raw, and wildcard fail consistently.
         for (query, expected_code) in [
-            ("from events | project user.email", "LQL120"),
-            ("from events | project user", "LQL120"),
-            ("from events | project raw", "LQL120"),
-            ("from events | project *", "LQL123"),
+            ("from events | project user.email", "LQL1200"),
+            ("from events | project user", "LQL1200"),
+            ("from events | project raw", "LQL1200"),
+            ("from events | project *", "LQL1203"),
         ] {
             let direct = render_query_with_options(
                 query,
@@ -340,7 +340,14 @@ fn unified_field_policy_and_scan_pruning_match_across_entry_points_and_targets()
             let rpc =
                 rpc_compile_with_schema(query, rpc_target, None, Some(schema_doc.clone()), None);
             assert!(!rpc_accepted(&rpc), "{target:?} {query}: {rpc}");
-            assert_eq!(rpc["error"]["diagnostics"][0]["code"], expected_code);
+            assert_eq!(
+                rpc["error"]["diagnostics"][0]["code"],
+                validated.diagnostics[0].legacy_code()
+            );
+            assert_eq!(
+                rpc["error"]["diagnostics"][0]["canonical_code"],
+                expected_code
+            );
         }
 
         // Unprojected query under schema sensitivity prunes user, user.email, and raw consistently.
@@ -439,7 +446,11 @@ fn policy_max_parameters_counts_supplied_keys_while_compile_limits_caps_referenc
         &lql::CompileLimits::default(),
     )
     .expect_err("two supplied keys above policy.max_parameters must fail compile");
-    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert_eq!(
+        err.diagnostics[0].code,
+        lql::DiagnosticCode::ParameterLimitExceeded
+    );
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
     assert!(err
         .to_string()
         .contains("parameter count exceeds policy limit"));
@@ -450,7 +461,11 @@ fn policy_max_parameters_counts_supplied_keys_while_compile_limits_caps_referenc
         &lql::CompileLimits::default(),
     )
     .expect_err("two supplied keys above policy.max_parameters must fail check");
-    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert_eq!(
+        err.diagnostics[0].code,
+        lql::DiagnosticCode::ParameterLimitExceeded
+    );
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
     assert!(err
         .to_string()
         .contains("parameter count exceeds policy limit"));
@@ -462,7 +477,11 @@ fn policy_max_parameters_counts_supplied_keys_while_compile_limits_caps_referenc
         &lql::CompileLimits::default(),
     )
     .expect_err("two supplied keys above policy.max_parameters must fail explain");
-    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert_eq!(
+        err.diagnostics[0].code,
+        lql::DiagnosticCode::ParameterLimitExceeded
+    );
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
     assert!(err
         .to_string()
         .contains("parameter count exceeds policy limit"));
@@ -477,12 +496,20 @@ fn policy_max_parameters_counts_supplied_keys_while_compile_limits_caps_referenc
 
     let err = lql::compile_with_options_and_limits(reused_query, &compile_opts, &tight_limits)
         .expect_err("repeated references above max_parameter_references must fail compile");
-    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert_eq!(
+        err.diagnostics[0].code,
+        lql::DiagnosticCode::ParameterLimitExceeded
+    );
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
     assert!(err.to_string().contains("exceeds compile limit of 2"));
 
     let err = lql::check_with_options_and_limits(reused_query, &compile_opts, &tight_limits)
         .expect_err("repeated references above max_parameter_references must fail check");
-    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert_eq!(
+        err.diagnostics[0].code,
+        lql::DiagnosticCode::ParameterLimitExceeded
+    );
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
     assert!(err.to_string().contains("exceeds compile limit of 2"));
 
     let err = lql::explain_with_parameters_and_limits(
@@ -492,7 +519,11 @@ fn policy_max_parameters_counts_supplied_keys_while_compile_limits_caps_referenc
         &tight_limits,
     )
     .expect_err("repeated references above max_parameter_references must fail explain");
-    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert_eq!(
+        err.diagnostics[0].code,
+        lql::DiagnosticCode::ParameterLimitExceeded
+    );
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
     assert!(err.to_string().contains("exceeds compile limit of 2"));
 }
 
@@ -512,7 +543,8 @@ fn policy_max_time_ms_triggers_structured_timeout_diagnostic() {
         policy,
     )
     .unwrap_err();
-    assert_eq!(err.diagnostics[0].code, "LQL124");
+    assert_eq!(err.diagnostics[0].code, lql::DiagnosticCode::CompileTimeout);
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL124");
     assert!(err.to_string().contains("time limit"));
 
     // Also verify real wall-clock timeout (1ms) via JSON-parsed policy on a large adversarial query
@@ -530,7 +562,7 @@ fn policy_max_time_ms_triggers_structured_timeout_diagnostic() {
         max_tokens: 100_000,
         ..lql::CompileLimits::default()
     };
-    // Verify either it times out with LQL124 (on slower hardware) or succeeds cleanly without panicking.
+    // Verify either it times out with LQL1205/LQL124 (on slower hardware) or succeeds cleanly without panicking.
     if let Err(bundle) = lql::render_query_with_options_and_limits(
         &big_query,
         Target::DuckDB,
@@ -540,7 +572,11 @@ fn policy_max_time_ms_triggers_structured_timeout_diagnostic() {
         policy,
         &limits,
     ) {
-        assert_eq!(bundle.diagnostics[0].code, "LQL124");
+        assert_eq!(
+            bundle.diagnostics[0].code,
+            lql::DiagnosticCode::CompileTimeout
+        );
+        assert_eq!(bundle.diagnostics[0].code.legacy_code(), "LQL124");
     }
 }
 
@@ -561,7 +597,8 @@ fn wasm_adapter_enforces_limits_uniform_json_errors_and_panic_recovery() {
         let diagnostics: Vec<lql::Diagnostic> =
             serde_json::from_str(&err_json).expect("WASM error must be JSON Diagnostic[]");
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].code, "LQL005");
+        assert_eq!(diagnostics[0].code, lql::DiagnosticCode::InputTooLarge);
+        assert_eq!(diagnostics[0].code.legacy_code(), "LQL005");
     }
 
     // 2. Syntax/semantic errors return uniform structured JSON diagnostics across all three exports.
@@ -576,15 +613,17 @@ fn wasm_adapter_enforces_limits_uniform_json_errors_and_panic_recovery() {
         let diagnostics: Vec<lql::Diagnostic> =
             serde_json::from_str(&err_json).expect("WASM error must be JSON Diagnostic[]");
         assert!(!diagnostics.is_empty());
-        assert_eq!(diagnostics[0].code, "LQL001");
+        assert_eq!(diagnostics[0].code, lql::DiagnosticCode::UnexpectedChar);
+        assert_eq!(diagnostics[0].code.legacy_code(), "LQL001");
     }
 
-    // 3. Internal panic is caught at the adapter boundary and returned as a structured LQL900 diagnostic.
+    // 3. Internal panic is caught at the adapter boundary and returned as a structured LQL9000/LQL900 diagnostic.
     let panic_json = lql::wasm_adapter::run_guarded(|| panic!("simulated wasm panic")).unwrap_err();
     let diagnostics: Vec<lql::Diagnostic> =
         serde_json::from_str(&panic_json).expect("panic error must be JSON Diagnostic[]");
     assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].code, "LQL900");
+    assert_eq!(diagnostics[0].code, lql::DiagnosticCode::InternalError);
+    assert_eq!(diagnostics[0].code.legacy_code(), "LQL900");
     assert!(diagnostics[0].message.contains("simulated wasm panic"));
 }
 
@@ -654,10 +693,18 @@ fn compile_limits_contract_enforces_provided_key_cap_reference_cap_and_snippet_o
     options.parameters = two_keys.clone();
     let err = lql::compile_with_options_and_limits("from events", &options, &tight_limits)
         .expect_err("provided keys above max_parameter_references must fail compile");
-    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert_eq!(
+        err.diagnostics[0].code,
+        lql::DiagnosticCode::ParameterLimitExceeded
+    );
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
     let err = lql::check_with_options_and_limits("from events", &options, &tight_limits)
         .expect_err("provided keys above max_parameter_references must fail check");
-    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert_eq!(
+        err.diagnostics[0].code,
+        lql::DiagnosticCode::ParameterLimitExceeded
+    );
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
 
     // 2. Repeated $param reference cap via CompileLimits.max_parameter_references.
     let one_key = json!({"a": {"type": "string", "value": "x"}});
@@ -668,7 +715,11 @@ fn compile_limits_contract_enforces_provided_key_cap_reference_cap_and_snippet_o
         &tight_limits,
     )
     .expect_err("repeated references above max_parameter_references must fail compile");
-    assert_eq!(err.diagnostics[0].code, "LQL122");
+    assert_eq!(
+        err.diagnostics[0].code,
+        lql::DiagnosticCode::ParameterLimitExceeded
+    );
+    assert_eq!(err.diagnostics[0].code.legacy_code(), "LQL122");
 
     // 3. Diagnostic snippet option governs DiagnosticBundle::render_with_limits.
     let bad_query = "from events | where unknown_very_long_column_name = \"x\"";
@@ -680,7 +731,7 @@ fn compile_limits_contract_enforces_provided_key_cap_reference_cap_and_snippet_o
     .expect_err("unknown field should return structured diagnostic bundle");
     let rendered = err.render_with_limits(bad_query, &tight_limits);
     assert!(
-        rendered.contains("\"unknown_...\""),
+        rendered.contains("unknown_..."),
         "expected snippet truncated to 8 bytes: {rendered}"
     );
 }

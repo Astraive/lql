@@ -22,11 +22,11 @@ All scalar function names are matched case-insensitively during validation and S
 | `isempty` | Exact(1) | `bool` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` | `(COALESCE(x, '') = '')` |
 | `isnotempty` | Exact(1) | `bool` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` | `(COALESCE(x, '') != '')` |
 | `get` | Exact(2) | `dynamic` | `json_extract(obj, path)` | `JSONExtractRaw(obj, key)` | `(obj -> key)` |
-| `strlen` | Exact(1) | `int` | `LENGTH(s)` | `LENGTH(s)` | `LENGTH(s)` |
+| `strlen` | Exact(1) | `int` | `LENGTH(s)` | `lengthUTF8(s)` | `LENGTH(s)` |
 | `tolower` | Exact(1) | `string` | `LOWER(s)` | `LOWER(s)` | `LOWER(s)` |
 | `toupper` | Exact(1) | `string` | `UPPER(s)` | `UPPER(s)` | `UPPER(s)` |
 | `trim` | Exact(1) | `string` | `TRIM(s)` | `TRIM(s)` | `TRIM(s)` |
-| `substring` | Exact(3) | `string` | `SUBSTRING(s, start, len)` | `substring(s, start, len)` | `SUBSTRING(s, start, len)` |
+| `substring` | Exact(3) | `string` | `SUBSTRING(s, start, len)` | `substringUTF8(s, start, len)` | `SUBSTRING(s, start, len)` |
 | `replace` | Exact(3) | `string` | `REPLACE(s, old, new)` | `replaceAll(s, old, new)` | `REPLACE(s, old, new)` |
 | `split` | Exact(2) | `array` | `STRING_SPLIT(s, delim)` | `splitByString(delim, s)` | `string_to_array(s, delim)` |
 | `array_length` | Exact(1) | `int` | `ARRAY_LENGTH(a)` | `length(a)` | `CARDINALITY(a)` |

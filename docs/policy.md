@@ -32,9 +32,11 @@
 | `max_result_rows` | `usize \| null` | `null` | When set (must be `> 0`), appends a `RelationNode::Limit(max_result_rows)` wrapper around the compiled pipeline. |
 | `max_complexity` | `usize \| null` | `null` | When set (must be `> 0`), rejects pipelines with `statements.len() > max_complexity`. |
 | `max_time_ms` | `u64 \| null` | `null` | When set, must be `> 0`. Reserved for caller/executor timeout budgets; validated at policy parse time. |
-| `max_parameters` | `usize \| null` | `null` | When set (must be `> 0`), rejects requests where the number of entries in `parameters` exceeds `max_parameters`. |
+| `max_parameters` | `usize \| null` | `null` | When set (must be `> 0`), rejects requests where supplied parameter keys exceed `max_parameters`. Rendered SQL bind parameters are independently hard-capped at `10,000` by default. |
+| `max_sql_bytes` | `usize \| null` | `null` | When set (must be `> 0`), caps rendered SQL byte length (defaults to `1 MiB`). |
+| `max_ast_nodes` | `usize \| null` | `null` | When set (must be `> 0`), caps total AST expression nodes during analysis (defaults to `32,768`). |
 
-Setting any numeric limit (`max_result_rows`, `max_complexity`, `max_time_ms`, `max_parameters`) to `0` fails policy validation.
+Setting any numeric limit (`max_result_rows`, `max_complexity`, `max_time_ms`, `max_parameters`, `max_sql_bytes`, `max_ast_nodes`) to `0` fails policy validation.
 
 ## 2. Wildcard and Derived-Field Rules
 
@@ -49,9 +51,10 @@ Setting any numeric limit (`max_result_rows`, `max_complexity`, `max_time_ms`, `
 | `LQL110` | `from <source>` is not declared in the schema or not listed in `allowed_sources` |
 | `LQL120` | Query references a field listed in `sensitive_fields` |
 | `LQL121` | Query references a source field not permitted by `allowed_fields` |
-| `LQL122` | Supplied parameter count exceeds `max_parameters` |
+| `LQL122` | Supplied parameter keys exceed `max_parameters`, `$param` references exceed compile limit, or rendered bind parameters exceed default `10,000` |
 | `LQL123` | Wildcard projection (`*`) used while `allowed_fields` or `sensitive_fields` is configured |
-| `LQL103` | Pipeline stage count exceeds `max_complexity` |
+| `LQL124` | Rendered SQL output exceeds `max_sql_bytes` (or default `1 MiB`) |
+| `LQL125` | Pipeline stage count exceeds `max_complexity` or AST expression node count exceeds `max_ast_nodes` (or default `32,768`) |
 
 ## 4. Trusted vs. Untrusted Entry Points
 

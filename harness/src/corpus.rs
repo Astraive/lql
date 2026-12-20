@@ -342,11 +342,11 @@ pub fn diagnostic_corpus() -> Vec<DiagnosticCase> {
             expected_code: "LQL121",
         },
         DiagnosticCase {
-            name: "policy_max_complexity_lql103",
+            name: "policy_max_complexity_lql125",
             lql: r#"from events | where level = "error" | where service = "checkout" | limit 10"#,
             parameters: Value::Null,
             policy: complexity_policy,
-            expected_code: "LQL103",
+            expected_code: "LQL125",
         },
         DiagnosticCase {
             name: "policy_max_parameters_lql122",

@@ -4179,7 +4179,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT q.`event_id` AS `event_id`, q.`x` AS `x` FROM (SELECT q.`event_id` AS `event_id`, NULL AS `x` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q) AS q",
+        "sql": "SELECT q.`event_id` AS `event_id`, q.`x` AS `x` FROM (SELECT q.*, NULL AS `x` FROM (SELECT * FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -4205,7 +4205,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"x\" AS \"x\" FROM (SELECT q.\"event_id\" AS \"event_id\", NULL AS \"x\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"x\" AS \"x\" FROM (SELECT q.*, NULL AS \"x\" FROM (SELECT * FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -4231,7 +4231,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"x\" AS \"x\" FROM (SELECT q.\"event_id\" AS \"event_id\", NULL AS \"x\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q) AS q",
+        "sql": "SELECT q.\"event_id\" AS \"event_id\", q.\"x\" AS \"x\" FROM (SELECT q.*, NULL AS \"x\" FROM (SELECT * FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q) AS q",
         "parameters": [
           {
             "logical_type": "string",
@@ -5005,7 +5005,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`a` AS `a` FROM (SELECT q.`event_id` AS `event_id`, (q.`duration_ms` * {p0:Int64}) AS `a` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p1:Int64}",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`a` AS `a` FROM (SELECT q.*, (q.`duration_ms` * {p0:Int64}) AS `a` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p1:Int64}",
         "parameters": [
           {
             "logical_type": "int",
@@ -5035,7 +5035,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"a\" AS \"a\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * ?) AS \"a\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"a\" AS \"a\" FROM (SELECT q.*, (q.\"duration_ms\" * ?) AS \"a\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
         "parameters": [
           {
             "logical_type": "int",
@@ -5065,7 +5065,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"a\" AS \"a\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * $1) AS \"a\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $2",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"a\" AS \"a\" FROM (SELECT q.*, (q.\"duration_ms\" * $1) AS \"a\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $2",
         "parameters": [
           {
             "logical_type": "int",
@@ -5097,7 +5097,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service`, (q.`duration_ms` / q.`status_code`) AS `ratio` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service`, `loza_events`.`status_code` AS `status_code` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p0:Int64}",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.*, (q.`duration_ms` / q.`status_code`) AS `ratio` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id`, `loza_events`.`service` AS `service`, `loza_events`.`status_code` AS `status_code` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p0:Int64}",
         "parameters": [
           {
             "logical_type": "int",
@@ -5123,7 +5123,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", (q.\"duration_ms\" / q.\"status_code\") AS \"ratio\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.*, (q.\"duration_ms\" / q.\"status_code\") AS \"ratio\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\", \"events\".\"service\" AS \"service\", \"events\".\"status_code\" AS \"status_code\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
         "parameters": [
           {
             "logical_type": "int",
@@ -5149,7 +5149,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", (CAST(q.\"duration_ms\" AS DOUBLE PRECISION) / q.\"status_code\") AS \"ratio\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\", \"loza_events\".\"status_code\" AS \"status_code\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $1",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.*, (CAST(q.\"duration_ms\" AS DOUBLE PRECISION) / q.\"status_code\") AS \"ratio\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\", \"loza_events\".\"service\" AS \"service\", \"loza_events\".\"status_code\" AS \"status_code\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $1",
         "parameters": [
           {
             "logical_type": "int",
@@ -5349,7 +5349,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.`event_id` AS `event_id`, {p0:String} AS `service` FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p1:Int64}",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service` FROM (SELECT q.*, {p0:String} AS `service` FROM (SELECT `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p1:Int64}",
         "parameters": [
           {
             "logical_type": "string",
@@ -5379,7 +5379,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", ? AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.*, ? AS \"service\" FROM (SELECT \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
         "parameters": [
           {
             "logical_type": "string",
@@ -5409,7 +5409,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.\"event_id\" AS \"event_id\", $1 AS \"service\" FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $2",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\" FROM (SELECT q.*, $1 AS \"service\" FROM (SELECT \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $2",
         "parameters": [
           {
             "logical_type": "string",
@@ -5903,7 +5903,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`doubled` AS `doubled` FROM (SELECT q.`event_id` AS `event_id`, (q.`duration_ms` * {p0:Int64}) AS `doubled` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p1:Int64}",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`doubled` AS `doubled` FROM (SELECT q.*, (q.`duration_ms` * {p0:Int64}) AS `doubled` FROM (SELECT * FROM (SELECT `loza_events`.`duration_ms` AS `duration_ms`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE (q.`duration_ms` IS NOT NULL)) AS q) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p1:Int64}",
         "parameters": [
           {
             "logical_type": "int",
@@ -5933,7 +5933,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"doubled\" AS \"doubled\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * ?) AS \"doubled\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"doubled\" AS \"doubled\" FROM (SELECT q.*, (q.\"duration_ms\" * ?) AS \"doubled\" FROM (SELECT * FROM (SELECT \"events\".\"duration_ms\" AS \"duration_ms\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
         "parameters": [
           {
             "logical_type": "int",
@@ -5963,7 +5963,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"doubled\" AS \"doubled\" FROM (SELECT q.\"event_id\" AS \"event_id\", (q.\"duration_ms\" * $1) AS \"doubled\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $2",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"doubled\" AS \"doubled\" FROM (SELECT q.*, (q.\"duration_ms\" * $1) AS \"doubled\" FROM (SELECT * FROM (SELECT \"loza_events\".\"duration_ms\" AS \"duration_ms\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE (q.\"duration_ms\" IS NOT NULL)) AS q) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $2",
         "parameters": [
           {
             "logical_type": "int",
@@ -6389,7 +6389,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT q.`bucket` AS `bucket`, COUNT(*) AS `cnt` FROM (SELECT toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64})) AS `bucket` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS q GROUP BY q.`bucket`) AS q ORDER BY q.`bucket` ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT q.`bucket` AS `bucket`, COUNT(*) AS `cnt` FROM (SELECT q.*, toStartOfInterval(q.`timestamp`, toIntervalHour({p0:Int64})) AS `bucket` FROM (SELECT `loza_events`.`timestamp` AS `timestamp` FROM `loza_events`) AS q) AS q GROUP BY q.`bucket`) AS q ORDER BY q.`bucket` ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",
@@ -6415,7 +6415,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT q.*, time_bucket((? * INTERVAL '1 hour'), q.\"timestamp\") AS \"bucket\" FROM (SELECT \"events\".\"timestamp\" AS \"timestamp\" FROM \"events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",
@@ -6441,7 +6441,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"bucket\" FROM (SELECT \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT q.\"bucket\" AS \"bucket\", COUNT(*) AS \"cnt\" FROM (SELECT q.*, date_bin(($1 * INTERVAL '1 hour'), q.\"timestamp\", TIMESTAMP 'epoch') AS \"bucket\" FROM (SELECT \"loza_events\".\"timestamp\" AS \"timestamp\" FROM \"loza_events\") AS q) AS q GROUP BY 1) AS q ORDER BY q.\"bucket\" ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "duration",

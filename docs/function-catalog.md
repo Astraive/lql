@@ -24,7 +24,7 @@ All scalar function names are matched case-insensitively during validation and S
 | `trim` | Exact(1) | `string` | `TRIM(s)` | `TRIM(s)` | `TRIM(s)` |
 | `substring` | Exact(3) | `string` | `SUBSTRING(s, start, len)` | `substringUTF8(s, start, len)` | `SUBSTRING(s, start, len)` |
 | `replace` | Exact(3) | `string` | `REPLACE(s, old, new)` | `replaceAll(s, old, new)` | `REPLACE(s, old, new)` |
-| `split` | Exact(2) | `array` | `STRING_SPLIT(s, delim)` | `splitByString(delim, s)` | `string_to_array(s, delim)` |
+| `split` | Exact(2) | `array` | `STRING_SPLIT(s, delim)` | `if(isNull(s) OR isNull(delim), emptyArrayString(), splitByString(ifNull(delim, ''), ifNull(s, '')))` | `string_to_array(s, delim)` |
 | `array_length` | Exact(1) | `int` | `ARRAY_LENGTH(a)` | `length(a)` | `CARDINALITY(a)` |
 | `typeof` | Exact(1) | `string` | `TYPEOF(x)` | `toTypeName(x)` | `pg_typeof(x)` |
 | `to_string` | Exact(1) | `string` | `CAST(x AS VARCHAR)` | `toString(x)` | `CAST(x AS TEXT)` |

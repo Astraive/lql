@@ -237,14 +237,21 @@ fn aggregate_emits_group_aliases_and_single_bind_parameter_on_clickhouse() {
 
     let clickhouse = render_query(query, Target::ClickHouse).unwrap();
     assert!(
-        clickhouse
-            .sql
-            .contains("toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `bin`, COUNT(*) AS `total`"),
+        clickhouse.sql.contains(
+            "toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `__lql_g_0`"
+        ),
         "{}",
         clickhouse.sql
     );
     assert!(
-        clickhouse.sql.contains("GROUP BY `bin`"),
+        clickhouse
+            .sql
+            .contains("SELECT b.`__lql_g_0` AS `bin`, COUNT(*) AS `total`"),
+        "{}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains("GROUP BY b.`__lql_g_0`"),
         "{}",
         clickhouse.sql
     );
@@ -275,12 +282,14 @@ fn aggregate_emits_aliases_for_multiple_group_columns_across_targets() {
     assert!(
         clickhouse
             .sql
-            .contains("AS `bin`, q.`service` AS `service`, COUNT(*) AS `count`"),
+            .contains("b.`__lql_g_0` AS `bin`, b.`__lql_g_1` AS `service`, COUNT(*) AS `count`"),
         "{}",
         clickhouse.sql
     );
     assert!(
-        clickhouse.sql.contains("GROUP BY `bin`, `service`"),
+        clickhouse
+            .sql
+            .contains("GROUP BY b.`__lql_g_0`, b.`__lql_g_1`"),
         "{}",
         clickhouse.sql
     );
@@ -347,7 +356,7 @@ fn timeseries_uses_single_bind_parameter_and_orders_by_timestamp_asc() {
         );
         assert_eq!(plan.parameters[0].value, json!(5));
         let expected_order = match target {
-            Target::ClickHouse => "ORDER BY `timestamp` ASC",
+            Target::ClickHouse => "ORDER BY b.`timestamp` ASC",
             Target::DuckDB | Target::PostgreSQL => r#"ORDER BY "timestamp" ASC"#,
         };
         assert!(
@@ -367,7 +376,7 @@ fn timeseries_uses_single_bind_parameter_and_orders_by_timestamp_asc() {
     assert!(
         clickhouse
             .sql
-            .contains("GROUP BY b.`timestamp` ORDER BY `timestamp` ASC"),
+            .contains("GROUP BY b.`timestamp` ORDER BY b.`timestamp` ASC"),
         "{}",
         clickhouse.sql
     );
@@ -687,6 +696,138 @@ fn cross_target_parity_corpus_matches_schema_and_bindings() {
         assert!(
             compile_to_postgres(query).is_ok(),
             "PostgreSQL inline failed: {query}"
+        );
+    }
+}
+
+#[test]
+fn explicit_loza_v1_schema_preserves_collector_object_and_enforces_scope_separately() {
+    let explicit_doc = json!({
+        "schema_version": "v1",
+        "source_revision": "https://github.com/Astraive/loza/spec/schemas/json/event.schema.json",
+        "sources": {
+            "events": {
+                "physical": "events",
+                "fields": [
+                    { "name": "event_id", "field_type": "string", "nullable": false, "structured": false, "physical": { "column": "event_id", "storage": "projection" } },
+                    { "name": "collector", "field_type": "object", "nullable": true, "structured": true, "physical": { "column": "raw", "storage": "raw" } },
+                    { "name": "collector.slug", "field_type": "string", "nullable": true, "structured": false, "physical": { "column": "raw", "storage": "raw" } },
+                    { "name": "environment", "field_type": "string", "nullable": true, "structured": false, "physical": { "column": "raw", "storage": "raw" } }
+                ]
+            }
+        }
+    });
+    let schema = Schema::from_document(&explicit_doc, "events").expect("valid explicit schema");
+
+    for target in Target::ALL {
+        // User projection preserves Object type on `collector` and String on nested `collector.slug`.
+        let proj = render_query_with_options(
+            "from events | project event_id, collector, collector.slug",
+            target,
+            &Value::Null,
+            &Value::Null,
+            schema.clone(),
+            QueryPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(proj.output_schema[1].name, "collector");
+        assert_eq!(proj.output_schema[1].field_type, ValueType::Object);
+        assert_eq!(proj.output_schema[2].name, "collector.slug");
+        assert_eq!(proj.output_schema[2].field_type, ValueType::String);
+
+        // User-authored `where collector = "col-a"` must fail type checking (Object vs String).
+        let err = render_query_with_options(
+            r#"from events | where collector = "col-a""#,
+            target,
+            &Value::Null,
+            &Value::Null,
+            schema.clone(),
+            QueryPolicy::default(),
+        )
+        .expect_err("user comparison of Object collector with string must fail");
+        assert_eq!(err.diagnostics[0].code, "LQL103");
+
+        // Synthetic trusted scope compiles cleanly, binds collector & environment as strings,
+        // and still preserves `collector: Object` in user projections.
+        let scoped = render_query_with_options(
+            "from events | project event_id, collector, collector.slug",
+            target,
+            &Value::Null,
+            &json!({ "collector": "col-a", "environment": "prod" }),
+            schema.clone(),
+            QueryPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(scoped.output_schema[1].field_type, ValueType::Object);
+        assert_eq!(scoped.output_schema[2].field_type, ValueType::String);
+        assert_eq!(scoped.parameters.len(), 2);
+        assert_eq!(scoped.parameters[0].value, json!("col-a"));
+        assert_eq!(scoped.parameters[0].logical_type, ValueType::String);
+        assert_eq!(scoped.parameters[1].value, json!("prod"));
+        assert_eq!(scoped.parameters[1].logical_type, ValueType::String);
+        assert_eq!(
+            count_placeholders(&scoped.sql, target),
+            scoped.parameters.len(),
+            "{target:?}: {}",
+            scoped.sql
+        );
+    }
+}
+
+#[test]
+fn clickhouse_group_by_alias_collision_avoids_ambiguity_and_param_duplication() {
+    let cases = [
+        (
+            "from events | extend bin = 5 | summarize count() by bin(timestamp, 5m) | sort bin asc",
+            1usize,
+            "GROUP BY b.`__lql_g_0`",
+        ),
+        (
+            "from events | extend bin = 5 | where bin > 0 | summarize count() by bin(timestamp, 5m) | sort bin asc",
+            3usize,
+            "GROUP BY b.`__lql_g_0`",
+        ),
+        (
+            "from events | extend bin = 5 | summarize total = sum(bin), c = count() by bin(timestamp, 5m) | sort bin asc",
+            2usize,
+            "GROUP BY b.`__lql_g_0`",
+        ),
+        (
+            "from events | extend bin = 5 | where bin > 0 | summarize p50(duration_ms), p95(duration_ms) by bin(timestamp, 5m) | sort bin asc",
+            5usize,
+            "GROUP BY b.`__lql_g_0`",
+        ),
+        (
+            "from events | extend __lql_g_0 = 5 | summarize total = sum(__lql_g_0), c = count() by bin(timestamp, 5m) | sort bin asc",
+            2usize,
+            "GROUP BY b.`__lql_g_0_`",
+        ),
+        (
+            "from events | summarize count() by service, level | sort service asc, level asc",
+            0usize,
+            "GROUP BY q.`service`, q.`level`",
+        ),
+    ];
+
+    for (query, expected_params, expected_group_by) in cases {
+        let clickhouse = render_query(query, Target::ClickHouse)
+            .unwrap_or_else(|err| panic!("ClickHouse failed for `{query}`: {err}"));
+        assert!(
+            clickhouse.sql.contains(expected_group_by),
+            "expected `{expected_group_by}` in ClickHouse SQL for `{query}`: {}",
+            clickhouse.sql
+        );
+        assert_eq!(
+            clickhouse.parameters.len(),
+            expected_params,
+            "unexpected parameter count for `{query}`: {:?}",
+            clickhouse.parameters
+        );
+        assert_eq!(
+            count_placeholders(&clickhouse.sql, Target::ClickHouse),
+            clickhouse.parameters.len(),
+            "ClickHouse placeholder/parameter mismatch for `{query}`: {}",
+            clickhouse.sql
         );
     }
 }

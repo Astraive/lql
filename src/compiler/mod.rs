@@ -284,12 +284,69 @@ fn render_relation(
             RelationNode::Filter {
                 input, predicate, ..
             } => {
-                let predicate_sql = render_expr(predicate, ctx, "q", input.columns())?;
-                let mut sql = SqlFragment::literal("SELECT * FROM (");
-                sql.push_fragment(inner);
-                sql.push_str(") AS q WHERE ");
-                sql.push_fragment(predicate_sql);
-                sql
+                if let RelationNode::Scan {
+                    source,
+                    columns: scan_columns,
+                    physical_columns,
+                    ..
+                } = input.as_ref()
+                {
+                    if let Some((collector_value, remaining_predicate)) =
+                        extract_raw_collector_scope_predicate(
+                            predicate,
+                            scan_columns,
+                            physical_columns,
+                        )
+                    {
+                        let collector_mapping = physical_columns
+                            .iter()
+                            .find(|mapping| {
+                                mapping.logical == "collector" && mapping.storage == "raw"
+                            })
+                            .expect("raw collector mapping verified");
+                        let scope_expr =
+                            raw_collector_scope_expr(source, collector_mapping, ctx.target);
+                        let placeholder = bind(ctx, ValueType::String, json!(collector_value));
+                        let mut filtered_scan = inner;
+                        filtered_scan.push_str(" WHERE (");
+                        filtered_scan.push_str(&scope_expr);
+                        filtered_scan.push_str(" = ");
+                        filtered_scan.push_fragment(placeholder);
+                        filtered_scan.push_str(")");
+                        if let Some(remaining) = remaining_predicate {
+                            let remaining_typed = TypedExpr {
+                                expr: remaining.clone(),
+                                field_type: ValueType::Bool,
+                                nullable: true,
+                                symbol: None,
+                                span: predicate.span,
+                            };
+                            let predicate_sql =
+                                render_expr(&remaining_typed, ctx, "q", input.columns())?;
+                            let mut sql = SqlFragment::literal("SELECT * FROM (");
+                            sql.push_fragment(filtered_scan);
+                            sql.push_str(") AS q WHERE ");
+                            sql.push_fragment(predicate_sql);
+                            sql
+                        } else {
+                            filtered_scan
+                        }
+                    } else {
+                        let predicate_sql = render_expr(predicate, ctx, "q", input.columns())?;
+                        let mut sql = SqlFragment::literal("SELECT * FROM (");
+                        sql.push_fragment(inner);
+                        sql.push_str(") AS q WHERE ");
+                        sql.push_fragment(predicate_sql);
+                        sql
+                    }
+                } else {
+                    let predicate_sql = render_expr(predicate, ctx, "q", input.columns())?;
+                    let mut sql = SqlFragment::literal("SELECT * FROM (");
+                    sql.push_fragment(inner);
+                    sql.push_str(") AS q WHERE ");
+                    sql.push_fragment(predicate_sql);
+                    sql
+                }
             }
             RelationNode::Extend {
                 input,
@@ -433,7 +490,7 @@ fn render_relation(
                         sql.push_str(&format!(") AS {ts_col} FROM ("));
                         sql.push_fragment(inner);
                         sql.push_str(&format!(
-                            ") AS q) AS b GROUP BY b.{ts_col} ORDER BY {ts_col} ASC"
+                            ") AS q) AS b GROUP BY b.{ts_col} ORDER BY b.{ts_col} ASC"
                         ));
                         sql
                     }
@@ -556,14 +613,51 @@ fn render_aggregate_relation(
     let has_pg_last = !pg_last_args.is_empty();
     let needs_outer = has_batched_percentiles || has_pg_last;
 
-    let group_exprs = groups
-        .iter()
-        .map(|expr| render_expr(expr, ctx, "q", input_columns))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut source_alias = "q";
+    let mut inner_source = inner;
+    let group_exprs = if ctx.target == Target::ClickHouse && !groups.is_empty() {
+        let all_direct_columns = groups
+            .iter()
+            .all(|expr| is_direct_input_column(expr, input_columns));
+        let rendered_groups = groups
+            .iter()
+            .map(|expr| render_expr(expr, ctx, "q", input_columns))
+            .collect::<Result<Vec<_>, _>>()?;
+        if all_direct_columns {
+            rendered_groups
+        } else {
+            let mut derived_selects = Vec::with_capacity(groups.len() + 1);
+            if !input_columns.is_empty() {
+                derived_selects.push(SqlFragment::literal("q.*"));
+            }
+            let mut refs = Vec::with_capacity(groups.len());
+            for (index, expr) in rendered_groups.into_iter().enumerate() {
+                let internal_name = fresh_group_alias(index, input_columns, columns);
+                let quoted_internal = quote_identifier(&internal_name, ctx.target);
+                let mut item = expr;
+                item.push_str(" AS ");
+                item.push_str(&quoted_internal);
+                derived_selects.push(item);
+                refs.push(SqlFragment::literal(format!("b.{quoted_internal}")));
+            }
+            let mut derived = SqlFragment::literal("SELECT ");
+            derived.push_joined(&derived_selects, ", ");
+            derived.push_str(" FROM (");
+            derived.push_fragment(inner_source);
+            derived.push_str(") AS q");
+            inner_source = derived;
+            source_alias = "b";
+            refs
+        }
+    } else {
+        groups
+            .iter()
+            .map(|expr| render_expr(expr, ctx, "q", input_columns))
+            .collect::<Result<Vec<_>, _>>()?
+    };
 
     if !needs_outer {
         let mut values = Vec::with_capacity(groups.len() + aggregations.len());
-        let mut group_aliases = Vec::with_capacity(groups.len());
         for (index, expr) in group_exprs.iter().enumerate() {
             let alias_name = columns
                 .get(index)
@@ -575,24 +669,23 @@ fn render_aggregate_relation(
             item.push_str(" AS ");
             item.push_str(&quoted_alias);
             values.push(item);
-            group_aliases.push(quoted_alias);
         }
         values.extend(
             aggregations
                 .iter()
-                .map(|agg| render_aggregate(agg, ctx, "q", input_columns))
+                .map(|agg| render_aggregate(agg, ctx, source_alias, input_columns))
                 .collect::<Result<Vec<_>, _>>()?,
         );
         let mut sql = SqlFragment::literal("SELECT ");
         sql.push_joined(&values, ", ");
         sql.push_str(" FROM (");
-        sql.push_fragment(inner);
-        sql.push_str(") AS q");
+        sql.push_fragment(inner_source);
+        sql.push_str(&format!(") AS {source_alias}"));
         if !groups.is_empty() {
             sql.push_str(" GROUP BY ");
             match ctx.target {
                 Target::ClickHouse => {
-                    sql.push_str(&group_aliases.join(", "));
+                    sql.push_joined(&group_exprs, ", ");
                 }
                 Target::DuckDB | Target::PostgreSQL => {
                     let ordinals = (1..=groups.len())
@@ -632,7 +725,7 @@ fn render_aggregate_relation(
         let out_alias = quote_identifier(&agg.alias, ctx.target);
         match plan {
             AggPlan::Direct => {
-                let mut expr_sql = render_aggregate_expr(agg, ctx, "q", input_columns)?;
+                let mut expr_sql = render_aggregate_expr(agg, ctx, source_alias, input_columns)?;
                 let inner_alias = quote_identifier(&format!("__lql_agg_{idx}"), ctx.target);
                 expr_sql.push_str(" AS ");
                 expr_sql.push_str(&inner_alias);
@@ -649,7 +742,7 @@ fn render_aggregate_relation(
                     existing.clone()
                 } else {
                     let batch = &percentile_batches[*batch_index];
-                    let target_expr = render_expr(batch.arg, ctx, "q", input_columns)?;
+                    let target_expr = render_expr(batch.arg, ctx, source_alias, input_columns)?;
                     let placeholders = batch
                         .members
                         .iter()
@@ -697,7 +790,7 @@ fn render_aggregate_relation(
                     existing.clone()
                 } else {
                     let target_expr =
-                        render_expr(pg_last_args[*last_index], ctx, "q", input_columns)?;
+                        render_expr(pg_last_args[*last_index], ctx, source_alias, input_columns)?;
                     let alias = quote_identifier(&format!("__lql_last_{last_index}"), ctx.target);
                     let mut last_sql = SqlFragment::wrap("array_agg(", target_expr, ")");
                     last_sql.push_str(" AS ");
@@ -716,8 +809,8 @@ fn render_aggregate_relation(
     let mut inner_sql = SqlFragment::literal("SELECT ");
     inner_sql.push_joined(&inner_selects, ", ");
     inner_sql.push_str(" FROM (");
-    inner_sql.push_fragment(inner);
-    inner_sql.push_str(") AS q");
+    inner_sql.push_fragment(inner_source);
+    inner_sql.push_str(&format!(") AS {source_alias}"));
     if !groups.is_empty() {
         inner_sql.push_str(" GROUP BY ");
         match ctx.target {
@@ -740,6 +833,106 @@ fn render_aggregate_relation(
     out.push_fragment(inner_sql);
     out.push_str(") AS a");
     Ok(out)
+}
+
+fn is_direct_input_column(expr: &TypedExpr, input_columns: &[TypedColumn]) -> bool {
+    let mut current = &expr.expr;
+    while let Expr::Alias { expr: inner, .. } = current {
+        current = inner;
+    }
+    matches!(current, Expr::Column(name) if input_columns.iter().any(|column| column.name == *name))
+}
+
+fn fresh_group_alias(
+    index: usize,
+    input_columns: &[TypedColumn],
+    output_columns: &[TypedColumn],
+) -> String {
+    let mut candidate = format!("__lql_g_{index}");
+    while input_columns.iter().any(|column| column.name == candidate)
+        || output_columns.iter().any(|column| column.name == candidate)
+    {
+        candidate.push('_');
+    }
+    candidate
+}
+
+fn match_collector_eq_string(expr: &Expr) -> Option<&str> {
+    if let Expr::BinaryOp {
+        left,
+        op: BinOp::Eq,
+        right,
+    } = expr
+    {
+        if let (Expr::Column(col), Expr::Literal(Literal::String(value))) =
+            (left.as_ref(), right.as_ref())
+        {
+            if col == "collector" {
+                return Some(value.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn extract_raw_collector_scope_predicate<'a>(
+    predicate: &'a TypedExpr,
+    scan_columns: &[TypedColumn],
+    physical_columns: &[PhysicalColumn],
+) -> Option<(&'a str, Option<&'a Expr>)> {
+    let has_object_collector = scan_columns
+        .iter()
+        .any(|column| column.name == "collector" && column.field_type == ValueType::Object);
+    if !has_object_collector {
+        return None;
+    }
+    let has_raw_collector = physical_columns
+        .iter()
+        .any(|mapping| mapping.logical == "collector" && mapping.storage == "raw");
+    if !has_raw_collector {
+        return None;
+    }
+    if let Some(value) = match_collector_eq_string(&predicate.expr) {
+        return Some((value, None));
+    }
+    if let Expr::BinaryOp {
+        left,
+        op: BinOp::And,
+        right,
+    } = &predicate.expr
+    {
+        if let Some(value) = match_collector_eq_string(left) {
+            return Some((value, Some(right.as_ref())));
+        }
+    }
+    None
+}
+
+fn raw_collector_scope_expr(source: &str, mapping: &PhysicalColumn, target: Target) -> String {
+    let table = quote_identifier(source, target);
+    let raw_col = quote_identifier(&mapping.physical, target);
+    let default_raw_expr = format!("{table}.{raw_col}");
+    let raw_expr = match target {
+        Target::DuckDB => mapping
+            .expression
+            .as_deref()
+            .and_then(|expr| expr.split_once("json_extract("))
+            .and_then(|(_, rest)| rest.split_once(", '$.collector')"))
+            .map(|(inner, _)| inner)
+            .unwrap_or(default_raw_expr.as_str()),
+        Target::ClickHouse | Target::PostgreSQL => default_raw_expr.as_str(),
+    };
+    match target {
+        Target::DuckDB => format!(
+            "CASE WHEN json_valid({raw_expr}) THEN CASE WHEN json_type(json_extract({raw_expr}, '$.collector')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector') WHEN json_type(json_extract({raw_expr}, '$.collector')) = 'OBJECT' THEN COALESCE(CASE WHEN json_type(json_extract({raw_expr}, '$.collector.slug')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.slug') END, CASE WHEN json_type(json_extract({raw_expr}, '$.collector.id')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.id') END, CASE WHEN json_type(json_extract({raw_expr}, '$.collector.name')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.name') END) END END"
+        ),
+        Target::ClickHouse => format!(
+            "multiIf(JSONType({raw_expr}, 'collector') = 'String', JSONExtract({raw_expr}, 'collector', 'Nullable(String)'), JSONType({raw_expr}, 'collector') = 'Object', coalesce(if(JSONType({raw_expr}, 'collector', 'slug') = 'String', JSONExtract({raw_expr}, 'collector', 'slug', 'Nullable(String)'), NULL), if(JSONType({raw_expr}, 'collector', 'id') = 'String', JSONExtract({raw_expr}, 'collector', 'id', 'Nullable(String)'), NULL), if(JSONType({raw_expr}, 'collector', 'name') = 'String', JSONExtract({raw_expr}, 'collector', 'name', 'Nullable(String)'), NULL)), NULL)"
+        ),
+        Target::PostgreSQL => format!(
+            "CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector') = 'string' THEN ({raw_expr}::jsonb ->> 'collector') WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector') = 'object' THEN COALESCE(CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'slug') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'slug') END, CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'id') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'id') END, CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'name') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'name') END) END"
+        ),
+    }
 }
 
 fn render_aggregate_expr(
@@ -2152,13 +2345,17 @@ mod tests {
         );
         assert!(
             ch_sql.contains(
-                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `attrs.http.host`"
+                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `__lql_g_0`"
             ),
+            "expected pre-projected attrs group in ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("b.`__lql_g_0` AS `attrs.http.host`"),
             "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
         );
         assert!(
-            ch_sql.contains("GROUP BY `attrs.http.host`"),
-            "expected aliased GROUP BY reference in ClickHouse SQL: {ch_sql}"
+            ch_sql.contains("GROUP BY b.`__lql_g_0`"),
+            "expected qualified derived-table GROUP BY reference in ClickHouse SQL: {ch_sql}"
         );
 
         // PostgreSQL

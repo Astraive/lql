@@ -923,3 +923,456 @@ fn postgres_remainder_preserves_declared_types_and_semantics() {
     )
     .unwrap();
 }
+
+/// Live DuckDB, PostgreSQL 16, and ClickHouse 24.8 verification for Finding 1:
+/// - Explicit Loza-v1 schema preserves `collector` as `FieldType::Object` for
+///   user queries (projection, nested-field access, and LQL103 rejection of
+///   user `collector = "..."`).
+/// - Synthetic trusted `scope` (`collector` + `environment`) is enforced
+///   separately at scan time and matches both slug (`"tenant-a"`) and object
+///   (`{"slug": ...}`, `{"id": ...}`, `{"name": ...}`) raw JSON representations
+///   while excluding non-matching or malformed rows.
+#[test]
+fn live_three_engine_collector_object_semantics_and_scope_enforcement() {
+    use duckdb::Connection;
+    use lql::{QueryPolicy, Schema, Target, ValueType};
+    use postgres::{Client, NoTls};
+    use serde_json::{json, Value};
+
+    let ch_url = std::env::var("LQL_TEST_CLICKHOUSE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8123".to_string());
+    let pg_url = std::env::var("LQL_TEST_POSTGRES_URL")
+        .unwrap_or_else(|_| "postgres://lql:lql@127.0.0.1:5432/lql".to_string());
+
+    let table = "lql_collector_scope_test";
+    let rows: Vec<(&str, Value)> = vec![
+        (
+            "e1_slug_match",
+            json!({"collector": "tenant-a", "environment": "prod", "service": "api"}),
+        ),
+        (
+            "e2_obj_slug_match",
+            json!({"collector": {"slug": "tenant-a", "region": "us-east"}, "environment": "prod", "service": "api"}),
+        ),
+        (
+            "e3_obj_id_match",
+            json!({"collector": {"id": "tenant-a", "name": "Tenant A"}, "environment": "prod", "service": "worker"}),
+        ),
+        (
+            "e4_obj_name_match",
+            json!({"collector": {"name": "tenant-a"}, "environment": "prod", "service": "edge"}),
+        ),
+        (
+            "e5_other_slug",
+            json!({"collector": "tenant-b", "environment": "prod", "service": "api"}),
+        ),
+        (
+            "e6_other_obj_slug_precedence",
+            json!({"collector": {"slug": "tenant-b", "name": "tenant-a"}, "environment": "prod", "service": "api"}),
+        ),
+        (
+            "e7_wrong_env",
+            json!({"collector": {"slug": "tenant-a"}, "environment": "staging", "service": "api"}),
+        ),
+        (
+            "e8_numeric_collector",
+            json!({"collector": 123, "environment": "prod", "service": "api"}),
+        ),
+        (
+            "e9_null_collector",
+            json!({"collector": null, "environment": "prod", "service": "api"}),
+        ),
+        (
+            "e10_missing_collector",
+            json!({"environment": "prod", "service": "api"}),
+        ),
+    ];
+
+    let explicit_doc = json!({
+        "schema_version": "v1",
+        "source_revision": "https://github.com/Astraive/loza/spec/schemas/json/event.schema.json",
+        "sources": {
+            "events": {
+                "physical": table,
+                "fields": [
+                    {"name": "event_id", "field_type": "string", "nullable": false, "structured": false, "physical": {"column": "event_id", "storage": "projection"}},
+                    {"name": "collector", "field_type": "object", "nullable": true, "structured": true, "physical": {"column": "raw", "storage": "raw"}},
+                    {"name": "collector.slug", "field_type": "string", "nullable": true, "structured": false, "physical": {"column": "raw", "storage": "raw"}},
+                    {"name": "collector.id", "field_type": "string", "nullable": true, "structured": false, "physical": {"column": "raw", "storage": "raw"}},
+                    {"name": "environment", "field_type": "string", "nullable": true, "structured": false, "physical": {"column": "raw", "storage": "raw"}}
+                ]
+            }
+        }
+    });
+    let schema = Schema::from_document(&explicit_doc, "events").expect("valid explicit schema");
+
+    // 1. Seed DuckDB
+    let duck = Connection::open_in_memory().expect("open DuckDB");
+    duck.execute_batch(&format!(
+        "CREATE TABLE {table} (event_id VARCHAR NOT NULL, raw VARCHAR NOT NULL);"
+    ))
+    .expect("create DuckDB table");
+    for (id, raw) in &rows {
+        duck.execute(
+            &format!("INSERT INTO {table} (event_id, raw) VALUES (?, ?)"),
+            duckdb::params![*id, raw.to_string()],
+        )
+        .expect("insert DuckDB row");
+    }
+
+    // 2. Seed PostgreSQL
+    let mut pg = Client::connect(&pg_url, NoTls).expect("connect PG");
+    pg.batch_execute(&format!(
+        "CREATE TEMP TABLE {table} (event_id TEXT NOT NULL, raw TEXT NOT NULL);"
+    ))
+    .expect("create PG temp table");
+    for (id, raw) in &rows {
+        let raw_str = raw.to_string();
+        pg.execute(
+            &format!("INSERT INTO {table} (event_id, raw) VALUES ($1, $2)"),
+            &[id, &raw_str],
+        )
+        .expect("insert PG row");
+    }
+
+    // 3. Seed ClickHouse
+    let http = reqwest::blocking::Client::new();
+    let ch_exec = |sql: &str| {
+        let resp = http
+            .post(format!("{ch_url}/"))
+            .body(sql.to_string())
+            .send()
+            .expect("ClickHouse HTTP request");
+        assert!(
+            resp.status().is_success(),
+            "ClickHouse failed ({}): {}\nSQL: {sql}",
+            resp.status(),
+            resp.text().unwrap_or_default()
+        );
+    };
+    ch_exec(&format!("DROP TABLE IF EXISTS {table}"));
+    ch_exec(&format!(
+        "CREATE TABLE {table} (event_id String, raw String) ENGINE = Memory"
+    ));
+    let mut insert_sql = format!("INSERT INTO {table} (event_id, raw) FORMAT JSONEachRow\n");
+    for (id, raw) in &rows {
+        insert_sql.push_str(&json!({"event_id": id, "raw": raw.to_string()}).to_string());
+        insert_sql.push('\n');
+    }
+    ch_exec(&insert_sql);
+
+    let scope = json!({"collector": "tenant-a", "environment": "prod"});
+    let query = "from events | project event_id, collector, collector.slug, collector.id | sort event_id asc";
+    let expected_ids = vec![
+        "e1_slug_match".to_string(),
+        "e2_obj_slug_match".to_string(),
+        "e3_obj_id_match".to_string(),
+        "e4_obj_name_match".to_string(),
+    ];
+
+    // Verify user query rejects `where collector = "tenant-a"` with LQL103
+    for target in Target::ALL {
+        let err = lql::render_query_with_options(
+            r#"from events | where collector = "tenant-a""#,
+            target,
+            &Value::Null,
+            &Value::Null,
+            schema.clone(),
+            QueryPolicy::default(),
+        )
+        .expect_err("user comparison on Object collector must fail");
+        assert_eq!(err.diagnostics[0].code, "LQL103");
+    }
+
+    // Helper to check the 4 returned rows consistently across all 3 engines
+    type CollectorRow = (String, Option<Value>, Option<String>, Option<String>);
+    let assert_scoped_rows = |engine: &str, got: Vec<CollectorRow>| {
+        let ids: Vec<String> = got.iter().map(|r| r.0.clone()).collect();
+        assert_eq!(ids, expected_ids, "[{engine}] scoped row IDs mismatch");
+        // e1_slug_match: raw collector is a string slug, so Object projection is NULL
+        assert_eq!(
+            got[0].1, None,
+            "[{engine}] e1 collector object should be NULL for slug row"
+        );
+        assert_eq!(got[0].2, None, "[{engine}] e1 collector.slug");
+        assert_eq!(got[0].3, None, "[{engine}] e1 collector.id");
+        // e2_obj_slug_match: preserves full JSON object and nested collector.slug
+        assert_eq!(
+            got[1].1,
+            Some(json!({"slug": "tenant-a", "region": "us-east"})),
+            "[{engine}] e2 collector object"
+        );
+        assert_eq!(
+            got[1].2.as_deref(),
+            Some("tenant-a"),
+            "[{engine}] e2 collector.slug"
+        );
+        assert_eq!(got[1].3, None, "[{engine}] e2 collector.id");
+        // e3_obj_id_match: preserves full JSON object and nested collector.id
+        assert_eq!(
+            got[2].1,
+            Some(json!({"id": "tenant-a", "name": "Tenant A"})),
+            "[{engine}] e3 collector object"
+        );
+        assert_eq!(got[2].2, None, "[{engine}] e3 collector.slug");
+        assert_eq!(
+            got[2].3.as_deref(),
+            Some("tenant-a"),
+            "[{engine}] e3 collector.id"
+        );
+        // e4_obj_name_match: preserves full JSON object
+        assert_eq!(
+            got[3].1,
+            Some(json!({"name": "tenant-a"})),
+            "[{engine}] e4 collector object"
+        );
+        assert_eq!(got[3].2, None, "[{engine}] e4 collector.slug");
+        assert_eq!(got[3].3, None, "[{engine}] e4 collector.id");
+    };
+
+    // Execute on DuckDB
+    let duck_plan = lql::render_query_with_options(
+        query,
+        Target::DuckDB,
+        &Value::Null,
+        &scope,
+        schema.clone(),
+        QueryPolicy::default(),
+    )
+    .expect("compile DuckDB scoped query");
+    assert_eq!(duck_plan.output_schema[1].field_type, ValueType::Object);
+    assert_eq!(duck_plan.output_schema[2].field_type, ValueType::String);
+    let mut stmt = duck.prepare(&duck_plan.sql).expect("prepare DuckDB");
+    let duck_params: Vec<String> = duck_plan
+        .parameters
+        .iter()
+        .map(|p| p.value.as_str().unwrap().to_string())
+        .collect();
+    let duck_param_refs: Vec<&dyn duckdb::ToSql> = duck_params
+        .iter()
+        .map(|s| s as &dyn duckdb::ToSql)
+        .collect();
+    let duck_rows = stmt
+        .query_map(duck_param_refs.as_slice(), |row| {
+            let id: String = row.get(0)?;
+            let col_raw: Option<String> = row.get(1)?;
+            let slug: Option<String> = row.get(2)?;
+            let cid: Option<String> = row.get(3)?;
+            Ok((
+                id,
+                col_raw.map(|s| serde_json::from_str::<Value>(&s).expect("valid DuckDB JSON")),
+                slug,
+                cid,
+            ))
+        })
+        .expect("run DuckDB")
+        .map(|r| r.unwrap())
+        .collect::<Vec<_>>();
+    assert_scoped_rows("DuckDB", duck_rows);
+
+    // Execute on PostgreSQL 16
+    let pg_plan = lql::render_query_with_options(
+        query,
+        Target::PostgreSQL,
+        &Value::Null,
+        &scope,
+        schema.clone(),
+        QueryPolicy::default(),
+    )
+    .expect("compile PG scoped query");
+    assert_eq!(pg_plan.output_schema[1].field_type, ValueType::Object);
+    let pg_params: Vec<String> = pg_plan
+        .parameters
+        .iter()
+        .map(|p| p.value.as_str().unwrap().to_string())
+        .collect();
+    let pg_param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> = pg_params
+        .iter()
+        .map(|s| s as &(dyn postgres::types::ToSql + Sync))
+        .collect();
+    let pg_rows = pg
+        .query(&pg_plan.sql, &pg_param_refs)
+        .unwrap_or_else(|e| panic!("PG query failed: {e}\nSQL: {}", pg_plan.sql))
+        .into_iter()
+        .map(|row| {
+            let id: String = row.get(0);
+            let col_obj: Option<Value> = row.get(1);
+            let slug: Option<String> = row.get(2);
+            let cid: Option<String> = row.get(3);
+            (id, col_obj, slug, cid)
+        })
+        .collect::<Vec<_>>();
+    assert_scoped_rows("PostgreSQL", pg_rows);
+
+    // Execute on ClickHouse 24.8
+    let ch_plan = lql::render_query_with_options(
+        query,
+        Target::ClickHouse,
+        &Value::Null,
+        &scope,
+        schema,
+        QueryPolicy::default(),
+    )
+    .expect("compile ClickHouse scoped query");
+    assert_eq!(ch_plan.output_schema[1].field_type, ValueType::Object);
+    let mut url = format!("{ch_url}/?default_format=JSONCompactEachRow");
+    for (idx, param) in ch_plan.parameters.iter().enumerate() {
+        url.push_str(&format!(
+            "&param_p{idx}={}",
+            urlencoding::encode(param.value.as_str().unwrap())
+        ));
+    }
+    let resp = http
+        .post(&url)
+        .body(ch_plan.sql.clone())
+        .send()
+        .expect("ClickHouse query");
+    assert!(
+        resp.status().is_success(),
+        "ClickHouse scoped query failed ({}): {}\nSQL: {}",
+        resp.status(),
+        resp.text().unwrap_or_default(),
+        ch_plan.sql
+    );
+    let body = resp.text().unwrap();
+    let ch_rows: Vec<CollectorRow> = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let arr: Vec<Value> = serde_json::from_str(line).expect("ClickHouse JSONCompact row");
+            let id = arr[0].as_str().unwrap().to_string();
+            let col_obj = arr[1]
+                .as_str()
+                .map(|s| serde_json::from_str::<Value>(s).expect("valid CH JSON object"));
+            let slug = arr[2].as_str().map(|s| s.to_string());
+            let cid = arr[3].as_str().map(|s| s.to_string());
+            (id, col_obj, slug, cid)
+        })
+        .collect();
+    assert_scoped_rows("ClickHouse", ch_rows);
+
+    ch_exec(&format!("DROP TABLE IF EXISTS {table}"));
+}
+
+/// Live ClickHouse 24.8 verification for Finding 2:
+/// Tests GROUP BY alias collisions (including `extend bin = 5 | summarize count() by bin(timestamp, 5m)`,
+/// shadowed aggregate argument `sum(bin)`, batched percentiles `p50`/`p95`, and renamed column alias
+/// `extend service = "override" | summarize count() by service = level`) under BOTH
+/// `prefer_column_name_to_alias=0` and `prefer_column_name_to_alias=1`, verifying exact parity
+/// against live DuckDB and PostgreSQL 16 and zero duplicated bind parameters.
+#[test]
+fn live_clickhouse_group_by_alias_collision_under_both_prefer_settings() {
+    use lql::Target;
+
+    let mut guard = shared_engines().lock().unwrap_or_else(|e| e.into_inner());
+    let LiveEngines { duck, ch, pg } = &mut *guard;
+
+    let queries = [
+        (
+            "extend_bin_count",
+            "from events | extend bin = 5 | summarize count() by bin(timestamp, 5m) | sort bin asc",
+            1usize,
+            true,
+        ),
+        (
+            "extend_bin_literal_where_count",
+            "from events | extend bin = 5 | where bin > 0 | summarize count() by bin(timestamp, 5m) | sort bin asc",
+            3usize,
+            false,
+        ),
+        (
+            "extend_bin_expr_where_count",
+            "from events | extend bin = duration_ms + 5 | where bin > 0 | summarize count() by bin(timestamp, 5m) | sort bin asc",
+            3usize,
+            true,
+        ),
+        (
+            "extend_bin_sum_and_count",
+            "from events | extend bin = duration_ms + 5 | summarize total = sum(bin), c = count() by bin(timestamp, 5m) | sort bin asc",
+            2usize,
+            true,
+        ),
+        (
+            "extend_bin_batched_percentiles",
+            "from events | extend bin = duration_ms + 5 | where bin > 0 | summarize p50(duration_ms), p95(duration_ms) by bin(timestamp, 5m) | sort bin asc",
+            5usize,
+            true,
+        ),
+        (
+            "direct_columns_service_level",
+            "from events | summarize count() by service, level | sort service asc, level asc",
+            0usize,
+            true,
+        ),
+    ];
+
+    for (name, query, expected_params, check_pg) in queries {
+        let plan_duck = lql::render_query(query, Target::DuckDB).unwrap();
+        let plan_pg = lql::render_query(query, Target::PostgreSQL).unwrap();
+        let plan_ch = lql::render_query(query, Target::ClickHouse).unwrap();
+
+        assert_eq!(
+            plan_ch.parameters.len(),
+            expected_params,
+            "[{name}] ClickHouse must not duplicate bind parameters: {:?}",
+            plan_ch.parameters
+        );
+
+        let res_duck = duck
+            .execute(&plan_duck)
+            .unwrap_or_else(|e| panic!("[{name}] DuckDB failed: {e}"));
+        if check_pg {
+            let res_pg = pg
+                .execute(&plan_pg)
+                .unwrap_or_else(|e| panic!("[{name}] PostgreSQL failed: {e}"));
+            compare_results(
+                &format!("{name}_duck_vs_pg"),
+                query,
+                true,
+                1e-6,
+                &res_duck,
+                &res_pg,
+            )
+            .unwrap();
+        }
+
+        let res_ch_0 = ch
+            .execute_with_settings(&plan_ch, &[("prefer_column_name_to_alias", "0")])
+            .unwrap_or_else(|e| {
+                panic!("[{name}] ClickHouse failed under prefer_column_name_to_alias=0: {e}")
+            });
+        let res_ch_1 = ch
+            .execute_with_settings(&plan_ch, &[("prefer_column_name_to_alias", "1")])
+            .unwrap_or_else(|e| {
+                panic!("[{name}] ClickHouse failed under prefer_column_name_to_alias=1: {e}")
+            });
+
+        compare_results(
+            &format!("{name}_duck_vs_ch_prefer_0"),
+            query,
+            true,
+            1e-6,
+            &res_duck,
+            &res_ch_0,
+        )
+        .unwrap();
+        compare_results(
+            &format!("{name}_duck_vs_ch_prefer_1"),
+            query,
+            true,
+            1e-6,
+            &res_duck,
+            &res_ch_1,
+        )
+        .unwrap();
+        compare_results(
+            &format!("{name}_ch_prefer_0_vs_1"),
+            query,
+            true,
+            1e-6,
+            &res_ch_0,
+            &res_ch_1,
+        )
+        .unwrap();
+    }
+}

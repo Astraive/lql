@@ -8,14 +8,6 @@ use std::sync::OnceLock;
 /// Bundled canonical LOZA v1 event schema JSON document.
 pub const LOZA_V1_SCHEMA_JSON: &str = include_str!("../schemas/loza-v1.json");
 
-const LOZA_V1_SOURCE_REVISION: &str =
-    "https://github.com/Astraive/loza/spec/schemas/json/event.schema.json";
-
-fn is_loza_v1_events_schema(document: &Value, source: &str) -> bool {
-    source == "events"
-        && document.get("source_revision").and_then(Value::as_str) == Some(LOZA_V1_SOURCE_REVISION)
-}
-
 /// Metadata for a single field in the Loza event schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldInfo {
@@ -201,7 +193,6 @@ impl Schema {
                 "source '{source}' has too many fields (limit {MAX_SCHEMA_FIELDS})"
             ));
         }
-        let is_loza_events = is_loza_v1_events_schema(document, source);
         let mut columns = HashMap::with_capacity(fields.len());
         let mut nullability = HashMap::with_capacity(fields.len());
         let mut sensitivity = HashSet::new();
@@ -272,27 +263,10 @@ impl Schema {
                 name.to_string(),
                 (physical_column.to_string(), storage.to_string()),
             );
-            let (field_type, is_nested) = if is_loza_events
-                && name == "collector"
-                && field_type == FieldType::Object
-                && storage == "raw"
-            {
-                // Trusted scope filters (`apply_scope_filter`) compare `collector`
-                // against a string slug (e.g. `collector = 'demo'`), even though the
-                // canonical Loza v1 event schema models `collector` as a raw object.
-                // Restrict this compatibility normalization to the known Loza v1
-                // `events` schema so custom schemas declaring a structured `collector`
-                // object preserve their declared type and structure.
-                (FieldType::String, false)
-            } else {
-                (
-                    field_type,
-                    field
-                        .get("structured")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                )
-            };
+            let is_nested = field
+                .get("structured")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             columns.insert(
                 name.to_string(),
                 FieldInfo {
@@ -1445,19 +1419,19 @@ mod sql_injection_regression_tests {
             "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END"
         );
 
-        // Scope fields (`collector`, `environment`) must extract as strings
-        // so trusted scope predicates compare text against bound string params.
+        // `collector` is declared as an object in loza-v1 and must preserve
+        // object extraction for user queries (trusted scope enforces separately).
         assert_eq!(
             schema.column_expr("collector", crate::compiler::Target::DuckDB),
-            "json_extract_string(\"raw\", '$.collector')"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.collector')) = 'OBJECT' THEN json_extract(\"raw\", '$.collector') END"
         );
         assert_eq!(
             schema.column_expr("collector", crate::compiler::Target::ClickHouse),
-            "JSONExtract(`raw`, 'collector', 'Nullable(String)')"
+            "if(JSONType(`raw`, 'collector') = 'Object', JSONExtractRaw(`raw`, 'collector'), NULL)"
         );
         assert_eq!(
             schema.column_expr("collector", crate::compiler::Target::PostgreSQL),
-            "(\"raw\"::jsonb ->> 'collector')"
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'collector') = 'object' THEN (\"raw\"::jsonb -> 'collector') END"
         );
 
         // Structured fields must preserve JSON objects rather than silently stringifying.
@@ -1524,35 +1498,34 @@ mod sql_injection_regression_tests {
     }
 
     #[test]
-    fn loza_v1_extracts_collector_as_string_for_scope_filtering() {
+    fn loza_v1_preserves_collector_object_semantics() {
         let duckdb = Schema::loza_v1(crate::compiler::Target::DuckDB);
-        assert_eq!(
-            duckdb.columns.get("collector").map(|c| &c.field_type),
-            Some(&FieldType::String)
-        );
+        let collector = duckdb.columns.get("collector").expect("collector field");
+        assert_eq!(collector.field_type, FieldType::Object);
+        assert!(collector.is_nested);
         assert_eq!(
             duckdb.qualified_column_expr("collector", crate::compiler::Target::DuckDB),
-            "json_extract_string(\"events\".\"raw\", '$.collector')"
+            "CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.collector')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.collector') END"
         );
 
         let clickhouse = Schema::loza_v1(crate::compiler::Target::ClickHouse);
         assert_eq!(
             clickhouse.qualified_column_expr("collector", crate::compiler::Target::ClickHouse),
-            "JSONExtract(`loza_events`.`raw`, 'collector', 'Nullable(String)')"
+            "if(JSONType(`loza_events`.`raw`, 'collector') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'collector'), NULL)"
         );
 
         let postgres = Schema::loza_v1(crate::compiler::Target::PostgreSQL);
         assert_eq!(
             postgres.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
-            "(\"loza_events\".\"raw\"::jsonb ->> 'collector')"
+            "CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector') END"
         );
     }
 
     #[test]
-    fn explicit_loza_v1_schema_document_normalizes_raw_object_collector_to_string() {
+    fn explicit_loza_v1_schema_document_preserves_raw_object_collector_and_nested_fields() {
         let document = json!({
             "schema_version": "v1",
-            "source_revision": LOZA_V1_SOURCE_REVISION,
+            "source_revision": "https://github.com/Astraive/loza/spec/schemas/json/event.schema.json",
             "sources": {
                 "events": {
                     "physical": "events",
@@ -1562,6 +1535,13 @@ mod sql_injection_regression_tests {
                             "field_type": "object",
                             "nullable": true,
                             "structured": true,
+                            "physical": { "column": "raw", "storage": "raw" }
+                        },
+                        {
+                            "name": "collector.slug",
+                            "field_type": "string",
+                            "nullable": true,
+                            "structured": false,
                             "physical": { "column": "raw", "storage": "raw" }
                         },
                         {
@@ -1577,19 +1557,31 @@ mod sql_injection_regression_tests {
         });
         let schema = Schema::from_document(&document, "events").expect("valid explicit schema");
         let collector = schema.columns.get("collector").expect("collector field");
-        assert_eq!(collector.field_type, FieldType::String);
-        assert!(!collector.is_nested);
+        assert_eq!(collector.field_type, FieldType::Object);
+        assert!(collector.is_nested);
         assert_eq!(
             schema.qualified_column_expr("collector", crate::compiler::Target::DuckDB),
-            "json_extract_string(\"events\".\"raw\", '$.collector')"
+            "CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.collector')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.collector') END"
         );
         assert_eq!(
             schema.qualified_column_expr("collector", crate::compiler::Target::ClickHouse),
-            "JSONExtract(`events`.`raw`, 'collector', 'Nullable(String)')"
+            "if(JSONType(`events`.`raw`, 'collector') = 'Object', JSONExtractRaw(`events`.`raw`, 'collector'), NULL)"
         );
         assert_eq!(
             schema.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
-            "(\"events\".\"raw\"::jsonb ->> 'collector')"
+            "CASE WHEN jsonb_typeof(\"events\".\"raw\"::jsonb -> 'collector') = 'object' THEN (\"events\".\"raw\"::jsonb -> 'collector') END"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("collector.slug", crate::compiler::Target::DuckDB),
+            "json_extract_string(\"events\".\"raw\", '$.collector.slug')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("collector.slug", crate::compiler::Target::ClickHouse),
+            "JSONExtract(`events`.`raw`, 'collector', 'slug', 'Nullable(String)')"
+        );
+        assert_eq!(
+            schema.qualified_column_expr("collector.slug", crate::compiler::Target::PostgreSQL),
+            "(\"events\".\"raw\"::jsonb -> 'collector' ->> 'slug')"
         );
     }
 
@@ -1659,7 +1651,7 @@ mod sql_injection_regression_tests {
 
         let custom_other_source = json!({
             "schema_version": "v1",
-            "source_revision": LOZA_V1_SOURCE_REVISION,
+            "source_revision": "https://github.com/Astraive/loza/spec/schemas/json/event.schema.json",
             "sources": {
                 "audit": {
                     "physical": "audit_rows",

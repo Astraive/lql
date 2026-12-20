@@ -1479,11 +1479,13 @@ fn live_three_engine_floating_remainder_value_parity() {
     let next_down = |v: f64| f64::from_bits(v.to_bits() - 1);
     let next_up = |v: f64| f64::from_bits(v.to_bits() + 1);
 
-    // (id, label, a, b, duck_pg_tol)
-    // For |a / b| < 2^52 (and 1e300 % 3.0), all three engines agree closely.
-    // For |a / b| >= 2^52 (e.g. 1e20 % 3.0), ClickHouse and PostgreSQL both evaluate
-    // `a - trunc(a / b) * b` in IEEE-754 Float64 and match each other bit-for-bit,
-    // whereas DuckDB uses exact std::fmod.
+    // (id, label, a, b, ch_matches_fmod)
+    // PostgreSQL and DuckDB MUST match bit-for-bit (exact IEEE-754 fmod) across EVERY
+    // case — including large-quotient cases where |a / b| >= 2^52 (e.g. 1e20 % 3.0 == 1.0,
+    // -1e20 % 3.0 == -1.0, DBL_MAX % 3.0 == 2.0, 1e300 % 1e-300).
+    // ClickHouse 24.8's native Float64 `%` (`modulo`) evaluates `a - trunc(a / b) * b` and
+    // lacks `fmod`, so it only matches exact fmod where |a / b| < 2^52 (or where the exact
+    // remainder happens to be 0.0, e.g. 1e300 % 3.0).
     let cases: Vec<(i64, &str, f64, f64, Option<f64>)> = vec![
         (1, "0.3 % 0.1", 0.3, 0.1, Some(1e-15)),
         (2, "nextdown(0.3) % 0.1", next_down(0.3), 0.1, Some(1e-15)),
@@ -1503,9 +1505,12 @@ fn live_three_engine_floating_remainder_value_parity() {
         (16, "1e15 % 3.0", 1e15, 3.0, Some(1e-12)),
         (17, "1e300 % 3.0", 1e300, 3.0, Some(1e-12)),
         (18, "1e-10 % 3e-11", 1e-10, 3e-11, Some(1e-24)),
-        // Boundary cases where |a / b| >= 2^52 (ClickHouse & PG match bit-for-bit):
+        // Large-quotient cases where |a / b| >= 2^52 (PG == DuckDB exact fmod;
+        // ClickHouse 24.8 `modulo` loses precision due to `a - trunc(a / b) * b`):
         (19, "1e20 % 3.0", 1e20, 3.0, None),
         (20, "-1e20 % 3.0", -1e20, 3.0, None),
+        (21, "DBL_MAX % 3.0", f64::MAX, 3.0, None),
+        (22, "1e300 % 1e-300", 1e300, 1e-300, None),
     ];
 
     let schema = Schema::from_document(
@@ -1641,7 +1646,7 @@ fn live_three_engine_floating_remainder_value_parity() {
         values_sql.join(", ")
     ));
     let ch_body = ch_exec(&format!("{} FORMAT JSONEachRow", plan_ch.sql));
-    let ch_rows: Vec<(i64, f64, String)> = ch_body
+    let ch_rows: Vec<(i64, Option<f64>, String)> = ch_body
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|line| {
@@ -1650,7 +1655,7 @@ fn live_three_engine_floating_remainder_value_parity() {
                 .as_i64()
                 .or_else(|| v["id"].as_str().and_then(|s| s.parse().ok()))
                 .unwrap();
-            let rem = v["rem"].as_f64().unwrap();
+            let rem = v["rem"].as_f64();
             let t = v["t"].as_str().unwrap().to_string();
             (id, rem, t)
         })
@@ -1661,7 +1666,7 @@ fn live_three_engine_floating_remainder_value_parity() {
     assert_eq!(ch_rows.len(), cases.len());
     assert_eq!(pg_rows.len(), cases.len());
 
-    for (((id, label, _, _, duck_pg_tol), d), (c, p)) in cases
+    for (((id, label, _, _, ch_tol), d), (c, p)) in cases
         .iter()
         .zip(duck_rows.iter())
         .zip(ch_rows.iter().zip(pg_rows.iter()))
@@ -1673,28 +1678,123 @@ fn live_three_engine_floating_remainder_value_parity() {
         assert_eq!(c.2, "float", "[{label}] ClickHouse typeof");
         assert_eq!(p.2, "float", "[{label}] PostgreSQL typeof");
 
-        // PostgreSQL and ClickHouse match within 1-ULP JSONEachRow serialization precision
-        // across the entire matrix (including boundary cases where |a / b| >= 2^52).
-        let ch_tol = 1e-15 * p.1.abs().max(1.0);
-        assert!(
-            (p.1 - c.1).abs() <= ch_tol,
-            "[{label}] PG ({:?}) != CH ({:?}) (diff {:?} > tol {:?})",
-            p.1,
-            c.1,
-            (p.1 - c.1).abs(),
-            ch_tol
-        );
+        // PostgreSQL MUST match DuckDB (exact IEEE-754 fmod) bit-for-bit across EVERY case,
+        // including large-quotient inputs where |a / b| >= 2^52 (never skipped).
+        assert_eq!(p.1, d.1, "[{label}] PG ({:?}) != DuckDB ({:?})", p.1, d.1);
+        if p.1 != 0.0 {
+            assert_eq!(
+                p.1.to_bits(),
+                d.1.to_bits(),
+                "[{label}] PG bits ({:#018x}) != DuckDB bits ({:#018x})",
+                p.1.to_bits(),
+                d.1.to_bits()
+            );
+        }
 
-        // Within |a / b| < 2^52 (and 1e300 % 3.0), PostgreSQL also matches DuckDB closely.
-        if let Some(tol) = duck_pg_tol {
+        // ClickHouse 24.8 natively implements Float64 `%` (`modulo`) via `a - trunc(a / b) * b`
+        // and has no `fmod`, so it matches DuckDB/PostgreSQL for |a / b| < 2^52 (and 1e300 % 3.0).
+        if let Some(tol) = ch_tol {
+            let c_val = c.1.unwrap_or_else(|| {
+                panic!("[{label}] ClickHouse returned non-finite/null remainder")
+            });
             assert!(
-                (p.1 - d.1).abs() <= *tol,
-                "[{label}] PG ({:?}) diverged from DuckDB ({:?}) by {:?} > tol {:?}",
-                p.1,
+                (c_val - d.1).abs() <= *tol,
+                "[{label}] CH ({:?}) diverged from DuckDB/PG ({:?}) by {:?} > tol {:?}",
+                c_val,
                 d.1,
-                (p.1 - d.1).abs(),
+                (c_val - d.1).abs(),
                 tol
             );
         }
     }
+
+    // Explicit sanity checks on the large-quotient cases that naive `x - trunc(x / y) * y` gets wrong:
+    assert_eq!(pg_rows[18].1, 1.0, "1e20 % 3.0 must equal 1.0");
+    assert_eq!(pg_rows[19].1, -1.0, "-1e20 % 3.0 must equal -1.0");
+    assert_eq!(pg_rows[20].1, 2.0, "DBL_MAX % 3.0 must equal 2.0");
+
+    // Verify nested floating remainder `(a % b) % 0.3` and single-evaluation parameter binding
+    // work cleanly on live PostgreSQL and match DuckDB bit-for-bit.
+    let nested_lql = "from events | where id = 19 | project rem = (a % b) % 0.3";
+    let nested_schema = Schema::from_document(
+        &json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "fmod_parity_cases",
+                    "fields": [
+                        {"name": "id", "field_type": "int", "nullable": false, "physical": {"column": "id", "storage": "projection"}},
+                        {"name": "a", "field_type": "float", "nullable": false, "physical": {"column": "a", "storage": "projection"}},
+                        {"name": "b", "field_type": "float", "nullable": false, "physical": {"column": "b", "storage": "projection"}}
+                    ]
+                }
+            }
+        }),
+        "events",
+    )
+    .unwrap();
+    let nested_duck_plan = lql::render_query_with_options(
+        nested_lql,
+        Target::DuckDB,
+        &Value::Null,
+        &Value::Null,
+        nested_schema.clone(),
+        QueryPolicy::default(),
+    )
+    .unwrap();
+    let nested_pg_plan = lql::render_query_with_options(
+        nested_lql,
+        Target::PostgreSQL,
+        &Value::Null,
+        &Value::Null,
+        nested_schema,
+        QueryPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(nested_pg_plan.output_schema[0].field_type, ValueType::Float);
+    assert_eq!(
+        nested_pg_plan.parameters.len(),
+        nested_duck_plan.parameters.len(),
+        "nested floating remainder must bind each operand once (single evaluation)"
+    );
+    assert_eq!(nested_pg_plan.parameters.len(), 2);
+
+    let nested_duck_params: Vec<Box<dyn duckdb::ToSql>> = nested_duck_plan
+        .parameters
+        .iter()
+        .map(|p| -> Box<dyn duckdb::ToSql> {
+            match p.logical_type {
+                ValueType::Int => Box::new(p.value.as_i64().unwrap()),
+                ValueType::Float => Box::new(p.value.as_f64().unwrap()),
+                _ => Box::new(p.value.as_str().unwrap().to_string()),
+            }
+        })
+        .collect();
+    let nested_duck_refs: Vec<&dyn duckdb::ToSql> =
+        nested_duck_params.iter().map(|b| b.as_ref()).collect();
+    let nested_duck_rem: f64 = duck_conn
+        .query_row(&nested_duck_plan.sql, nested_duck_refs.as_slice(), |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let nested_pg_stmt = pg_client.prepare(&nested_pg_plan.sql).unwrap();
+    assert_eq!(nested_pg_stmt.columns()[0].type_(), &Type::FLOAT8);
+    let nested_pg_params: Vec<Box<dyn postgres::types::ToSql + Sync>> = nested_pg_plan
+        .parameters
+        .iter()
+        .map(|p| -> Box<dyn postgres::types::ToSql + Sync> {
+            match p.logical_type {
+                ValueType::Int => Box::new(p.value.as_i64().unwrap()),
+                ValueType::Float => Box::new(p.value.as_f64().unwrap()),
+                _ => Box::new(p.value.as_str().unwrap().to_string()),
+            }
+        })
+        .collect();
+    let nested_pg_refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
+        nested_pg_params.iter().map(|b| b.as_ref()).collect();
+    let nested_pg_row = pg_client
+        .query_one(&nested_pg_stmt, &nested_pg_refs)
+        .unwrap();
+    let nested_pg_rem: f64 = nested_pg_row.get(0);
+    assert_eq!(nested_pg_rem.to_bits(), nested_duck_rem.to_bits());
 }

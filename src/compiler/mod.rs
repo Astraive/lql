@@ -1375,12 +1375,14 @@ fn render_expr_with_depth(
                     }
                     ValueType::Float => {
                         let mut out = SqlFragment::literal(
-                            "SELECT __lql_m.x - TRUNC(__lql_m.x / __lql_m.y) * __lql_m.y FROM (VALUES (CAST(",
+                            "WITH RECURSIVE __lql_m(r, y, s) AS (SELECT ABS(v.x), ABS(v.y), CASE WHEN v.x < 0.0::double precision THEN -1.0::double precision ELSE 1.0::double precision END FROM (VALUES (CAST(",
                         );
                         out.push_fragment(left_value);
                         out.push_str(" AS DOUBLE PRECISION), CAST(");
                         out.push_fragment(right_value);
-                        out.push_str(" AS DOUBLE PRECISION))) AS __lql_m(x, y)");
+                        out.push_str(
+                            " AS DOUBLE PRECISION))) AS v(x, y) UNION ALL SELECT m.r - d3.s, m.y, m.s FROM __lql_m AS m CROSS JOIN LATERAL (SELECT GREATEST(FLOOR(LN(m.r) / LN(2.0::double precision)) - FLOOR(LN(m.y) / LN(2.0::double precision)) - 2.0::double precision, 0.0::double precision) AS k) AS dk CROSS JOIN LATERAL (SELECT m.y * POWER(2.0::double precision, LEAST(dk.k, 1023.0::double precision)) * POWER(2.0::double precision, LEAST(GREATEST(dk.k - 1023.0::double precision, 0.0::double precision), 1023.0::double precision)) * POWER(2.0::double precision, GREATEST(dk.k - 2046.0::double precision, 0.0::double precision)) AS s) AS d0 CROSS JOIN LATERAL (SELECT CASE WHEN m.r - d0.s >= d0.s THEN d0.s * 2.0::double precision ELSE d0.s END AS s) AS d1 CROSS JOIN LATERAL (SELECT CASE WHEN m.r - d1.s >= d1.s THEN d1.s * 2.0::double precision ELSE d1.s END AS s) AS d2 CROSS JOIN LATERAL (SELECT CASE WHEN m.r - d2.s >= d2.s THEN d2.s * 2.0::double precision ELSE d2.s END AS s) AS d3 WHERE m.y > 0.0::double precision AND m.r >= m.y AND m.r <> 'Infinity'::double precision AND m.y <> 'Infinity'::double precision AND m.r <> 'NaN'::double precision AND m.y <> 'NaN'::double precision) SELECT CASE WHEN y IS NULL OR r IS NULL THEN NULL::double precision WHEN y = 0.0::double precision THEN r / y WHEN r = 'NaN'::double precision OR y = 'NaN'::double precision OR r = 'Infinity'::double precision THEN 'NaN'::double precision ELSE s * r END FROM __lql_m WHERE y IS NULL OR r IS NULL OR y = 0.0::double precision OR r = 'Infinity'::double precision OR y = 'Infinity'::double precision OR r = 'NaN'::double precision OR y = 'NaN'::double precision OR r < y LIMIT 1",
+                        );
                         out
                     }
                     _ => {

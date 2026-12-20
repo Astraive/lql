@@ -289,7 +289,7 @@ fn render_relation_into(
     }
 
     // Emit prefixes from outermost stage down to Scan.
-    let mut agg_needs_outer: Vec<bool> = Vec::new();
+    let mut agg_states: Vec<AggregateStageState> = Vec::new();
     for node in &stages {
         ctx.budget.check().map_err(|error| error.bundle())?;
         match node {
@@ -359,8 +359,29 @@ fn render_relation_into(
                     ctx.push_str(&table)?;
                 }
             }
-            RelationNode::Filter { .. }
-            | RelationNode::Sort { .. }
+            RelationNode::Filter {
+                input, predicate, ..
+            } => {
+                let raw_collector_only = match input.as_ref() {
+                    RelationNode::Scan {
+                        columns: scan_columns,
+                        physical_columns,
+                        ..
+                    } => matches!(
+                        extract_raw_collector_scope_predicate(
+                            predicate,
+                            scan_columns,
+                            physical_columns,
+                        ),
+                        Some((_, None))
+                    ),
+                    _ => false,
+                };
+                if !raw_collector_only {
+                    ctx.push_str("SELECT * FROM (")?;
+                }
+            }
+            RelationNode::Sort { .. }
             | RelationNode::Limit { .. }
             | RelationNode::Offset { .. } => {
                 ctx.push_str("SELECT * FROM (")?;
@@ -423,15 +444,33 @@ fn render_relation_into(
                 columns,
             } => {
                 let agg_plan = plan_aggregations(aggregations, ctx.target)?;
-                agg_needs_outer.push(agg_plan.needs_outer);
+                let ch_derived_group_aliases = if ctx.target == Target::ClickHouse
+                    && !groups.is_empty()
+                    && !groups
+                        .iter()
+                        .all(|expr| is_direct_input_column(expr, input.columns()))
+                {
+                    Some(
+                        (0..groups.len())
+                            .map(|index| fresh_group_alias(index, input.columns(), columns))
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                };
                 render_aggregate_prefix_into(
                     &agg_plan,
                     input.columns(),
                     aggregations,
                     groups,
                     columns,
+                    ch_derived_group_aliases.as_deref(),
                     ctx,
                 )?;
+                agg_states.push(AggregateStageState {
+                    needs_outer: agg_plan.needs_outer,
+                    ch_derived_group_aliases,
+                });
             }
             RelationNode::TimeSeries { interval, .. } => {
                 let ts_col = quote_identifier("timestamp", ctx.target);
@@ -486,6 +525,47 @@ fn render_relation_into(
             RelationNode::Filter {
                 input, predicate, ..
             } => {
+                if let RelationNode::Scan {
+                    source,
+                    columns: scan_columns,
+                    physical_columns,
+                    ..
+                } = input.as_ref()
+                {
+                    if let Some((collector_value, remaining_predicate)) =
+                        extract_raw_collector_scope_predicate(
+                            predicate,
+                            scan_columns,
+                            physical_columns,
+                        )
+                    {
+                        let collector_mapping = physical_columns
+                            .iter()
+                            .find(|mapping| {
+                                mapping.logical == "collector" && mapping.storage == "raw"
+                            })
+                            .expect("raw collector mapping verified");
+                        let scope_expr =
+                            raw_collector_scope_expr(source, collector_mapping, ctx.target);
+                        ctx.push_str(" WHERE (")?;
+                        ctx.push_str(&scope_expr)?;
+                        ctx.push_str(" = ")?;
+                        ctx.push_bind(ValueType::String, json!(collector_value))?;
+                        ctx.push_char(')')?;
+                        if let Some(remaining) = remaining_predicate {
+                            ctx.push_str(") AS q WHERE ")?;
+                            render_expr_into(
+                                remaining,
+                                Some(&ValueType::Bool),
+                                predicate.span,
+                                ctx,
+                                "q",
+                                input.columns(),
+                            )?;
+                        }
+                        continue;
+                    }
+                }
                 ctx.push_str(") AS q WHERE ")?;
                 render_typed_expr_into(predicate, ctx, "q", input.columns())?;
             }
@@ -495,30 +575,48 @@ fn render_relation_into(
                 ctx.push_str(") AS q")?;
             }
             RelationNode::Aggregate { input, groups, .. } => {
-                ctx.push_str(") AS q")?;
-                if !groups.is_empty() {
-                    ctx.push_str(" GROUP BY ")?;
-                    match ctx.target {
-                        Target::ClickHouse => {
-                            let input_columns = input.columns();
-                            for (index, expr) in groups.iter().enumerate() {
-                                if index > 0 {
-                                    ctx.push_str(", ")?;
-                                }
-                                render_typed_expr_into(expr, ctx, "q", input_columns)?;
+                let state = agg_states.pop().unwrap_or(AggregateStageState {
+                    needs_outer: false,
+                    ch_derived_group_aliases: None,
+                });
+                if let Some(derived_aliases) = state.ch_derived_group_aliases {
+                    ctx.push_str(") AS q) AS b")?;
+                    if !derived_aliases.is_empty() {
+                        ctx.push_str(" GROUP BY ")?;
+                        for (index, alias) in derived_aliases.iter().enumerate() {
+                            if index > 0 {
+                                ctx.push_str(", ")?;
                             }
+                            ctx.push_str("b.")?;
+                            ctx.push_quoted_ident(alias)?;
                         }
-                        Target::DuckDB | Target::PostgreSQL => {
-                            for ordinal in 1..=groups.len() {
-                                if ordinal > 1 {
-                                    ctx.push_str(", ")?;
+                    }
+                } else {
+                    ctx.push_str(") AS q")?;
+                    if !groups.is_empty() {
+                        ctx.push_str(" GROUP BY ")?;
+                        match ctx.target {
+                            Target::ClickHouse => {
+                                let input_columns = input.columns();
+                                for (index, expr) in groups.iter().enumerate() {
+                                    if index > 0 {
+                                        ctx.push_str(", ")?;
+                                    }
+                                    render_typed_expr_into(expr, ctx, "q", input_columns)?;
                                 }
-                                ctx.push_str(&ordinal.to_string())?;
+                            }
+                            Target::DuckDB | Target::PostgreSQL => {
+                                for ordinal in 1..=groups.len() {
+                                    if ordinal > 1 {
+                                        ctx.push_str(", ")?;
+                                    }
+                                    ctx.push_str(&ordinal.to_string())?;
+                                }
                             }
                         }
                     }
                 }
-                if agg_needs_outer.pop().unwrap_or(false) {
+                if state.needs_outer {
                     ctx.push_str(") AS a")?;
                 }
             }
@@ -543,14 +641,22 @@ fn render_relation_into(
             RelationNode::Offset { count, .. } => {
                 ctx.push_str(") AS q OFFSET ")?;
                 ctx.push_bind(ValueType::Int, json!(*count))?;
+                if ctx.target == Target::ClickHouse {
+                    ctx.push_str(" ROWS")?;
+                }
             }
             RelationNode::TimeSeries { .. } => match ctx.target {
                 Target::ClickHouse => {
                     ctx.push_str(") AS q) AS b GROUP BY b.")?;
                     ctx.push_quoted_ident("timestamp")?;
+                    ctx.push_str(" ORDER BY b.")?;
+                    ctx.push_quoted_ident("timestamp")?;
+                    ctx.push_str(" ASC")?;
                 }
                 Target::DuckDB | Target::PostgreSQL => {
-                    ctx.push_str(") AS q GROUP BY 1")?;
+                    ctx.push_str(") AS q GROUP BY 1 ORDER BY ")?;
+                    ctx.push_quoted_ident("timestamp")?;
+                    ctx.push_str(" ASC")?;
                 }
             },
         }
@@ -587,6 +693,11 @@ enum AggPlan {
     Direct,
     BatchedPercentile { batch_index: usize, position: usize },
     PostgresLast { last_index: usize },
+}
+
+struct AggregateStageState {
+    needs_outer: bool,
+    ch_derived_group_aliases: Option<Vec<String>>,
 }
 
 struct AggregateRenderPlan<'a> {
@@ -672,14 +783,45 @@ fn plan_aggregations<'a>(
     })
 }
 
+fn render_clickhouse_derived_groups_prefix_into(
+    input_columns: &[TypedColumn],
+    groups: &[TypedExpr],
+    derived_aliases: &[String],
+    ctx: &mut RenderContext<'_>,
+) -> Result<(), DiagnosticBundle> {
+    ctx.push_str(" FROM (SELECT ")?;
+    let mut first = true;
+    if !input_columns.is_empty() {
+        ctx.push_str("q.*")?;
+        first = false;
+    }
+    for (expr, internal_name) in groups.iter().zip(derived_aliases.iter()) {
+        if !first {
+            ctx.push_str(", ")?;
+        }
+        first = false;
+        render_typed_expr_into(expr, ctx, "q", input_columns)?;
+        ctx.push_str(" AS ")?;
+        ctx.push_quoted_ident(internal_name)?;
+    }
+    ctx.push_str(" FROM (")
+}
+
 fn render_aggregate_prefix_into(
     agg_plan: &AggregateRenderPlan<'_>,
     input_columns: &[TypedColumn],
     aggregations: &[TypedAggregation],
     groups: &[TypedExpr],
     columns: &[TypedColumn],
+    ch_derived_group_aliases: Option<&[String]>,
     ctx: &mut RenderContext<'_>,
 ) -> Result<(), DiagnosticBundle> {
+    let source_alias = if ch_derived_group_aliases.is_some() {
+        "b"
+    } else {
+        "q"
+    };
+
     if !agg_plan.needs_outer {
         ctx.push_str("SELECT ")?;
         let mut first = true;
@@ -688,18 +830,34 @@ fn render_aggregate_prefix_into(
                 ctx.push_str(", ")?;
             }
             first = false;
-            render_typed_expr_into(expr, ctx, "q", input_columns)?;
-            if let Some(column) = columns.get(index) {
-                ctx.push_str(" AS ")?;
-                ctx.push_quoted_ident(&column.name)?;
+            if let Some(derived_aliases) = ch_derived_group_aliases {
+                ctx.push_str("b.")?;
+                ctx.push_quoted_ident(&derived_aliases[index])?;
+            } else {
+                render_typed_expr_into(expr, ctx, "q", input_columns)?;
             }
+            let alias_name = columns
+                .get(index)
+                .map(|column| column.name.as_str())
+                .or_else(|| groups.get(index).and_then(|g| g.symbol.as_deref()))
+                .unwrap_or("group");
+            ctx.push_str(" AS ")?;
+            ctx.push_quoted_ident(alias_name)?;
         }
         for agg in aggregations {
             if !first {
                 ctx.push_str(", ")?;
             }
             first = false;
-            render_aggregate_into(agg, ctx, "q", input_columns)?;
+            render_aggregate_into(agg, ctx, source_alias, input_columns)?;
+        }
+        if let Some(derived_aliases) = ch_derived_group_aliases {
+            return render_clickhouse_derived_groups_prefix_into(
+                input_columns,
+                groups,
+                derived_aliases,
+                ctx,
+            );
         }
         return ctx.push_str(" FROM (");
     }
@@ -765,7 +923,12 @@ fn render_aggregate_prefix_into(
             ctx.push_str(", ")?;
         }
         inner_first = false;
-        render_typed_expr_into(expr, ctx, "q", input_columns)?;
+        if let Some(derived_aliases) = ch_derived_group_aliases {
+            ctx.push_str("b.")?;
+            ctx.push_quoted_ident(&derived_aliases[i])?;
+        } else {
+            render_typed_expr_into(expr, ctx, "q", input_columns)?;
+        }
         ctx.push_str(" AS ")?;
         ctx.push_quoted_ident(&format!("__lql_g_{i}"))?;
     }
@@ -780,7 +943,7 @@ fn render_aggregate_prefix_into(
                     ctx.push_str(", ")?;
                 }
                 inner_first = false;
-                render_aggregate_expr_into(agg, ctx, "q", input_columns)?;
+                render_aggregate_expr_into(agg, ctx, source_alias, input_columns)?;
                 ctx.push_str(" AS ")?;
                 ctx.push_quoted_ident(&format!("__lql_agg_{idx}"))?;
             }
@@ -795,7 +958,7 @@ fn render_aggregate_prefix_into(
                     match ctx.target {
                         Target::DuckDB => {
                             ctx.push_str("quantile_cont(")?;
-                            render_typed_expr_into(batch.arg, ctx, "q", input_columns)?;
+                            render_typed_expr_into(batch.arg, ctx, source_alias, input_columns)?;
                             ctx.push_str(", [")?;
                             for (j, (_, pct)) in batch.members.iter().enumerate() {
                                 if j > 0 {
@@ -814,7 +977,7 @@ fn render_aggregate_prefix_into(
                                 ctx.push_bind(ValueType::Float, json!(pct))?;
                             }
                             ctx.push_str(")(")?;
-                            render_typed_expr_into(batch.arg, ctx, "q", input_columns)?;
+                            render_typed_expr_into(batch.arg, ctx, source_alias, input_columns)?;
                             ctx.push_char(')')?;
                         }
                         Target::PostgreSQL => {
@@ -826,7 +989,7 @@ fn render_aggregate_prefix_into(
                                 ctx.push_bind(ValueType::Float, json!(pct))?;
                             }
                             ctx.push_str("]::double precision[]) WITHIN GROUP (ORDER BY ")?;
-                            render_typed_expr_into(batch.arg, ctx, "q", input_columns)?;
+                            render_typed_expr_into(batch.arg, ctx, source_alias, input_columns)?;
                             ctx.push_char(')')?;
                         }
                     }
@@ -845,7 +1008,7 @@ fn render_aggregate_prefix_into(
                     render_typed_expr_into(
                         agg_plan.pg_last_args[*last_index],
                         ctx,
-                        "q",
+                        source_alias,
                         input_columns,
                     )?;
                     ctx.push_str(") AS ")?;
@@ -855,7 +1018,115 @@ fn render_aggregate_prefix_into(
         }
     }
 
+    if let Some(derived_aliases) = ch_derived_group_aliases {
+        return render_clickhouse_derived_groups_prefix_into(
+            input_columns,
+            groups,
+            derived_aliases,
+            ctx,
+        );
+    }
     ctx.push_str(" FROM (")
+}
+
+fn is_direct_input_column(expr: &TypedExpr, input_columns: &[TypedColumn]) -> bool {
+    let mut current = &expr.expr;
+    while let Expr::Alias { expr: inner, .. } = current {
+        current = inner;
+    }
+    matches!(current, Expr::Column(name) if input_columns.iter().any(|column| column.name == *name))
+}
+
+fn fresh_group_alias(
+    index: usize,
+    input_columns: &[TypedColumn],
+    output_columns: &[TypedColumn],
+) -> String {
+    let mut candidate = format!("__lql_g_{index}");
+    while input_columns.iter().any(|column| column.name == candidate)
+        || output_columns.iter().any(|column| column.name == candidate)
+    {
+        candidate.push('_');
+    }
+    candidate
+}
+
+fn match_collector_eq_string(expr: &Expr) -> Option<&str> {
+    if let Expr::BinaryOp {
+        left,
+        op: BinOp::Eq,
+        right,
+    } = expr
+    {
+        if let (Expr::Column(col), Expr::Literal(Literal::String(value))) =
+            (left.as_ref(), right.as_ref())
+        {
+            if col == "collector" {
+                return Some(value.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn extract_raw_collector_scope_predicate<'a>(
+    predicate: &'a TypedExpr,
+    scan_columns: &[TypedColumn],
+    physical_columns: &[PhysicalColumn],
+) -> Option<(&'a str, Option<&'a Expr>)> {
+    let has_object_collector = scan_columns
+        .iter()
+        .any(|column| column.name == "collector" && column.field_type == ValueType::Object);
+    if !has_object_collector {
+        return None;
+    }
+    let has_raw_collector = physical_columns
+        .iter()
+        .any(|mapping| mapping.logical == "collector" && mapping.storage == "raw");
+    if !has_raw_collector {
+        return None;
+    }
+    if let Some(value) = match_collector_eq_string(&predicate.expr) {
+        return Some((value, None));
+    }
+    if let Expr::BinaryOp {
+        left,
+        op: BinOp::And,
+        right,
+    } = &predicate.expr
+    {
+        if let Some(value) = match_collector_eq_string(left) {
+            return Some((value, Some(right.as_ref())));
+        }
+    }
+    None
+}
+
+fn raw_collector_scope_expr(source: &str, mapping: &PhysicalColumn, target: Target) -> String {
+    let table = quote_identifier(source, target);
+    let raw_col = quote_identifier(&mapping.physical, target);
+    let default_raw_expr = format!("{table}.{raw_col}");
+    let raw_expr = match target {
+        Target::DuckDB => mapping
+            .expression
+            .as_deref()
+            .and_then(|expr| expr.split_once("json_extract("))
+            .and_then(|(_, rest)| rest.split_once(", '$.collector')"))
+            .map(|(inner, _)| inner)
+            .unwrap_or(default_raw_expr.as_str()),
+        Target::ClickHouse | Target::PostgreSQL => default_raw_expr.as_str(),
+    };
+    match target {
+        Target::DuckDB => format!(
+            "CASE WHEN json_valid({raw_expr}) THEN CASE WHEN json_type(json_extract({raw_expr}, '$.collector')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector') WHEN json_type(json_extract({raw_expr}, '$.collector')) = 'OBJECT' THEN COALESCE(CASE WHEN json_type(json_extract({raw_expr}, '$.collector.slug')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.slug') END, CASE WHEN json_type(json_extract({raw_expr}, '$.collector.id')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.id') END, CASE WHEN json_type(json_extract({raw_expr}, '$.collector.name')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.name') END) END END"
+        ),
+        Target::ClickHouse => format!(
+            "multiIf(JSONType({raw_expr}, 'collector') = 'String', JSONExtract({raw_expr}, 'collector', 'Nullable(String)'), JSONType({raw_expr}, 'collector') = 'Object', coalesce(if(JSONType({raw_expr}, 'collector', 'slug') = 'String', JSONExtract({raw_expr}, 'collector', 'slug', 'Nullable(String)'), NULL), if(JSONType({raw_expr}, 'collector', 'id') = 'String', JSONExtract({raw_expr}, 'collector', 'id', 'Nullable(String)'), NULL), if(JSONType({raw_expr}, 'collector', 'name') = 'String', JSONExtract({raw_expr}, 'collector', 'name', 'Nullable(String)'), NULL)), NULL)"
+        ),
+        Target::PostgreSQL => format!(
+            "CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector') = 'string' THEN ({raw_expr}::jsonb ->> 'collector') WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector') = 'object' THEN COALESCE(CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'slug') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'slug') END, CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'id') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'id') END, CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'name') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'name') END) END"
+        ),
+    }
 }
 
 fn render_aggregate_expr_into(
@@ -1085,6 +1356,188 @@ fn render_expr_into(
     render_expr_into_with_depth(expr, root_field_type, span, ctx, alias, input_columns, 0)
 }
 
+fn infer_expr_value_type(
+    expr: &Expr,
+    root_field_type: Option<&ValueType>,
+    input_columns: &[TypedColumn],
+    target: Target,
+    depth: usize,
+    max_depth: usize,
+) -> ValueType {
+    if depth > max_depth {
+        return ValueType::Unknown;
+    }
+    let next_depth = depth + 1;
+    match expr {
+        Expr::Alias { expr, .. } => infer_expr_value_type(
+            expr,
+            root_field_type,
+            input_columns,
+            target,
+            next_depth,
+            max_depth,
+        ),
+        Expr::Column(name) => {
+            if name == "*" {
+                ValueType::Unknown
+            } else if name.starts_with("attrs.")
+                && !input_columns.iter().any(|column| column.name == *name)
+            {
+                ValueType::Dynamic
+            } else {
+                input_columns
+                    .iter()
+                    .find(|column| column.name == *name)
+                    .map(|column| column.field_type.clone())
+                    .unwrap_or_else(|| match root_field_type {
+                        Some(ty) if *ty != ValueType::Unknown => ty.clone(),
+                        _ => ValueType::Dynamic,
+                    })
+            }
+        }
+        Expr::Parameter(_) | Expr::Wildcard => ValueType::Unknown,
+        Expr::Literal(lit) => match lit {
+            Literal::Duration(_) => ValueType::Duration,
+            Literal::Null => ValueType::Unknown,
+            Literal::String(_) => root_field_type
+                .filter(|ty| **ty != ValueType::Unknown)
+                .cloned()
+                .unwrap_or(ValueType::String),
+            Literal::Timestamp(_) => root_field_type
+                .filter(|ty| **ty != ValueType::Unknown)
+                .cloned()
+                .unwrap_or(ValueType::Timestamp),
+            Literal::Dynamic(_) => root_field_type
+                .filter(|ty| **ty != ValueType::Unknown)
+                .cloned()
+                .unwrap_or(ValueType::Dynamic),
+            Literal::Integer(_) => root_field_type
+                .filter(|ty| **ty != ValueType::Unknown)
+                .cloned()
+                .unwrap_or(ValueType::Int),
+            Literal::Float(_) => root_field_type
+                .filter(|ty| **ty != ValueType::Unknown)
+                .cloned()
+                .unwrap_or(ValueType::Float),
+            Literal::Bool(_) => root_field_type
+                .filter(|ty| **ty != ValueType::Unknown)
+                .cloned()
+                .unwrap_or(ValueType::Bool),
+        },
+        Expr::UnaryOp { op, expr: inner } => match op {
+            UnaryOp::Not => ValueType::Bool,
+            UnaryOp::Neg => {
+                infer_expr_value_type(inner, None, input_columns, target, next_depth, max_depth)
+            }
+        },
+        Expr::BinaryOp { left, op, right } => {
+            if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
+                return ValueType::Bool;
+            }
+            match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    let left_ty = infer_expr_value_type(
+                        left,
+                        None,
+                        input_columns,
+                        target,
+                        next_depth,
+                        max_depth,
+                    );
+                    let right_ty = infer_expr_value_type(
+                        right,
+                        None,
+                        input_columns,
+                        target,
+                        next_depth,
+                        max_depth,
+                    );
+                    match op {
+                        BinOp::Add
+                            if (left_ty == ValueType::Timestamp
+                                && right_ty == ValueType::Duration)
+                                || (left_ty == ValueType::Duration
+                                    && right_ty == ValueType::Timestamp) =>
+                        {
+                            ValueType::Timestamp
+                        }
+                        BinOp::Sub
+                            if left_ty == ValueType::Timestamp
+                                && right_ty == ValueType::Duration =>
+                        {
+                            ValueType::Timestamp
+                        }
+                        BinOp::Sub
+                            if left_ty == ValueType::Timestamp
+                                && right_ty == ValueType::Timestamp =>
+                        {
+                            ValueType::Duration
+                        }
+                        _ => {
+                            if left_ty.is_numeric() && right_ty.is_numeric() {
+                                crate::ir::numeric_binary_type(op, &left_ty, &right_ty, target)
+                            } else if let Some(ty) = root_field_type.filter(|ty| ty.is_numeric()) {
+                                ty.clone()
+                            } else {
+                                ValueType::Unknown
+                            }
+                        }
+                    }
+                }
+                _ => ValueType::Bool,
+            }
+        }
+        Expr::InList { .. } | Expr::Between { .. } => ValueType::Bool,
+        Expr::Function { name, args } => {
+            let Some(signature) = function_signature(name) else {
+                return ValueType::Unknown;
+            };
+            match &signature.returns {
+                crate::functions::ReturnType::Fixed(value_type) => value_type.clone(),
+                crate::functions::ReturnType::Arg(index) => args
+                    .get(*index)
+                    .map(|arg| {
+                        infer_expr_value_type(
+                            arg,
+                            None,
+                            input_columns,
+                            target,
+                            next_depth,
+                            max_depth,
+                        )
+                    })
+                    .unwrap_or(ValueType::Unknown),
+                crate::functions::ReturnType::CommonFrom(start) => args
+                    .get(*start..)
+                    .and_then(|slice| {
+                        let first = slice.first()?;
+                        let mut acc = infer_expr_value_type(
+                            first,
+                            None,
+                            input_columns,
+                            target,
+                            next_depth,
+                            max_depth,
+                        );
+                        for arg in &slice[1..] {
+                            let ty = infer_expr_value_type(
+                                arg,
+                                None,
+                                input_columns,
+                                target,
+                                next_depth,
+                                max_depth,
+                            );
+                            acc = crate::ir::common_value_type(&acc, &ty)?;
+                        }
+                        Some(acc)
+                    })
+                    .unwrap_or(ValueType::Unknown),
+            }
+        }
+    }
+}
+
 fn render_expr_into_with_depth(
     expr: &Expr,
     root_field_type: Option<&ValueType>,
@@ -1105,8 +1558,8 @@ fn render_expr_into_with_depth(
     match expr {
         Expr::Alias { expr, .. } => render_expr_into_with_depth(
             expr,
-            None,
-            Span::empty(0),
+            root_field_type,
+            span,
             ctx,
             alias,
             input_columns,
@@ -1168,10 +1621,10 @@ fn render_expr_into_with_depth(
                 })?;
                 return Ok(());
             }
-            if is_simple_infix_binary(expr) {
+            if is_simple_infix_binary(expr, ctx.target) {
                 let mut spine: Vec<(BinOp, &Expr)> = vec![(*op, right.as_ref())];
                 let mut cur_left: &Expr = left.as_ref();
-                while is_simple_infix_binary(cur_left) {
+                while is_simple_infix_binary(cur_left, ctx.target) {
                     if let Expr::BinaryOp {
                         left: next_left,
                         op: next_op,
@@ -1332,6 +1785,87 @@ fn render_expr_into_with_depth(
                     ctx.push_str(" AS DOUBLE PRECISION) / ")?;
                     render_expr_into(right, None, Span::empty(0), ctx, alias, input_columns)?;
                 }
+                BinOp::Mod if ctx.target == Target::PostgreSQL => {
+                    let result_type = infer_expr_value_type(
+                        expr,
+                        root_field_type,
+                        input_columns,
+                        ctx.target,
+                        depth,
+                        ctx.max_expr_depth,
+                    );
+                    match result_type {
+                        ValueType::Int => {
+                            ctx.push_str("MOD(CAST(")?;
+                            render_expr_into_with_depth(
+                                left,
+                                None,
+                                Span::empty(0),
+                                ctx,
+                                alias,
+                                input_columns,
+                                next_depth,
+                            )?;
+                            ctx.push_str(" AS BIGINT), CAST(")?;
+                            render_expr_into_with_depth(
+                                right,
+                                None,
+                                Span::empty(0),
+                                ctx,
+                                alias,
+                                input_columns,
+                                next_depth,
+                            )?;
+                            ctx.push_str(" AS BIGINT))")?;
+                        }
+                        ValueType::Float => {
+                            ctx.push_str("SELECT CASE WHEN v.x IS NULL OR v.y IS NULL THEN NULL::double precision WHEN v.y = 0.0::double precision THEN v.x / v.y WHEN v.x = 'NaN'::double precision OR v.y = 'NaN'::double precision OR ABS(v.x) = 'Infinity'::double precision THEN 'NaN'::double precision WHEN ABS(v.y) = 'Infinity'::double precision OR ABS(v.x) < ABS(v.y) THEN v.x WHEN ABS(v.y) < 1e299::double precision AND ABS(v.x) < ABS(v.y) * 67108864.0::double precision THEN CASE WHEN v.x < 0.0::double precision THEN -1.0::double precision ELSE 1.0::double precision END * CASE WHEN ABS(v.x) - ABS(v.y) < ABS(v.y) THEN ABS(v.x) - ABS(v.y) ELSE CASE WHEN (ABS(v.x) - TRUNC(ABS(v.x) / ABS(v.y)) * ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) - TRUNC(ABS(v.x) / ABS(v.y)) * (ABS(v.y) - ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) < 0.0::double precision THEN ((ABS(v.x) - TRUNC(ABS(v.x) / ABS(v.y)) * ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) - TRUNC(ABS(v.x) / ABS(v.y)) * (ABS(v.y) - ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y))))) + ABS(v.y) ELSE (ABS(v.x) - TRUNC(ABS(v.x) / ABS(v.y)) * ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) - TRUNC(ABS(v.x) / ABS(v.y)) * (ABS(v.y) - ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) END END ELSE (WITH RECURSIVE __lql_m(r, y, yh, yl, ly, sc, it) AS (SELECT b.r0, b.y0, b.t - (b.t - b.y0), b.y0 - (b.t - (b.t - b.y0)), FLOOR(LN(b.y0) / LN(2.0::double precision)), b.sc, 0 FROM (SELECT ABS(v.x) * s.sc AS r0, ABS(v.y) * s.sc AS y0, ABS(v.y) * s.sc * 134217729.0::double precision AS t, s.sc FROM (SELECT CASE WHEN ABS(v.y) >= 1e299::double precision THEN POWER(2.0::double precision, -54.0::double precision) ELSE 1.0::double precision END AS sc) AS s) AS b UNION ALL SELECT CASE WHEN nr.r0 < 0.0::double precision THEN nr.r0 + ys.ys WHEN nr.r0 >= ys.ys THEN nr.r0 - ys.ys ELSE nr.r0 END, m.y, m.yh, m.yl, m.ly, m.sc, m.it + 1 FROM __lql_m AS m CROSS JOIN LATERAL (SELECT GREATEST(FLOOR(LN(m.r) / LN(2.0::double precision)) - m.ly - 23.0::double precision, 0.0::double precision) AS k) AS dk CROSS JOIN LATERAL (SELECT POWER(2.0::double precision, LEAST(dk.k, 1023.0::double precision)) AS p1, POWER(2.0::double precision, LEAST(GREATEST(dk.k - 1023.0::double precision, 0.0::double precision), 1023.0::double precision)) AS p2, POWER(2.0::double precision, GREATEST(dk.k - 2046.0::double precision, 0.0::double precision)) AS p3) AS pk CROSS JOIN LATERAL (SELECT m.y * pk.p1 * pk.p2 * pk.p3 AS ys, m.yh * pk.p1 * pk.p2 * pk.p3 AS yhs, m.yl * pk.p1 * pk.p2 * pk.p3 AS yls) AS ys CROSS JOIN LATERAL (SELECT TRUNC(m.r / ys.ys) AS q) AS qv CROSS JOIN LATERAL (SELECT CASE WHEN qv.q = 1.0::double precision THEN m.r - ys.ys ELSE (m.r - qv.q * ys.yhs) - qv.q * ys.yls END AS r0) AS nr WHERE m.r >= m.y AND m.it < 128) SELECT CASE WHEN v.x < 0.0::double precision THEN -(r / sc) ELSE r / sc END FROM __lql_m WHERE r < y OR it >= 128 LIMIT 1) END FROM (VALUES (CAST(")?;
+                            render_expr_into_with_depth(
+                                left,
+                                None,
+                                Span::empty(0),
+                                ctx,
+                                alias,
+                                input_columns,
+                                next_depth,
+                            )?;
+                            ctx.push_str(" AS DOUBLE PRECISION), CAST(")?;
+                            render_expr_into_with_depth(
+                                right,
+                                None,
+                                Span::empty(0),
+                                ctx,
+                                alias,
+                                input_columns,
+                                next_depth,
+                            )?;
+                            ctx.push_str(" AS DOUBLE PRECISION))) AS v(x, y)")?;
+                        }
+                        _ => {
+                            ctx.push_str("MOD(CAST(")?;
+                            render_expr_into_with_depth(
+                                left,
+                                None,
+                                Span::empty(0),
+                                ctx,
+                                alias,
+                                input_columns,
+                                next_depth,
+                            )?;
+                            ctx.push_str(" AS NUMERIC), CAST(")?;
+                            render_expr_into_with_depth(
+                                right,
+                                None,
+                                Span::empty(0),
+                                ctx,
+                                alias,
+                                input_columns,
+                                next_depth,
+                            )?;
+                            ctx.push_str(" AS NUMERIC))")?;
+                        }
+                    }
+                }
                 _ => {
                     render_expr_into(left, None, Span::empty(0), ctx, alias, input_columns)?;
                     ctx.push_char(' ')?;
@@ -1472,13 +2006,17 @@ fn render_expr_into_with_depth(
                     render_unary_fn_into("UPPER(", &args[0], ")", ctx, alias, input_columns)
                 }
                 "strlen" => {
-                    render_unary_fn_into("LENGTH(", &args[0], ")", ctx, alias, input_columns)
+                    let prefix = match ctx.target {
+                        Target::ClickHouse => "lengthUTF8(",
+                        Target::DuckDB | Target::PostgreSQL => "LENGTH(",
+                    };
+                    render_unary_fn_into(prefix, &args[0], ")", ctx, alias, input_columns)
                 }
                 "trim" => render_unary_fn_into("TRIM(", &args[0], ")", ctx, alias, input_columns),
                 "substring" => {
                     let prefix = match ctx.target {
                         Target::DuckDB => "SUBSTRING(",
-                        Target::ClickHouse => "substring(",
+                        Target::ClickHouse => "substringUTF8(",
                         Target::PostgreSQL => "SUBSTR(",
                     };
                     render_args_fn_into(prefix, args, ctx, alias, input_columns)
@@ -2218,7 +2756,7 @@ fn is_null_expr(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(Literal::Null))
 }
 
-fn is_simple_infix_binary(expr: &Expr) -> bool {
+fn is_simple_infix_binary(expr: &Expr, target: Target) -> bool {
     matches!(
         expr,
         Expr::BinaryOp { left, op, right }
@@ -2230,8 +2768,9 @@ fn is_simple_infix_binary(expr: &Expr) -> bool {
                     | BinOp::EndsWith
                     | BinOp::Matches
                     | BinOp::NotMatches
-            ) && !(matches!(op, BinOp::Eq | BinOp::Neq)
-                && (is_null_expr(left) || is_null_expr(right)))
+            ) && !(target == Target::PostgreSQL && *op == BinOp::Mod)
+                && !(matches!(op, BinOp::Eq | BinOp::Neq)
+                    && (is_null_expr(left) || is_null_expr(right)))
     )
 }
 
@@ -2920,13 +3459,17 @@ mod tests {
         );
         assert!(
             ch_sql.contains(
-                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `attrs.http.host`"
+                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `__lql_g_0`"
             ),
+            "expected pre-projected attrs group in ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("b.`__lql_g_0` AS `attrs.http.host`"),
             "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
         );
         assert!(
-            ch_sql.contains("GROUP BY JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
-            "expected unaliased GROUP BY expression in ClickHouse SQL: {ch_sql}"
+            ch_sql.contains("GROUP BY b.`__lql_g_0`"),
+            "expected qualified derived-table GROUP BY reference in ClickHouse SQL: {ch_sql}"
         );
 
         // PostgreSQL

@@ -1477,7 +1477,7 @@ fn schema_columns(schema: &Schema) -> Vec<TypedColumn> {
     result.sort_by(|a, b| a.name.cmp(&b.name));
     result
 }
-fn numeric_binary_type(
+pub(crate) fn numeric_binary_type(
     op: &BinOp,
     left: &ValueType,
     right: &ValueType,
@@ -1549,7 +1549,7 @@ fn unwrap_alias(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn common_value_type(left: &ValueType, right: &ValueType) -> Option<ValueType> {
+pub(crate) fn common_value_type(left: &ValueType, right: &ValueType) -> Option<ValueType> {
     if left == &ValueType::Unknown || left == &ValueType::Dynamic {
         return Some(right.clone());
     }

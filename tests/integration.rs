@@ -149,11 +149,7 @@ fn averages_report_target_and_input_aware_types() {
             );
         }
     }
-    for (target, expected_type) in [
-        (Target::DuckDB, ValueType::Float),
-        (Target::ClickHouse, ValueType::Float),
-        (Target::PostgreSQL, ValueType::Float),
-    ] {
+    for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
         let plan = lql::render_query_with_options(
             "from events | summarize avg(status_code / status_code)",
             target,
@@ -163,7 +159,7 @@ fn averages_report_target_and_input_aware_types() {
             QueryPolicy::default(),
         )
         .unwrap();
-        assert_eq!(plan.output_schema[0].field_type, expected_type);
+        assert_eq!(plan.output_schema[0].field_type, ValueType::Float);
     }
 }
 
@@ -528,7 +524,9 @@ fn clickhouse_grouping_uses_expressions_not_ordinals() {
         timeseries.sql
     );
     assert!(
-        timeseries.sql.ends_with(") AS b GROUP BY b.`timestamp`"),
+        timeseries
+            .sql
+            .ends_with(") AS b GROUP BY b.`timestamp` ORDER BY b.`timestamp` ASC"),
         "{}",
         timeseries.sql
     );
@@ -584,14 +582,16 @@ fn summarize_bin_sort_aliases_group_column_across_dialects() {
 
     let clickhouse = compile_to_clickhouse(query).unwrap();
     assert!(
-        clickhouse.contains(
-            "SELECT toStartOfInterval(q.`timestamp`, toIntervalMinute(5)) AS `bin`, COUNT(*) AS `event_count`"
-        ),
+        clickhouse.contains("toStartOfInterval(q.`timestamp`, toIntervalMinute(5)) AS `__lql_g_0`"),
         "ClickHouse SQL: {clickhouse}"
     );
     assert!(
-        clickhouse.contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute(5)))"),
-        "ClickHouse GROUP BY must use unaliased expression: {clickhouse}"
+        clickhouse.contains("SELECT b.`__lql_g_0` AS `bin`, COUNT(*) AS `event_count`"),
+        "ClickHouse SQL: {clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("GROUP BY b.`__lql_g_0`)"),
+        "ClickHouse GROUP BY must reference qualified derived group column: {clickhouse}"
     );
     assert!(
         !clickhouse.contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute(5)) AS"),
@@ -632,24 +632,17 @@ fn summarize_multi_group_aliases_all_group_columns_across_dialects() {
 
     let clickhouse = render_query(query, Target::ClickHouse).unwrap();
     assert!(
-        clickhouse
-            .sql
-            .contains("AS `bin`, q.`service` AS `service`, COUNT(*) AS `total`"),
+        clickhouse.sql.contains(
+            "SELECT b.`__lql_g_0` AS `bin`, b.`__lql_g_1` AS `service`, COUNT(*) AS `total`"
+        ),
         "ClickHouse SQL: {}",
         clickhouse.sql
     );
     assert!(
         clickhouse
             .sql
-            .contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute("),
-        "ClickHouse SQL: {}",
-        clickhouse.sql
-    );
-    assert!(
-        clickhouse
-            .sql
-            .contains(", q.`service`) AS q ORDER BY q.`bin` ASC"),
-        "ClickHouse GROUP BY must keep unaliased expressions: {}",
+            .contains("GROUP BY b.`__lql_g_0`, b.`__lql_g_1`) AS q ORDER BY q.`bin` ASC"),
+        "ClickHouse GROUP BY must reference qualified derived group columns: {}",
         clickhouse.sql
     );
     assert!(
@@ -657,7 +650,7 @@ fn summarize_multi_group_aliases_all_group_columns_across_dialects() {
         "ClickHouse SQL: {}",
         clickhouse.sql
     );
-    assert_eq!(clickhouse.parameters.len(), 2);
+    assert_eq!(clickhouse.parameters.len(), 1);
 }
 
 #[test]
@@ -676,11 +669,15 @@ fn summarize_function_group_expression_aliases_column() {
 
     let clickhouse = compile_to_clickhouse(query).unwrap();
     assert!(
-        clickhouse.contains("SELECT LOWER(q.`service`) AS `tolower`, COUNT(*) AS `count`"),
+        clickhouse.contains("LOWER(q.`service`) AS `__lql_g_0`"),
         "ClickHouse SQL: {clickhouse}"
     );
     assert!(
-        clickhouse.contains("GROUP BY LOWER(q.`service`)) AS q ORDER BY q.`tolower` ASC"),
+        clickhouse.contains("SELECT b.`__lql_g_0` AS `tolower`, COUNT(*) AS `count`"),
+        "ClickHouse SQL: {clickhouse}"
+    );
+    assert!(
+        clickhouse.contains("GROUP BY b.`__lql_g_0`) AS q ORDER BY q.`tolower` ASC"),
         "ClickHouse SQL: {clickhouse}"
     );
 }
@@ -979,7 +976,12 @@ fn strlen_returns_integer_and_supports_arithmetic_and_comparisons() {
     for target in [Target::DuckDB, Target::ClickHouse, Target::PostgreSQL] {
         let alone = render_query("from events | project strlen(service)", target).unwrap();
         assert_eq!(alone.output_schema[0].field_type, ValueType::Int);
-        assert!(alone.sql.contains("LENGTH(") || alone.sql.contains("length("));
+        match target {
+            Target::ClickHouse => assert!(alone.sql.contains("lengthUTF8("), "{}", alone.sql),
+            Target::DuckDB | Target::PostgreSQL => {
+                assert!(alone.sql.contains("LENGTH("), "{}", alone.sql)
+            }
+        }
 
         let arithmetic = render_query(
             "from events | extend size = strlen(service) + 1 | project size",
@@ -1472,9 +1474,11 @@ fn semantic_corpus_v01_keeps_target_contracts() {
 /// directly to the source scan (not appended after aggregation/projection).
 fn assert_source_scope(plan: &lql::CompiledQuery) {
     assert!(
-        plan.sql.contains(
-            r#"FROM "events") AS q WHERE ((q."collector" = ?) AND (q."environment" = ?))"#
-        ),
+        plan.sql
+            .contains(r#"FROM "events" WHERE (CASE WHEN json_valid("events"."raw")"#)
+            && plan
+                .sql
+                .contains(r#"= ?)) AS q WHERE (q."environment" = ?)"#),
         "scope predicate must filter the source scan directly: {}",
         plan.sql
     );
@@ -1548,7 +1552,8 @@ fn scoped_query_with_single_scope_field_filters_at_source() {
 
     assert!(
         plan.sql
-            .contains(r#"FROM "events") AS q WHERE (q."collector" = ?)"#),
+            .contains(r#"FROM "events" WHERE (CASE WHEN json_valid("events"."raw")"#)
+            && plan.sql.contains(r#"= ?)) AS q GROUP BY 1"#),
         "single scope predicate must filter the source: {}",
         plan.sql
     );
@@ -1599,11 +1604,25 @@ fn division_types_and_sql_match_backend_semantics() {
         ValueType::Float
     );
 
-    for target in [Target::DuckDB, Target::ClickHouse] {
-        let plan = render_query("from events | project 5 / 2", target).unwrap();
-        assert_eq!(plan.output_schema[0].field_type, ValueType::Float);
-        assert!(!plan.sql.contains("CAST("), "{target:?}: {}", plan.sql);
-    }
+    let duckdb_div = render_query("from events | project 5 / 2", Target::DuckDB).unwrap();
+    assert_eq!(duckdb_div.output_schema[0].field_type, ValueType::Float);
+    assert!(
+        duckdb_div
+            .sql
+            .starts_with(r#"SELECT (? / ?) AS "expression" FROM"#),
+        "DuckDB: {}",
+        duckdb_div.sql
+    );
+
+    let clickhouse_div = render_query("from events | project 5 / 2", Target::ClickHouse).unwrap();
+    assert_eq!(clickhouse_div.output_schema[0].field_type, ValueType::Float);
+    assert!(
+        clickhouse_div
+            .sql
+            .starts_with("SELECT ({p0:Int64} / {p1:Int64}) AS `expression` FROM"),
+        "ClickHouse: {}",
+        clickhouse_div.sql
+    );
 }
 
 #[test]
@@ -2191,10 +2210,6 @@ fn loza_schema_with_private_fields(target: Target, private_fields: &[&str]) -> S
         }
     }
     let mut schema = Schema::from_document(&document, "events").expect("valid schema");
-    if let Some(col) = schema.columns.get_mut("collector") {
-        col.field_type = lql::schema::FieldType::String;
-        col.is_nested = false;
-    }
     if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
         schema.table = "loza_events".to_string();
     }
@@ -3500,7 +3515,7 @@ fn aggregate_bin_group_expression_is_aliased_across_dialects() {
     let clickhouse = render_query(query, Target::ClickHouse).unwrap();
     assert!(
         clickhouse.sql.contains(
-            "SELECT toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `bin`, COUNT(*) AS `cnt`"
+            "toStartOfInterval(q.`timestamp`, toIntervalMinute({p0:Int64})) AS `__lql_g_0`"
         ),
         "ClickHouse: {}",
         clickhouse.sql
@@ -3508,7 +3523,12 @@ fn aggregate_bin_group_expression_is_aliased_across_dialects() {
     assert!(
         clickhouse
             .sql
-            .contains("GROUP BY toStartOfInterval(q.`timestamp`, toIntervalMinute({p1:Int64}))"),
+            .contains("SELECT b.`__lql_g_0` AS `bin`, COUNT(*) AS `cnt`"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
+        clickhouse.sql.contains("GROUP BY b.`__lql_g_0`"),
         "ClickHouse: {}",
         clickhouse.sql
     );
@@ -3534,9 +3554,8 @@ fn aggregate_bin_group_expression_is_aliased_across_dialects() {
         "ClickHouse: {}",
         clickhouse.sql
     );
-    assert_eq!(clickhouse.parameters.len(), 2);
+    assert_eq!(clickhouse.parameters.len(), 1);
     assert_eq!(clickhouse.parameters[0].value, serde_json::json!(5));
-    assert_eq!(clickhouse.parameters[1].value, serde_json::json!(5));
 }
 
 #[test]
@@ -3583,19 +3602,24 @@ fn aggregate_function_group_expression_is_aliased_for_downstream_filter() {
 
     let clickhouse = render_query(query, Target::ClickHouse).unwrap();
     assert!(
+        clickhouse.sql.contains("LOWER(q.`service`) AS `__lql_g_0`"),
+        "ClickHouse: {}",
+        clickhouse.sql
+    );
+    assert!(
         clickhouse
             .sql
-            .contains("SELECT LOWER(q.`service`) AS `tolower`, COUNT(*) AS `count`"),
+            .contains("SELECT b.`__lql_g_0` AS `tolower`, COUNT(*) AS `count`"),
         "ClickHouse: {}",
         clickhouse.sql
     );
     assert!(
-        clickhouse.sql.contains("GROUP BY LOWER(q.`service`)"),
+        clickhouse.sql.contains("GROUP BY b.`__lql_g_0`"),
         "ClickHouse: {}",
         clickhouse.sql
     );
     assert!(
-        !clickhouse.sql.contains("GROUP BY LOWER(q.`service`) AS"),
+        !clickhouse.sql.contains("GROUP BY b.`__lql_g_0` AS"),
         "ClickHouse: {}",
         clickhouse.sql
     );

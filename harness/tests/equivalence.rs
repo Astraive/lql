@@ -1511,6 +1511,22 @@ fn live_three_engine_floating_remainder_value_parity() {
         (20, "-1e20 % 3.0", -1e20, 3.0, None),
         (21, "DBL_MAX % 3.0", f64::MAX, 3.0, None),
         (22, "1e300 % 1e-300", 1e300, 1e-300, None),
+        // Extreme binary64 boundary, subnormal, and large-divisor scaling cases:
+        (
+            23,
+            "DBL_MAX % DBL_TRUE_MIN",
+            f64::MAX,
+            f64::from_bits(1),
+            None,
+        ),
+        (24, "1e-320 % 3e-322", 1e-320, 3e-322, Some(1e-322)),
+        (25, "DBL_MAX % 1.5e299", f64::MAX, 1.5e299, None),
+        // Exact-zero and negative-zero sign-preservation cases:
+        (26, "-4.0 % 2.0 (-0.0)", -4.0, 2.0, Some(1e-15)),
+        (27, "-4.0 % -2.0 (-0.0)", -4.0, -2.0, Some(1e-15)),
+        (28, "-0.0 % 2.0 (-0.0)", -0.0, 2.0, Some(1e-15)),
+        (29, "-0.0 % -2.0 (-0.0)", -0.0, -2.0, Some(1e-15)),
+        (30, "-1e20 % 2.0 (-0.0)", -1e20, 2.0, Some(1e-15)),
     ];
 
     let schema = Schema::from_document(
@@ -1679,17 +1695,15 @@ fn live_three_engine_floating_remainder_value_parity() {
         assert_eq!(p.2, "float", "[{label}] PostgreSQL typeof");
 
         // PostgreSQL MUST match DuckDB (exact IEEE-754 fmod) bit-for-bit across EVERY case,
-        // including large-quotient inputs where |a / b| >= 2^52 (never skipped).
+        // including large-quotient inputs where |a / b| >= 2^52 and negative-zero sign bits.
         assert_eq!(p.1, d.1, "[{label}] PG ({:?}) != DuckDB ({:?})", p.1, d.1);
-        if p.1 != 0.0 {
-            assert_eq!(
-                p.1.to_bits(),
-                d.1.to_bits(),
-                "[{label}] PG bits ({:#018x}) != DuckDB bits ({:#018x})",
-                p.1.to_bits(),
-                d.1.to_bits()
-            );
-        }
+        assert_eq!(
+            p.1.to_bits(),
+            d.1.to_bits(),
+            "[{label}] PG bits ({:#018x}) != DuckDB bits ({:#018x})",
+            p.1.to_bits(),
+            d.1.to_bits()
+        );
 
         // ClickHouse 24.8 natively implements Float64 `%` (`modulo`) via `a - trunc(a / b) * b`
         // and has no `fmod`, so it matches DuckDB/PostgreSQL for |a / b| < 2^52 (and 1e300 % 3.0).

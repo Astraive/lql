@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[test]
 fn query_uses_scoped_route_and_bearer_precedence() {
@@ -429,12 +430,26 @@ fn live_query_fixtures_execute_against_live_collector() {
                 let expected_rows = case["expected_row_count"]
                     .as_u64()
                     .expect("expected_row_count") as usize;
-                let result = client
-                    .query(query, params, limit)
-                    .expect("typed scoped query must succeed against live collector");
+                // Ingest acknowledges enqueueing, not query visibility. The DuckDB
+                // writer may still be waiting to flush a batch containing this seed.
+                let visibility_deadline = Instant::now() + Duration::from_secs(5);
+                let result = loop {
+                    let result = client
+                        .query(query, params.clone(), limit)
+                        .expect("typed scoped query must succeed against live collector");
+                    if expected_rows == 0 || result.row_count != 0 || !result.rows.is_empty() {
+                        break result;
+                    }
+
+                    let remaining = visibility_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break result;
+                    }
+                    thread::sleep(Duration::from_millis(50).min(remaining));
+                };
                 assert_eq!(
                     result.row_count, expected_rows,
-                    "typed scoped query row_count mismatch: {result:?}"
+                    "typed scoped query row_count mismatch after waiting for the seed: {result:?}"
                 );
                 assert_eq!(result.rows.len(), expected_rows);
                 executed_http_cases += 1;

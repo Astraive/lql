@@ -840,10 +840,13 @@ mod tests {
         let response: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(response["error"]["code"], "compile_failed");
         assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL110");
-        assert!(response["error"]["diagnostics"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("invalid raw_decrypt_function"));
+        assert!(
+            response["error"]["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid raw_decrypt_function"),
+            "unexpected error response: {response}"
+        );
     }
 
     fn check_response(id: u32, target: &str) -> Value {

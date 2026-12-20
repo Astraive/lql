@@ -1374,11 +1374,13 @@ fn render_expr_with_depth(
                         out
                     }
                     ValueType::Float => {
-                        let mut out = SqlFragment::literal("CAST(MOD(CAST(");
+                        let mut out = SqlFragment::literal(
+                            "SELECT __lql_m.x - TRUNC(__lql_m.x / __lql_m.y) * __lql_m.y FROM (VALUES (CAST(",
+                        );
                         out.push_fragment(left_value);
-                        out.push_str(" AS NUMERIC), CAST(");
+                        out.push_str(" AS DOUBLE PRECISION), CAST(");
                         out.push_fragment(right_value);
-                        out.push_str(" AS NUMERIC)) AS DOUBLE PRECISION)");
+                        out.push_str(" AS DOUBLE PRECISION))) AS __lql_m(x, y)");
                         out
                     }
                     _ => {

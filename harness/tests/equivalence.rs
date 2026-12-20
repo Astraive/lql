@@ -1376,3 +1376,325 @@ fn live_clickhouse_group_by_alias_collision_under_both_prefer_settings() {
         .unwrap();
     }
 }
+
+/// Live 3-engine regression test for floating remainder (`%`) value parity across
+/// DuckDB, ClickHouse, and PostgreSQL. Verifies that PostgreSQL preserves binary
+/// IEEE-754 floating-point semantics (instead of rounding through `NUMERIC`) for
+/// `0.3 % 0.1`, nearby ULP values, negative sign combinations, small magnitudes,
+/// and large magnitudes, while preserving `FLOAT8` wire types and single-evaluation
+/// bind parameters.
+#[test]
+fn live_three_engine_floating_remainder_value_parity() {
+    use lql::{QueryPolicy, ValueType};
+    use postgres::{types::Type, Client, NoTls};
+    use serde_json::{json, Value};
+
+    // 1. Live 3-engine literal expression parity on DuckDB, ClickHouse, and PostgreSQL.
+    {
+        let mut guard = shared_engines().lock().unwrap_or_else(|e| e.into_inner());
+        let LiveEngines { duck, ch, pg } = &mut *guard;
+
+        let lit_query = r#"
+            from events
+            | sort event_id asc
+            | limit 1
+            | project
+                pos_03_01 = 0.3 % 0.1,
+                neg_a_03_01 = -(0.3 % 0.1),
+                pos_06_01 = 0.6 % 0.1,
+                pos_07_01 = 0.7 % 0.1,
+                pos_09_03 = 0.9 % 0.3,
+                pos_12_01 = 1.2 % 0.1,
+                pos_55_20 = 5.5 % 2.0,
+                t_03_01 = typeof(0.3 % 0.1)
+        "#;
+
+        let plan_duck = lql::render_query(lit_query, Target::DuckDB).unwrap();
+        let plan_ch = lql::render_query(lit_query, Target::ClickHouse).unwrap();
+        let plan_pg = lql::render_query(lit_query, Target::PostgreSQL).unwrap();
+
+        // Ensure PostgreSQL does not duplicate bind parameters for floating `%`.
+        // (typeof() adds its own parameters on PG, so also check a pure-mod query.)
+        let pure_mod_q = "from events | limit 1 | project r = 0.3 % 0.1";
+        let pure_duck = lql::render_query(pure_mod_q, Target::DuckDB).unwrap();
+        let pure_ch = lql::render_query(pure_mod_q, Target::ClickHouse).unwrap();
+        let pure_pg = lql::render_query(pure_mod_q, Target::PostgreSQL).unwrap();
+        assert_eq!(pure_duck.parameters.len(), pure_pg.parameters.len());
+        assert_eq!(pure_ch.parameters.len(), pure_pg.parameters.len());
+
+        let res_duck = duck.execute(&plan_duck).unwrap();
+        let res_ch = ch.execute(&plan_ch).unwrap();
+        let res_pg = pg.execute(&plan_pg).unwrap();
+
+        compare_results(
+            "float_mod_literals_duck_vs_ch",
+            lit_query,
+            true,
+            1e-12,
+            &res_duck,
+            &res_ch,
+        )
+        .unwrap();
+        compare_results(
+            "float_mod_literals_duck_vs_pg",
+            lit_query,
+            true,
+            1e-12,
+            &res_duck,
+            &res_pg,
+        )
+        .unwrap();
+        compare_results(
+            "float_mod_literals_ch_vs_pg",
+            lit_query,
+            true,
+            1e-15,
+            &res_ch,
+            &res_pg,
+        )
+        .unwrap();
+
+        // Confirm `0.3 % 0.1` is ~0.09999999999999998 (IEEE-754 binary64), not decimal 0.0.
+        let pg_03_01 = match res_pg.rows[0][0] {
+            CellValue::Float(v) => v,
+            ref other => panic!("expected Float for 0.3 % 0.1, got {other:?}"),
+        };
+        assert!(
+            (pg_03_01 - (0.3_f64 % 0.1_f64)).abs() < 1e-15,
+            "expected binary64 0.3 % 0.1 ~= 0.09999999999999998, got {pg_03_01}"
+        );
+        let pg_neg_03_01 = match res_pg.rows[0][1] {
+            CellValue::Float(v) => v,
+            ref other => panic!("expected Float for -0.3 % 0.1, got {other:?}"),
+        };
+        assert!(
+            (pg_neg_03_01 - (-0.3_f64 % 0.1_f64)).abs() < 1e-15,
+            "expected binary64 -0.3 % 0.1 ~= -0.09999999999999998, got {pg_neg_03_01}"
+        );
+    }
+
+    // 2. Column-backed IEEE-754 binary64 matrix (including ULP neighbors, negative,
+    // small-magnitude, and large-magnitude cases) executed on live DuckDB, ClickHouse,
+    // and PostgreSQL with wire-type verification on PostgreSQL.
+    let next_down = |v: f64| f64::from_bits(v.to_bits() - 1);
+    let next_up = |v: f64| f64::from_bits(v.to_bits() + 1);
+
+    // (id, label, a, b, duck_pg_tol)
+    // For |a / b| < 2^52 (and 1e300 % 3.0), all three engines agree closely.
+    // For |a / b| >= 2^52 (e.g. 1e20 % 3.0), ClickHouse and PostgreSQL both evaluate
+    // `a - trunc(a / b) * b` in IEEE-754 Float64 and match each other bit-for-bit,
+    // whereas DuckDB uses exact std::fmod.
+    let cases: Vec<(i64, &str, f64, f64, Option<f64>)> = vec![
+        (1, "0.3 % 0.1", 0.3, 0.1, Some(1e-15)),
+        (2, "nextdown(0.3) % 0.1", next_down(0.3), 0.1, Some(1e-15)),
+        (3, "nextup(0.3) % 0.1", next_up(0.3), 0.1, Some(1e-15)),
+        (4, "0.3 % nextdown(0.1)", 0.3, next_down(0.1), Some(1e-15)),
+        (5, "0.3 % nextup(0.1)", 0.3, next_up(0.1), Some(1e-15)),
+        (6, "-0.3 % 0.1", -0.3, 0.1, Some(1e-15)),
+        (7, "0.3 % -0.1", 0.3, -0.1, Some(1e-15)),
+        (8, "-0.3 % -0.1", -0.3, -0.1, Some(1e-15)),
+        (9, "0.6 % 0.1", 0.6, 0.1, Some(1e-15)),
+        (10, "0.7 % 0.1", 0.7, 0.1, Some(1e-15)),
+        (11, "1.2 % 0.1", 1.2, 0.1, Some(1e-15)),
+        (12, "1e6 % 0.3", 1e6, 0.3, Some(1e-9)),
+        (13, "1e9 % 0.3", 1e9, 0.3, Some(1e-7)),
+        (14, "1e12 % 3.0", 1e12, 3.0, Some(1e-12)),
+        (15, "-1e12 % 3.0", -1e12, 3.0, Some(1e-12)),
+        (16, "1e15 % 3.0", 1e15, 3.0, Some(1e-12)),
+        (17, "1e300 % 3.0", 1e300, 3.0, Some(1e-12)),
+        (18, "1e-10 % 3e-11", 1e-10, 3e-11, Some(1e-24)),
+        // Boundary cases where |a / b| >= 2^52 (ClickHouse & PG match bit-for-bit):
+        (19, "1e20 % 3.0", 1e20, 3.0, None),
+        (20, "-1e20 % 3.0", -1e20, 3.0, None),
+    ];
+
+    let schema = Schema::from_document(
+        &json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "fmod_parity_cases",
+                    "fields": [
+                        {"name": "id", "field_type": "int", "nullable": false, "physical": {"column": "id", "storage": "projection"}},
+                        {"name": "a", "field_type": "float", "nullable": false, "physical": {"column": "a", "storage": "projection"}},
+                        {"name": "b", "field_type": "float", "nullable": false, "physical": {"column": "b", "storage": "projection"}}
+                    ]
+                }
+            }
+        }),
+        "events",
+    )
+    .expect("valid fmod_parity_cases schema");
+
+    let lql_query = "from events | project id, rem = a % b, t = typeof(a % b) | sort id asc";
+    let plan_duck = lql::render_query_with_options(
+        lql_query,
+        Target::DuckDB,
+        &Value::Null,
+        &Value::Null,
+        schema.clone(),
+        QueryPolicy::default(),
+    )
+    .unwrap();
+    let plan_ch = lql::render_query_with_options(
+        lql_query,
+        Target::ClickHouse,
+        &Value::Null,
+        &Value::Null,
+        schema.clone(),
+        QueryPolicy::default(),
+    )
+    .unwrap();
+    let plan_pg = lql::render_query_with_options(
+        lql_query,
+        Target::PostgreSQL,
+        &Value::Null,
+        &Value::Null,
+        schema,
+        QueryPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(plan_pg.output_schema[1].field_type, ValueType::Float);
+    assert_eq!(plan_pg.parameters.len(), 0);
+
+    // Seed & run on DuckDB
+    let duck_conn = duckdb::Connection::open_in_memory().expect("open duckdb");
+    duck_conn
+        .execute_batch(
+            "CREATE TABLE fmod_parity_cases (id BIGINT NOT NULL, a DOUBLE NOT NULL, b DOUBLE NOT NULL);",
+        )
+        .unwrap();
+    for (id, _, a, b, _) in &cases {
+        duck_conn
+            .execute(
+                "INSERT INTO fmod_parity_cases VALUES (?, ?, ?)",
+                duckdb::params![id, a, b],
+            )
+            .unwrap();
+    }
+    let mut duck_stmt = duck_conn.prepare(&plan_duck.sql).unwrap();
+    let duck_rows: Vec<(i64, f64, String)> = duck_stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+
+    // Seed & run on PostgreSQL (also checking FLOAT8 wire type)
+    let pg_url = std::env::var("LQL_TEST_POSTGRES_URL")
+        .unwrap_or_else(|_| "postgres://lql:lql@127.0.0.1:5432/lql".to_string());
+    let mut pg_client = Client::connect(&pg_url, NoTls).expect("connect to live PostgreSQL");
+    pg_client
+        .batch_execute(
+            "CREATE TEMP TABLE fmod_parity_cases (id BIGINT NOT NULL, a DOUBLE PRECISION NOT NULL, b DOUBLE PRECISION NOT NULL);",
+        )
+        .unwrap();
+    for (id, _, a, b, _) in &cases {
+        pg_client
+            .execute(
+                "INSERT INTO fmod_parity_cases VALUES ($1, $2, $3)",
+                &[id, a, b],
+            )
+            .unwrap();
+    }
+    let pg_stmt = pg_client.prepare(&plan_pg.sql).unwrap();
+    assert_eq!(pg_stmt.columns()[0].type_(), &Type::INT8);
+    assert_eq!(pg_stmt.columns()[1].type_(), &Type::FLOAT8);
+    assert_eq!(pg_stmt.columns()[2].type_(), &Type::TEXT);
+    let pg_rows: Vec<(i64, f64, String)> = pg_client
+        .query(&pg_stmt, &[])
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+
+    // Seed & run on ClickHouse
+    let ch_url = std::env::var("LQL_TEST_CLICKHOUSE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8123".to_string());
+    let http = reqwest::blocking::Client::new();
+    let ch_exec = |sql: &str| -> String {
+        let resp = http
+            .post(&ch_url)
+            .body(sql.to_string())
+            .send()
+            .expect("send ClickHouse request");
+        assert!(
+            resp.status().is_success(),
+            "ClickHouse query failed: {}\nSQL: {sql}",
+            resp.text().unwrap_or_default()
+        );
+        resp.text().unwrap()
+    };
+    ch_exec("DROP TABLE IF EXISTS fmod_parity_cases");
+    ch_exec("CREATE TABLE fmod_parity_cases (id Int64, a Float64, b Float64) ENGINE = Memory");
+    let values_sql: Vec<String> = cases
+        .iter()
+        .map(|(id, _, a, b, _)| {
+            format!(
+                "({id}, reinterpretAsFloat64(CAST({} AS UInt64)), reinterpretAsFloat64(CAST({} AS UInt64)))",
+                a.to_bits(),
+                b.to_bits()
+            )
+        })
+        .collect();
+    ch_exec(&format!(
+        "INSERT INTO fmod_parity_cases VALUES {}",
+        values_sql.join(", ")
+    ));
+    let ch_body = ch_exec(&format!("{} FORMAT JSONEachRow", plan_ch.sql));
+    let ch_rows: Vec<(i64, f64, String)> = ch_body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let id = v["id"]
+                .as_i64()
+                .or_else(|| v["id"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap();
+            let rem = v["rem"].as_f64().unwrap();
+            let t = v["t"].as_str().unwrap().to_string();
+            (id, rem, t)
+        })
+        .collect();
+    ch_exec("DROP TABLE IF EXISTS fmod_parity_cases");
+
+    assert_eq!(duck_rows.len(), cases.len());
+    assert_eq!(ch_rows.len(), cases.len());
+    assert_eq!(pg_rows.len(), cases.len());
+
+    for (((id, label, _, _, duck_pg_tol), d), (c, p)) in cases
+        .iter()
+        .zip(duck_rows.iter())
+        .zip(ch_rows.iter().zip(pg_rows.iter()))
+    {
+        assert_eq!(d.0, *id);
+        assert_eq!(c.0, *id);
+        assert_eq!(p.0, *id);
+        assert_eq!(d.2, "float", "[{label}] DuckDB typeof");
+        assert_eq!(c.2, "float", "[{label}] ClickHouse typeof");
+        assert_eq!(p.2, "float", "[{label}] PostgreSQL typeof");
+
+        // PostgreSQL and ClickHouse match within 1-ULP JSONEachRow serialization precision
+        // across the entire matrix (including boundary cases where |a / b| >= 2^52).
+        let ch_tol = 1e-15 * p.1.abs().max(1.0);
+        assert!(
+            (p.1 - c.1).abs() <= ch_tol,
+            "[{label}] PG ({:?}) != CH ({:?}) (diff {:?} > tol {:?})",
+            p.1,
+            c.1,
+            (p.1 - c.1).abs(),
+            ch_tol
+        );
+
+        // Within |a / b| < 2^52 (and 1e300 % 3.0), PostgreSQL also matches DuckDB closely.
+        if let Some(tol) = duck_pg_tol {
+            assert!(
+                (p.1 - d.1).abs() <= *tol,
+                "[{label}] PG ({:?}) diverged from DuckDB ({:?}) by {:?} > tol {:?}",
+                p.1,
+                d.1,
+                (p.1 - d.1).abs(),
+                tol
+            );
+        }
+    }
+}

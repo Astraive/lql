@@ -443,14 +443,23 @@ fn postgres_numeric_division_modulo_and_round_emit_valid_sql() {
 
     let mod_float_pg = render_query("from events | project 5.5 % 2.0", Target::PostgreSQL).unwrap();
     assert!(
-        mod_float_pg
-            .sql
-            .contains("(CAST(MOD(CAST($1 AS NUMERIC), CAST($2 AS NUMERIC)) AS DOUBLE PRECISION))"),
+        mod_float_pg.sql.contains(
+            "(SELECT __lql_m.x - TRUNC(__lql_m.x / __lql_m.y) * __lql_m.y FROM (VALUES (CAST($1 AS DOUBLE PRECISION), CAST($2 AS DOUBLE PRECISION))) AS __lql_m(x, y))"
+        ),
         "{}",
+        mod_float_pg.sql
+    );
+    assert!(
+        !mod_float_pg.sql.contains("AS NUMERIC"),
+        "floating remainder must not cast double precision operands through numeric: {}",
         mod_float_pg.sql
     );
     assert_eq!(mod_float_pg.output_schema[0].field_type, ValueType::Float);
     assert_eq!(mod_float_pg.parameters.len(), 2);
+    assert_eq!(
+        count_placeholders(&mod_float_pg.sql, Target::PostgreSQL),
+        mod_float_pg.parameters.len()
+    );
     assert_eq!(mod_float_pg.parameters[0].logical_type, ValueType::Float);
     assert_eq!(mod_float_pg.parameters[1].logical_type, ValueType::Float);
 
@@ -491,9 +500,9 @@ fn postgres_numeric_division_modulo_and_round_emit_valid_sql() {
         mod_nested_pg.sql
     );
     assert!(
-        mod_nested_pg
-            .sql
-            .contains("pg_typeof((CAST(MOD(CAST($27 AS NUMERIC), CAST($28 AS NUMERIC)) AS DOUBLE PRECISION)))"),
+        mod_nested_pg.sql.contains(
+            "pg_typeof((SELECT __lql_m.x - TRUNC(__lql_m.x / __lql_m.y) * __lql_m.y FROM (VALUES (CAST($27 AS DOUBLE PRECISION), CAST($28 AS DOUBLE PRECISION))) AS __lql_m(x, y)))"
+        ),
         "{}",
         mod_nested_pg.sql
     );
@@ -516,7 +525,7 @@ fn postgres_numeric_division_modulo_and_round_emit_valid_sql() {
     );
     assert!(
         mod_dec_pg.sql.contains(
-            r#"(CAST(MOD(CAST(q."billing.amount" AS NUMERIC), CAST($2 AS NUMERIC)) AS DOUBLE PRECISION)) AS "flt_rem""#
+            r#"(SELECT __lql_m.x - TRUNC(__lql_m.x / __lql_m.y) * __lql_m.y FROM (VALUES (CAST(q."billing.amount" AS DOUBLE PRECISION), CAST($2 AS DOUBLE PRECISION))) AS __lql_m(x, y)) AS "flt_rem""#
         ),
         "{}",
         mod_dec_pg.sql
@@ -530,7 +539,7 @@ fn postgres_numeric_division_modulo_and_round_emit_valid_sql() {
     );
     assert!(
         mod_dec_pg.sql.contains(
-            r#"(CAST(MOD(CAST(q."latency.p99_ms" AS NUMERIC), CAST($4 AS NUMERIC)) AS DOUBLE PRECISION)) AS "mixed_flt""#
+            r#"(SELECT __lql_m.x - TRUNC(__lql_m.x / __lql_m.y) * __lql_m.y FROM (VALUES (CAST(q."latency.p99_ms" AS DOUBLE PRECISION), CAST($4 AS DOUBLE PRECISION))) AS __lql_m(x, y)) AS "mixed_flt""#
         ),
         "{}",
         mod_dec_pg.sql

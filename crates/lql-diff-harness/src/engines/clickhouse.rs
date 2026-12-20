@@ -89,6 +89,8 @@ impl EngineDriver for ClickHouseDriver {
                 request_id Nullable(String),
                 trace_id Nullable(String),
                 span_id Nullable(String),
+                error_stack Nullable(String),
+                error_type Nullable(String),
                 raw String
             ) ENGINE = MergeTree()
             ORDER BY event_id
@@ -119,6 +121,8 @@ impl EngineDriver for ClickHouseDriver {
                 "request_id": row.request_id,
                 "trace_id": row.trace_id,
                 "span_id": row.span_id,
+                "error_stack": row.error_stack(),
+                "error_type": row.error_type(),
                 "raw": raw_json,
             });
             ndjson.push_str(&obj.to_string());

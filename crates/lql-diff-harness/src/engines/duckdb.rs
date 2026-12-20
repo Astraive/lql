@@ -54,6 +54,8 @@ impl EngineDriver for DuckDbDriver {
                     request_id VARCHAR,
                     trace_id VARCHAR,
                     span_id VARCHAR,
+                    error_stack VARCHAR,
+                    error_type VARCHAR,
                     raw VARCHAR NOT NULL
                 );
                 "#,
@@ -68,8 +70,8 @@ impl EngineDriver for DuckDbDriver {
                     event_id, event_name, timestamp, ts, service, level, outcome,
                     duration_ms, region, host, http_method, http_path,
                     http_status, status_code, incident_id, request_id,
-                    trace_id, span_id, raw
-                ) VALUES (?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    trace_id, span_id, error_stack, error_type, raw
+                ) VALUES (?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .map_err(|e| format!("DuckDB prepare insert error: {}", e))?;
@@ -97,6 +99,8 @@ impl EngineDriver for DuckDbDriver {
                 row.request_id,
                 row.trace_id,
                 row.span_id,
+                row.error_stack(),
+                row.error_type(),
                 raw_json,
             ])
             .map_err(|e| format!("DuckDB insert error for {}: {}", row.event_id, e))?;
@@ -212,5 +216,71 @@ fn duck_value_to_norm(val: DuckValue) -> NormValue {
             NormValue::Array(items.into_iter().map(duck_value_to_norm).collect())
         }
         other => NormValue::String(format!("{:?}", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_error_paths_read_both_legacy_and_current_layouts() {
+        let mut db = DuckDbDriver::new_in_memory().unwrap();
+        db.conn
+            .execute_batch(
+                r#"
+                CREATE TABLE events (event_id VARCHAR NOT NULL, raw VARCHAR NOT NULL);
+                INSERT INTO events VALUES
+                    ('value', '{"error":{"stack":"fixture-stack","type":"TimeoutError"},"parent_span_id":"parent"}'),
+                    ('missing', '{}'),
+                    ('json-null', '{"error":{"stack":null,"type":null}}'),
+                    ('string-null', '{"error":{"stack":"null","type":""}}');
+                "#,
+            )
+            .unwrap();
+        let plan = lql::render_query(
+            "from events | project event_id, error.stack, error.type, parent_span_id | sort event_id asc",
+            Target::DuckDB,
+        )
+        .unwrap();
+        let expected = serde_json::json!([
+            ["json-null", null, null, null],
+            ["missing", null, null, null],
+            ["string-null", "null", "", null],
+            ["value", "fixture-stack", "TimeoutError", "parent"]
+        ]);
+
+        let assert_results = |db: &mut DuckDbDriver| {
+            let result = db.execute_plan(&plan).unwrap();
+            assert_eq!(
+                result.columns,
+                ["event_id", "error.stack", "error.type", "parent_span_id"]
+            );
+            assert_eq!(result.rows.len(), 4);
+            for (actual, expected) in result.rows.iter().zip(expected.as_array().unwrap()) {
+                assert_eq!(actual.len(), 4);
+                for (actual, expected) in actual.iter().zip(expected.as_array().unwrap()) {
+                    assert!(
+                        actual.approx_eq(&NormValue::from_json_expected(expected), 0.0),
+                        "got {actual:?}, expected {expected}"
+                    );
+                }
+            }
+        };
+        assert_results(&mut db);
+
+        db.conn
+            .execute_batch(
+                r#"
+                ALTER TABLE events ADD COLUMN error_stack VARCHAR;
+                ALTER TABLE events ADD COLUMN error_type VARCHAR;
+                UPDATE events SET error_stack = 'fixture-stack', error_type = 'TimeoutError'
+                    WHERE event_id = 'value';
+                UPDATE events SET error_stack = 'null', error_type = ''
+                    WHERE event_id = 'string-null';
+                "#,
+            )
+            .unwrap();
+        assert_results(&mut db);
     }
 }

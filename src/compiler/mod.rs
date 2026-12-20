@@ -284,12 +284,69 @@ fn render_relation(
             RelationNode::Filter {
                 input, predicate, ..
             } => {
-                let predicate_sql = render_expr(predicate, ctx, "q", input.columns())?;
-                let mut sql = SqlFragment::literal("SELECT * FROM (");
-                sql.push_fragment(inner);
-                sql.push_str(") AS q WHERE ");
-                sql.push_fragment(predicate_sql);
-                sql
+                if let RelationNode::Scan {
+                    source,
+                    columns: scan_columns,
+                    physical_columns,
+                    ..
+                } = input.as_ref()
+                {
+                    if let Some((collector_value, remaining_predicate)) =
+                        extract_raw_collector_scope_predicate(
+                            predicate,
+                            scan_columns,
+                            physical_columns,
+                        )
+                    {
+                        let collector_mapping = physical_columns
+                            .iter()
+                            .find(|mapping| {
+                                mapping.logical == "collector" && mapping.storage == "raw"
+                            })
+                            .expect("raw collector mapping verified");
+                        let scope_expr =
+                            raw_collector_scope_expr(source, collector_mapping, ctx.target);
+                        let placeholder = bind(ctx, ValueType::String, json!(collector_value));
+                        let mut filtered_scan = inner;
+                        filtered_scan.push_str(" WHERE (");
+                        filtered_scan.push_str(&scope_expr);
+                        filtered_scan.push_str(" = ");
+                        filtered_scan.push_fragment(placeholder);
+                        filtered_scan.push_str(")");
+                        if let Some(remaining) = remaining_predicate {
+                            let remaining_typed = TypedExpr {
+                                expr: remaining.clone(),
+                                field_type: ValueType::Bool,
+                                nullable: true,
+                                symbol: None,
+                                span: predicate.span,
+                            };
+                            let predicate_sql =
+                                render_expr(&remaining_typed, ctx, "q", input.columns())?;
+                            let mut sql = SqlFragment::literal("SELECT * FROM (");
+                            sql.push_fragment(filtered_scan);
+                            sql.push_str(") AS q WHERE ");
+                            sql.push_fragment(predicate_sql);
+                            sql
+                        } else {
+                            filtered_scan
+                        }
+                    } else {
+                        let predicate_sql = render_expr(predicate, ctx, "q", input.columns())?;
+                        let mut sql = SqlFragment::literal("SELECT * FROM (");
+                        sql.push_fragment(inner);
+                        sql.push_str(") AS q WHERE ");
+                        sql.push_fragment(predicate_sql);
+                        sql
+                    }
+                } else {
+                    let predicate_sql = render_expr(predicate, ctx, "q", input.columns())?;
+                    let mut sql = SqlFragment::literal("SELECT * FROM (");
+                    sql.push_fragment(inner);
+                    sql.push_str(") AS q WHERE ");
+                    sql.push_fragment(predicate_sql);
+                    sql
+                }
             }
             RelationNode::Extend {
                 input,
@@ -405,6 +462,9 @@ fn render_relation(
                 sql.push_fragment(inner);
                 sql.push_str(") AS q OFFSET ");
                 sql.push_fragment(placeholder);
+                if ctx.target == Target::ClickHouse {
+                    sql.push_str(" ROWS");
+                }
                 sql
             }
             RelationNode::TimeSeries { interval, .. } => {
@@ -419,7 +479,7 @@ fn render_relation(
                             ", q.{ts_col}) AS {ts_col}, COUNT(*) AS {count_col} FROM ("
                         ));
                         sql.push_fragment(inner);
-                        sql.push_str(") AS q GROUP BY 1");
+                        sql.push_str(&format!(") AS q GROUP BY 1 ORDER BY {ts_col} ASC"));
                         sql
                     }
                     Target::ClickHouse => {
@@ -429,7 +489,9 @@ fn render_relation(
                         sql.push_fragment(duration);
                         sql.push_str(&format!(") AS {ts_col} FROM ("));
                         sql.push_fragment(inner);
-                        sql.push_str(&format!(") AS q) AS b GROUP BY b.{ts_col}"));
+                        sql.push_str(&format!(
+                            ") AS q) AS b GROUP BY b.{ts_col} ORDER BY b.{ts_col} ASC"
+                        ));
                         sql
                     }
                     Target::PostgreSQL => {
@@ -439,7 +501,7 @@ fn render_relation(
                             ", q.{ts_col}, TIMESTAMP 'epoch') AS {ts_col}, COUNT(*) AS {count_col} FROM ("
                         ));
                         sql.push_fragment(inner);
-                        sql.push_str(") AS q GROUP BY 1");
+                        sql.push_str(&format!(") AS q GROUP BY 1 ORDER BY {ts_col} ASC"));
                         sql
                     }
                 }
@@ -551,37 +613,74 @@ fn render_aggregate_relation(
     let has_pg_last = !pg_last_args.is_empty();
     let needs_outer = has_batched_percentiles || has_pg_last;
 
-    let group_exprs = groups
-        .iter()
-        .map(|expr| render_expr(expr, ctx, "q", input_columns))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut source_alias = "q";
+    let mut inner_source = inner;
+    let group_exprs = if ctx.target == Target::ClickHouse && !groups.is_empty() {
+        let all_direct_columns = groups
+            .iter()
+            .all(|expr| is_direct_input_column(expr, input_columns));
+        let rendered_groups = groups
+            .iter()
+            .map(|expr| render_expr(expr, ctx, "q", input_columns))
+            .collect::<Result<Vec<_>, _>>()?;
+        if all_direct_columns {
+            rendered_groups
+        } else {
+            let mut derived_selects = Vec::with_capacity(groups.len() + 1);
+            if !input_columns.is_empty() {
+                derived_selects.push(SqlFragment::literal("q.*"));
+            }
+            let mut refs = Vec::with_capacity(groups.len());
+            for (index, expr) in rendered_groups.into_iter().enumerate() {
+                let internal_name = fresh_group_alias(index, input_columns, columns);
+                let quoted_internal = quote_identifier(&internal_name, ctx.target);
+                let mut item = expr;
+                item.push_str(" AS ");
+                item.push_str(&quoted_internal);
+                derived_selects.push(item);
+                refs.push(SqlFragment::literal(format!("b.{quoted_internal}")));
+            }
+            let mut derived = SqlFragment::literal("SELECT ");
+            derived.push_joined(&derived_selects, ", ");
+            derived.push_str(" FROM (");
+            derived.push_fragment(inner_source);
+            derived.push_str(") AS q");
+            inner_source = derived;
+            source_alias = "b";
+            refs
+        }
+    } else {
+        groups
+            .iter()
+            .map(|expr| render_expr(expr, ctx, "q", input_columns))
+            .collect::<Result<Vec<_>, _>>()?
+    };
 
     if !needs_outer {
-        let mut values = group_exprs
-            .iter()
-            .enumerate()
-            .map(|(index, expr)| {
-                if let Some(column) = columns.get(index) {
-                    let mut item = expr.clone();
-                    item.push_str(" AS ");
-                    item.push_str(&quote_identifier(&column.name, ctx.target));
-                    item
-                } else {
-                    expr.clone()
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut values = Vec::with_capacity(groups.len() + aggregations.len());
+        for (index, expr) in group_exprs.iter().enumerate() {
+            let alias_name = columns
+                .get(index)
+                .map(|column| column.name.as_str())
+                .or_else(|| groups.get(index).and_then(|g| g.symbol.as_deref()))
+                .unwrap_or("group");
+            let quoted_alias = quote_identifier(alias_name, ctx.target);
+            let mut item = expr.clone();
+            item.push_str(" AS ");
+            item.push_str(&quoted_alias);
+            values.push(item);
+        }
         values.extend(
             aggregations
                 .iter()
-                .map(|agg| render_aggregate(agg, ctx, "q", input_columns))
+                .map(|agg| render_aggregate(agg, ctx, source_alias, input_columns))
                 .collect::<Result<Vec<_>, _>>()?,
         );
         let mut sql = SqlFragment::literal("SELECT ");
         sql.push_joined(&values, ", ");
         sql.push_str(" FROM (");
-        sql.push_fragment(inner);
-        sql.push_str(") AS q");
+        sql.push_fragment(inner_source);
+        sql.push_str(&format!(") AS {source_alias}"));
         if !groups.is_empty() {
             sql.push_str(" GROUP BY ");
             match ctx.target {
@@ -626,7 +725,7 @@ fn render_aggregate_relation(
         let out_alias = quote_identifier(&agg.alias, ctx.target);
         match plan {
             AggPlan::Direct => {
-                let mut expr_sql = render_aggregate_expr(agg, ctx, "q", input_columns)?;
+                let mut expr_sql = render_aggregate_expr(agg, ctx, source_alias, input_columns)?;
                 let inner_alias = quote_identifier(&format!("__lql_agg_{idx}"), ctx.target);
                 expr_sql.push_str(" AS ");
                 expr_sql.push_str(&inner_alias);
@@ -643,7 +742,7 @@ fn render_aggregate_relation(
                     existing.clone()
                 } else {
                     let batch = &percentile_batches[*batch_index];
-                    let target_expr = render_expr(batch.arg, ctx, "q", input_columns)?;
+                    let target_expr = render_expr(batch.arg, ctx, source_alias, input_columns)?;
                     let placeholders = batch
                         .members
                         .iter()
@@ -691,7 +790,7 @@ fn render_aggregate_relation(
                     existing.clone()
                 } else {
                     let target_expr =
-                        render_expr(pg_last_args[*last_index], ctx, "q", input_columns)?;
+                        render_expr(pg_last_args[*last_index], ctx, source_alias, input_columns)?;
                     let alias = quote_identifier(&format!("__lql_last_{last_index}"), ctx.target);
                     let mut last_sql = SqlFragment::wrap("array_agg(", target_expr, ")");
                     last_sql.push_str(" AS ");
@@ -710,8 +809,8 @@ fn render_aggregate_relation(
     let mut inner_sql = SqlFragment::literal("SELECT ");
     inner_sql.push_joined(&inner_selects, ", ");
     inner_sql.push_str(" FROM (");
-    inner_sql.push_fragment(inner);
-    inner_sql.push_str(") AS q");
+    inner_sql.push_fragment(inner_source);
+    inner_sql.push_str(&format!(") AS {source_alias}"));
     if !groups.is_empty() {
         inner_sql.push_str(" GROUP BY ");
         match ctx.target {
@@ -734,6 +833,106 @@ fn render_aggregate_relation(
     out.push_fragment(inner_sql);
     out.push_str(") AS a");
     Ok(out)
+}
+
+fn is_direct_input_column(expr: &TypedExpr, input_columns: &[TypedColumn]) -> bool {
+    let mut current = &expr.expr;
+    while let Expr::Alias { expr: inner, .. } = current {
+        current = inner;
+    }
+    matches!(current, Expr::Column(name) if input_columns.iter().any(|column| column.name == *name))
+}
+
+fn fresh_group_alias(
+    index: usize,
+    input_columns: &[TypedColumn],
+    output_columns: &[TypedColumn],
+) -> String {
+    let mut candidate = format!("__lql_g_{index}");
+    while input_columns.iter().any(|column| column.name == candidate)
+        || output_columns.iter().any(|column| column.name == candidate)
+    {
+        candidate.push('_');
+    }
+    candidate
+}
+
+fn match_collector_eq_string(expr: &Expr) -> Option<&str> {
+    if let Expr::BinaryOp {
+        left,
+        op: BinOp::Eq,
+        right,
+    } = expr
+    {
+        if let (Expr::Column(col), Expr::Literal(Literal::String(value))) =
+            (left.as_ref(), right.as_ref())
+        {
+            if col == "collector" {
+                return Some(value.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn extract_raw_collector_scope_predicate<'a>(
+    predicate: &'a TypedExpr,
+    scan_columns: &[TypedColumn],
+    physical_columns: &[PhysicalColumn],
+) -> Option<(&'a str, Option<&'a Expr>)> {
+    let has_object_collector = scan_columns
+        .iter()
+        .any(|column| column.name == "collector" && column.field_type == ValueType::Object);
+    if !has_object_collector {
+        return None;
+    }
+    let has_raw_collector = physical_columns
+        .iter()
+        .any(|mapping| mapping.logical == "collector" && mapping.storage == "raw");
+    if !has_raw_collector {
+        return None;
+    }
+    if let Some(value) = match_collector_eq_string(&predicate.expr) {
+        return Some((value, None));
+    }
+    if let Expr::BinaryOp {
+        left,
+        op: BinOp::And,
+        right,
+    } = &predicate.expr
+    {
+        if let Some(value) = match_collector_eq_string(left) {
+            return Some((value, Some(right.as_ref())));
+        }
+    }
+    None
+}
+
+fn raw_collector_scope_expr(source: &str, mapping: &PhysicalColumn, target: Target) -> String {
+    let table = quote_identifier(source, target);
+    let raw_col = quote_identifier(&mapping.physical, target);
+    let default_raw_expr = format!("{table}.{raw_col}");
+    let raw_expr = match target {
+        Target::DuckDB => mapping
+            .expression
+            .as_deref()
+            .and_then(|expr| expr.split_once("json_extract("))
+            .and_then(|(_, rest)| rest.split_once(", '$.collector')"))
+            .map(|(inner, _)| inner)
+            .unwrap_or(default_raw_expr.as_str()),
+        Target::ClickHouse | Target::PostgreSQL => default_raw_expr.as_str(),
+    };
+    match target {
+        Target::DuckDB => format!(
+            "CASE WHEN json_valid({raw_expr}) THEN CASE WHEN json_type(json_extract({raw_expr}, '$.collector')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector') WHEN json_type(json_extract({raw_expr}, '$.collector')) = 'OBJECT' THEN COALESCE(CASE WHEN json_type(json_extract({raw_expr}, '$.collector.slug')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.slug') END, CASE WHEN json_type(json_extract({raw_expr}, '$.collector.id')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.id') END, CASE WHEN json_type(json_extract({raw_expr}, '$.collector.name')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.name') END) END END"
+        ),
+        Target::ClickHouse => format!(
+            "multiIf(JSONType({raw_expr}, 'collector') = 'String', JSONExtract({raw_expr}, 'collector', 'Nullable(String)'), JSONType({raw_expr}, 'collector') = 'Object', coalesce(if(JSONType({raw_expr}, 'collector', 'slug') = 'String', JSONExtract({raw_expr}, 'collector', 'slug', 'Nullable(String)'), NULL), if(JSONType({raw_expr}, 'collector', 'id') = 'String', JSONExtract({raw_expr}, 'collector', 'id', 'Nullable(String)'), NULL), if(JSONType({raw_expr}, 'collector', 'name') = 'String', JSONExtract({raw_expr}, 'collector', 'name', 'Nullable(String)'), NULL)), NULL)"
+        ),
+        Target::PostgreSQL => format!(
+            "CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector') = 'string' THEN ({raw_expr}::jsonb ->> 'collector') WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector') = 'object' THEN COALESCE(CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'slug') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'slug') END, CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'id') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'id') END, CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'name') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'name') END) END"
+        ),
+    }
 }
 
 fn render_aggregate_expr(
@@ -902,6 +1101,7 @@ fn render_expr(
         input_columns,
         0,
     )
+    .map(|(fragment, _)| fragment)
 }
 
 fn render_expr_with_depth(
@@ -912,7 +1112,7 @@ fn render_expr_with_depth(
     alias: &str,
     input_columns: &[TypedColumn],
     depth: usize,
-) -> Result<SqlFragment, DiagnosticBundle> {
+) -> Result<(SqlFragment, ValueType), DiagnosticBundle> {
     ctx.budget.check().map_err(|error| error.bundle())?;
     if depth > MAX_RENDER_EXPR_DEPTH {
         return Err(LqlError::RecursionLimitExceeded {
@@ -926,8 +1126,8 @@ fn render_expr_with_depth(
     match expr {
         Expr::Alias { expr, .. } => render_expr_with_depth(
             expr,
-            &unknown,
-            empty_span,
+            field_type,
+            span,
             ctx,
             alias,
             input_columns,
@@ -935,17 +1135,32 @@ fn render_expr_with_depth(
         ),
         Expr::Column(name) => {
             if name == "*" {
-                Ok(SqlFragment::literal("*"))
+                Ok((SqlFragment::literal("*"), ValueType::Unknown))
             } else if name.starts_with("attrs.")
                 && !input_columns.iter().any(|column| column.name == *name)
             {
-                render_attrs_column(name, alias, ctx.target, span).map(SqlFragment::literal)
+                let rendered = render_attrs_column(name, alias, ctx.target, span)?;
+                Ok((SqlFragment::literal(rendered), ValueType::Dynamic))
             } else {
-                Ok(SqlFragment::literal(format!(
-                    "{}.{}",
-                    alias,
-                    quote_identifier(name, ctx.target)
-                )))
+                let col_type = input_columns
+                    .iter()
+                    .find(|column| column.name == *name)
+                    .map(|column| column.field_type.clone())
+                    .unwrap_or_else(|| {
+                        if *field_type != ValueType::Unknown {
+                            field_type.clone()
+                        } else {
+                            ValueType::Dynamic
+                        }
+                    });
+                Ok((
+                    SqlFragment::literal(format!(
+                        "{}.{}",
+                        alias,
+                        quote_identifier(name, ctx.target)
+                    )),
+                    col_type,
+                ))
             }
         }
         Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
@@ -954,9 +1169,9 @@ fn render_expr_with_depth(
             Some(span),
         ))),
         Expr::Literal(lit) => render_literal(lit, field_type, ctx),
-        Expr::Wildcard => Ok(SqlFragment::literal("*")),
+        Expr::Wildcard => Ok((SqlFragment::literal("*"), ValueType::Unknown)),
         Expr::UnaryOp { op, expr: inner } => {
-            let value = render_expr_with_depth(
+            let (value, inner_ty) = render_expr_with_depth(
                 inner,
                 &unknown,
                 empty_span,
@@ -966,14 +1181,14 @@ fn render_expr_with_depth(
                 next_depth,
             )?;
             Ok(match op {
-                UnaryOp::Not => SqlFragment::wrap("NOT (", value, ")"),
-                UnaryOp::Neg => SqlFragment::wrap("-(", value, ")"),
+                UnaryOp::Not => (SqlFragment::wrap("NOT (", value, ")"), ValueType::Bool),
+                UnaryOp::Neg => (SqlFragment::wrap("-(", value, ")"), inner_ty),
             })
         }
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
                 let value = if is_null_expr(left) { right } else { left };
-                let rendered = render_expr_with_depth(
+                let (rendered, _) = render_expr_with_depth(
                     value,
                     &unknown,
                     empty_span,
@@ -987,9 +1202,9 @@ fn render_expr_with_depth(
                 } else {
                     " IS NULL)"
                 };
-                return Ok(SqlFragment::wrap("(", rendered, suffix));
+                return Ok((SqlFragment::wrap("(", rendered, suffix), ValueType::Bool));
             }
-            let left_value = render_expr_with_depth(
+            let (left_value, left_ty) = render_expr_with_depth(
                 left,
                 &unknown,
                 empty_span,
@@ -998,7 +1213,7 @@ fn render_expr_with_depth(
                 input_columns,
                 next_depth,
             )?;
-            let right_value = render_expr_with_depth(
+            let (right_value, right_ty) = render_expr_with_depth(
                 right,
                 &unknown,
                 empty_span,
@@ -1007,6 +1222,34 @@ fn render_expr_with_depth(
                 input_columns,
                 next_depth,
             )?;
+            let result_type = match op {
+                BinOp::Add
+                    if (left_ty == ValueType::Timestamp && right_ty == ValueType::Duration)
+                        || (left_ty == ValueType::Duration && right_ty == ValueType::Timestamp) =>
+                {
+                    ValueType::Timestamp
+                }
+                BinOp::Sub
+                    if left_ty == ValueType::Timestamp && right_ty == ValueType::Duration =>
+                {
+                    ValueType::Timestamp
+                }
+                BinOp::Sub
+                    if left_ty == ValueType::Timestamp && right_ty == ValueType::Timestamp =>
+                {
+                    ValueType::Duration
+                }
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    if left_ty.is_numeric() && right_ty.is_numeric() {
+                        crate::ir::numeric_binary_type(op, &left_ty, &right_ty, ctx.target)
+                    } else if field_type.is_numeric() {
+                        field_type.clone()
+                    } else {
+                        ValueType::Unknown
+                    }
+                }
+                _ => ValueType::Bool,
+            };
             let rendered = match op {
                 BinOp::Contains | BinOp::Has => match ctx.target {
                     Target::DuckDB => {
@@ -1121,6 +1364,34 @@ fn render_expr_with_depth(
                     out.push_fragment(right_value);
                     out
                 }
+                BinOp::Mod if ctx.target == Target::PostgreSQL => match result_type {
+                    ValueType::Int => {
+                        let mut out = SqlFragment::literal("MOD(CAST(");
+                        out.push_fragment(left_value);
+                        out.push_str(" AS BIGINT), CAST(");
+                        out.push_fragment(right_value);
+                        out.push_str(" AS BIGINT))");
+                        out
+                    }
+                    ValueType::Float => {
+                        let mut out = SqlFragment::literal(
+                            "SELECT CASE WHEN v.x IS NULL OR v.y IS NULL THEN NULL::double precision WHEN v.y = 0.0::double precision THEN v.x / v.y WHEN v.x = 'NaN'::double precision OR v.y = 'NaN'::double precision OR ABS(v.x) = 'Infinity'::double precision THEN 'NaN'::double precision WHEN ABS(v.y) = 'Infinity'::double precision OR ABS(v.x) < ABS(v.y) THEN v.x WHEN ABS(v.y) < 1e299::double precision AND ABS(v.x) < ABS(v.y) * 67108864.0::double precision THEN CASE WHEN v.x < 0.0::double precision THEN -1.0::double precision ELSE 1.0::double precision END * CASE WHEN ABS(v.x) - ABS(v.y) < ABS(v.y) THEN ABS(v.x) - ABS(v.y) ELSE CASE WHEN (ABS(v.x) - TRUNC(ABS(v.x) / ABS(v.y)) * ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) - TRUNC(ABS(v.x) / ABS(v.y)) * (ABS(v.y) - ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) < 0.0::double precision THEN ((ABS(v.x) - TRUNC(ABS(v.x) / ABS(v.y)) * ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) - TRUNC(ABS(v.x) / ABS(v.y)) * (ABS(v.y) - ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y))))) + ABS(v.y) ELSE (ABS(v.x) - TRUNC(ABS(v.x) / ABS(v.y)) * ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) - TRUNC(ABS(v.x) / ABS(v.y)) * (ABS(v.y) - ((ABS(v.y) * 134217729.0::double precision) - ((ABS(v.y) * 134217729.0::double precision) - ABS(v.y)))) END END ELSE (WITH RECURSIVE __lql_m(r, y, yh, yl, ly, sc, it) AS (SELECT b.r0, b.y0, b.t - (b.t - b.y0), b.y0 - (b.t - (b.t - b.y0)), FLOOR(LN(b.y0) / LN(2.0::double precision)), b.sc, 0 FROM (SELECT ABS(v.x) * s.sc AS r0, ABS(v.y) * s.sc AS y0, ABS(v.y) * s.sc * 134217729.0::double precision AS t, s.sc FROM (SELECT CASE WHEN ABS(v.y) >= 1e299::double precision THEN POWER(2.0::double precision, -54.0::double precision) ELSE 1.0::double precision END AS sc) AS s) AS b UNION ALL SELECT CASE WHEN nr.r0 < 0.0::double precision THEN nr.r0 + ys.ys WHEN nr.r0 >= ys.ys THEN nr.r0 - ys.ys ELSE nr.r0 END, m.y, m.yh, m.yl, m.ly, m.sc, m.it + 1 FROM __lql_m AS m CROSS JOIN LATERAL (SELECT GREATEST(FLOOR(LN(m.r) / LN(2.0::double precision)) - m.ly - 23.0::double precision, 0.0::double precision) AS k) AS dk CROSS JOIN LATERAL (SELECT POWER(2.0::double precision, LEAST(dk.k, 1023.0::double precision)) AS p1, POWER(2.0::double precision, LEAST(GREATEST(dk.k - 1023.0::double precision, 0.0::double precision), 1023.0::double precision)) AS p2, POWER(2.0::double precision, GREATEST(dk.k - 2046.0::double precision, 0.0::double precision)) AS p3) AS pk CROSS JOIN LATERAL (SELECT m.y * pk.p1 * pk.p2 * pk.p3 AS ys, m.yh * pk.p1 * pk.p2 * pk.p3 AS yhs, m.yl * pk.p1 * pk.p2 * pk.p3 AS yls) AS ys CROSS JOIN LATERAL (SELECT TRUNC(m.r / ys.ys) AS q) AS qv CROSS JOIN LATERAL (SELECT CASE WHEN qv.q = 1.0::double precision THEN m.r - ys.ys ELSE (m.r - qv.q * ys.yhs) - qv.q * ys.yls END AS r0) AS nr WHERE m.r >= m.y AND m.it < 128) SELECT CASE WHEN v.x < 0.0::double precision THEN -(r / sc) ELSE r / sc END FROM __lql_m WHERE r < y OR it >= 128 LIMIT 1) END FROM (VALUES (CAST(",
+                        );
+                        out.push_fragment(left_value);
+                        out.push_str(" AS DOUBLE PRECISION), CAST(");
+                        out.push_fragment(right_value);
+                        out.push_str(" AS DOUBLE PRECISION))) AS v(x, y)");
+                        out
+                    }
+                    _ => {
+                        let mut out = SqlFragment::literal("MOD(CAST(");
+                        out.push_fragment(left_value);
+                        out.push_str(" AS NUMERIC), CAST(");
+                        out.push_fragment(right_value);
+                        out.push_str(" AS NUMERIC))");
+                        out
+                    }
+                },
                 _ => {
                     let mut out = left_value;
                     out.push_str(&format!(" {} ", op));
@@ -1128,7 +1399,7 @@ fn render_expr_with_depth(
                     out
                 }
             };
-            Ok(SqlFragment::wrap("(", rendered, ")"))
+            Ok((SqlFragment::wrap("(", rendered, ")"), result_type))
         }
         Expr::InList {
             expr: value,
@@ -1136,7 +1407,7 @@ fn render_expr_with_depth(
             negated,
         } => {
             let has_null_literal = values.iter().any(is_null_expr);
-            let mut out = render_expr_with_depth(
+            let (mut out, _) = render_expr_with_depth(
                 value,
                 &unknown,
                 empty_span,
@@ -1157,6 +1428,7 @@ fn render_expr_with_depth(
                         input_columns,
                         next_depth,
                     )
+                    .map(|(fragment, _)| fragment)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             out.push_str(if *negated { " NOT IN (" } else { " IN (" });
@@ -1168,7 +1440,7 @@ fn render_expr_with_depth(
                 let suffix = if *negated { " AND NULL)" } else { " OR NULL)" };
                 out = SqlFragment::wrap("(", out, suffix);
             }
-            Ok(out)
+            Ok((out, ValueType::Bool))
         }
         Expr::Between {
             expr: value,
@@ -1176,7 +1448,7 @@ fn render_expr_with_depth(
             high,
             negated,
         } => {
-            let value = render_expr_with_depth(
+            let (value, _) = render_expr_with_depth(
                 value,
                 &unknown,
                 empty_span,
@@ -1185,7 +1457,7 @@ fn render_expr_with_depth(
                 input_columns,
                 next_depth,
             )?;
-            let low = render_expr_with_depth(
+            let (low, _) = render_expr_with_depth(
                 low,
                 &unknown,
                 empty_span,
@@ -1194,7 +1466,7 @@ fn render_expr_with_depth(
                 input_columns,
                 next_depth,
             )?;
-            let high = render_expr_with_depth(
+            let (high, _) = render_expr_with_depth(
                 high,
                 &unknown,
                 empty_span,
@@ -1214,7 +1486,7 @@ fn render_expr_with_depth(
             out.push_str(" AND ");
             out.push_fragment(high);
             out.push_str(")");
-            Ok(out)
+            Ok((out, ValueType::Bool))
         }
         Expr::Function { name, args } => {
             let Some(signature) = function_signature(name) else {
@@ -1239,7 +1511,7 @@ fn render_expr_with_depth(
                     Some(span),
                 )));
             }
-            let values = args
+            let rendered_args = args
                 .iter()
                 .map(|a| {
                     render_expr_with_depth(
@@ -1253,9 +1525,32 @@ fn render_expr_with_depth(
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut values = Vec::with_capacity(rendered_args.len());
+            let mut arg_types = Vec::with_capacity(rendered_args.len());
+            for (fragment, ty) in rendered_args {
+                values.push(fragment);
+                arg_types.push(ty);
+            }
+            let return_type = match &signature.returns {
+                crate::functions::ReturnType::Fixed(value_type) => value_type.clone(),
+                crate::functions::ReturnType::Arg(index) => {
+                    arg_types.get(*index).cloned().unwrap_or(ValueType::Unknown)
+                }
+                crate::functions::ReturnType::CommonFrom(start) => arg_types
+                    .get(*start..)
+                    .and_then(|slice| {
+                        let first = slice.first()?;
+                        let mut acc = first.clone();
+                        for ty in &slice[1..] {
+                            acc = crate::ir::common_value_type(&acc, ty)?;
+                        }
+                        Some(acc)
+                    })
+                    .unwrap_or(ValueType::Unknown),
+            };
             let mut vals = values.into_iter();
             let mut next_arg = || vals.next().unwrap_or_default();
-            Ok(match signature.name {
+            let fragment = match signature.name {
                 "if" => {
                     let mut out = SqlFragment::literal("CASE WHEN ");
                     out.push_fragment(next_arg());
@@ -1276,12 +1571,17 @@ fn render_expr_with_depth(
                 },
                 "tolower" => SqlFragment::wrap("LOWER(", next_arg(), ")"),
                 "toupper" => SqlFragment::wrap("UPPER(", next_arg(), ")"),
-                "strlen" => SqlFragment::wrap("LENGTH(", next_arg(), ")"),
+                "strlen" => match ctx.target {
+                    Target::ClickHouse => SqlFragment::wrap("lengthUTF8(", next_arg(), ")"),
+                    Target::DuckDB | Target::PostgreSQL => {
+                        SqlFragment::wrap("LENGTH(", next_arg(), ")")
+                    }
+                },
                 "trim" => SqlFragment::wrap("TRIM(", next_arg(), ")"),
                 "substring" => {
                     let prefix = match ctx.target {
                         Target::DuckDB => "SUBSTRING(",
-                        Target::ClickHouse => "substring(",
+                        Target::ClickHouse => "substringUTF8(",
                         Target::PostgreSQL => "SUBSTR(",
                     };
                     let mut out = SqlFragment::literal(prefix);
@@ -1443,7 +1743,8 @@ fn render_expr_with_depth(
                         Some(span),
                     )));
                 }
-            })
+            };
+            Ok((fragment, return_type))
         }
     }
 }
@@ -1556,12 +1857,12 @@ fn render_literal(
     lit: &Literal,
     ty: &ValueType,
     ctx: &mut RenderContext<'_>,
-) -> Result<SqlFragment, DiagnosticBundle> {
+) -> Result<(SqlFragment, ValueType), DiagnosticBundle> {
     if let Literal::Duration(duration) = lit {
-        return render_duration(duration, ctx);
+        return render_duration(duration, ctx).map(|frag| (frag, ValueType::Duration));
     }
     if matches!(lit, Literal::Null) {
-        return Ok(SqlFragment::literal("NULL"));
+        return Ok((SqlFragment::literal("NULL"), ValueType::Unknown));
     }
     let (value, inferred) = match lit {
         Literal::String(s) => (json!(s), ValueType::String),
@@ -1581,15 +1882,12 @@ fn render_literal(
         Literal::Bool(b) => (json!(b), ValueType::Bool),
         Literal::Null | Literal::Duration(_) => unreachable!("null and duration handled above"),
     };
-    Ok(bind(
-        ctx,
-        if *ty == ValueType::Unknown {
-            inferred
-        } else {
-            ty.clone()
-        },
-        value,
-    ))
+    let resolved_type = if *ty == ValueType::Unknown {
+        inferred
+    } else {
+        ty.clone()
+    };
+    Ok((bind(ctx, resolved_type.clone(), value), resolved_type))
 }
 
 fn render_duration(
@@ -2049,13 +2347,17 @@ mod tests {
         );
         assert!(
             ch_sql.contains(
-                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `attrs.http.host`"
+                "JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)') AS `__lql_g_0`"
             ),
+            "expected pre-projected attrs group in ClickHouse SQL: {ch_sql}"
+        );
+        assert!(
+            ch_sql.contains("b.`__lql_g_0` AS `attrs.http.host`"),
             "expected aliased attrs group in ClickHouse SQL: {ch_sql}"
         );
         assert!(
-            ch_sql.contains("GROUP BY JSONExtract(q.`attrs`, 'http', 'host', 'Nullable(String)')"),
-            "expected unaliased GROUP BY expression in ClickHouse SQL: {ch_sql}"
+            ch_sql.contains("GROUP BY b.`__lql_g_0`"),
+            "expected qualified derived-table GROUP BY reference in ClickHouse SQL: {ch_sql}"
         );
 
         // PostgreSQL

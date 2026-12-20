@@ -266,6 +266,8 @@ jobs:
           fi
       - name: Lint differential harness
         run: cargo clippy -p lql-diff-harness --all-targets -- -D warnings
+      - name: Test differential harness
+        run: cargo test -p lql-diff-harness
       - name: Run 3-engine live differential conformance harness
         env:
           PG_URL: postgres://lql:lql@127.0.0.1:5432/lql

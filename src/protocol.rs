@@ -1007,7 +1007,7 @@ mod tests {
                 .as_str()
                 .unwrap_or_default()
                 .contains("invalid raw_decrypt_function"),
-            "unexpected diagnostic: {response}"
+            "unexpected error response: {response}"
         );
     }
 

@@ -908,6 +908,7 @@ fn render_expr(
         input_columns,
         0,
     )
+    .map(|(fragment, _)| fragment)
 }
 
 fn render_expr_with_depth(
@@ -918,7 +919,7 @@ fn render_expr_with_depth(
     alias: &str,
     input_columns: &[TypedColumn],
     depth: usize,
-) -> Result<SqlFragment, DiagnosticBundle> {
+) -> Result<(SqlFragment, ValueType), DiagnosticBundle> {
     ctx.budget.check().map_err(|error| error.bundle())?;
     if depth > MAX_RENDER_EXPR_DEPTH {
         return Err(LqlError::RecursionLimitExceeded {
@@ -932,8 +933,8 @@ fn render_expr_with_depth(
     match expr {
         Expr::Alias { expr, .. } => render_expr_with_depth(
             expr,
-            &unknown,
-            empty_span,
+            field_type,
+            span,
             ctx,
             alias,
             input_columns,
@@ -941,17 +942,32 @@ fn render_expr_with_depth(
         ),
         Expr::Column(name) => {
             if name == "*" {
-                Ok(SqlFragment::literal("*"))
+                Ok((SqlFragment::literal("*"), ValueType::Unknown))
             } else if name.starts_with("attrs.")
                 && !input_columns.iter().any(|column| column.name == *name)
             {
-                render_attrs_column(name, alias, ctx.target, span).map(SqlFragment::literal)
+                let rendered = render_attrs_column(name, alias, ctx.target, span)?;
+                Ok((SqlFragment::literal(rendered), ValueType::Dynamic))
             } else {
-                Ok(SqlFragment::literal(format!(
-                    "{}.{}",
-                    alias,
-                    quote_identifier(name, ctx.target)
-                )))
+                let col_type = input_columns
+                    .iter()
+                    .find(|column| column.name == *name)
+                    .map(|column| column.field_type.clone())
+                    .unwrap_or_else(|| {
+                        if *field_type != ValueType::Unknown {
+                            field_type.clone()
+                        } else {
+                            ValueType::Dynamic
+                        }
+                    });
+                Ok((
+                    SqlFragment::literal(format!(
+                        "{}.{}",
+                        alias,
+                        quote_identifier(name, ctx.target)
+                    )),
+                    col_type,
+                ))
             }
         }
         Expr::Parameter(name) => Err(DiagnosticBundle::one(Diagnostic::error(
@@ -960,9 +976,9 @@ fn render_expr_with_depth(
             Some(span),
         ))),
         Expr::Literal(lit) => render_literal(lit, field_type, ctx),
-        Expr::Wildcard => Ok(SqlFragment::literal("*")),
+        Expr::Wildcard => Ok((SqlFragment::literal("*"), ValueType::Unknown)),
         Expr::UnaryOp { op, expr: inner } => {
-            let value = render_expr_with_depth(
+            let (value, inner_ty) = render_expr_with_depth(
                 inner,
                 &unknown,
                 empty_span,
@@ -972,14 +988,14 @@ fn render_expr_with_depth(
                 next_depth,
             )?;
             Ok(match op {
-                UnaryOp::Not => SqlFragment::wrap("NOT (", value, ")"),
-                UnaryOp::Neg => SqlFragment::wrap("-(", value, ")"),
+                UnaryOp::Not => (SqlFragment::wrap("NOT (", value, ")"), ValueType::Bool),
+                UnaryOp::Neg => (SqlFragment::wrap("-(", value, ")"), inner_ty),
             })
         }
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinOp::Eq | BinOp::Neq) && (is_null_expr(left) || is_null_expr(right)) {
                 let value = if is_null_expr(left) { right } else { left };
-                let rendered = render_expr_with_depth(
+                let (rendered, _) = render_expr_with_depth(
                     value,
                     &unknown,
                     empty_span,
@@ -993,9 +1009,9 @@ fn render_expr_with_depth(
                 } else {
                     " IS NULL)"
                 };
-                return Ok(SqlFragment::wrap("(", rendered, suffix));
+                return Ok((SqlFragment::wrap("(", rendered, suffix), ValueType::Bool));
             }
-            let left_value = render_expr_with_depth(
+            let (left_value, left_ty) = render_expr_with_depth(
                 left,
                 &unknown,
                 empty_span,
@@ -1004,7 +1020,7 @@ fn render_expr_with_depth(
                 input_columns,
                 next_depth,
             )?;
-            let right_value = render_expr_with_depth(
+            let (right_value, right_ty) = render_expr_with_depth(
                 right,
                 &unknown,
                 empty_span,
@@ -1013,6 +1029,34 @@ fn render_expr_with_depth(
                 input_columns,
                 next_depth,
             )?;
+            let result_type = match op {
+                BinOp::Add
+                    if (left_ty == ValueType::Timestamp && right_ty == ValueType::Duration)
+                        || (left_ty == ValueType::Duration && right_ty == ValueType::Timestamp) =>
+                {
+                    ValueType::Timestamp
+                }
+                BinOp::Sub
+                    if left_ty == ValueType::Timestamp && right_ty == ValueType::Duration =>
+                {
+                    ValueType::Timestamp
+                }
+                BinOp::Sub
+                    if left_ty == ValueType::Timestamp && right_ty == ValueType::Timestamp =>
+                {
+                    ValueType::Duration
+                }
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    if left_ty.is_numeric() && right_ty.is_numeric() {
+                        crate::ir::numeric_binary_type(op, &left_ty, &right_ty, ctx.target)
+                    } else if field_type.is_numeric() {
+                        field_type.clone()
+                    } else {
+                        ValueType::Unknown
+                    }
+                }
+                _ => ValueType::Bool,
+            };
             let rendered = match op {
                 BinOp::Contains | BinOp::Has => match ctx.target {
                     Target::DuckDB => {
@@ -1127,14 +1171,32 @@ fn render_expr_with_depth(
                     out.push_fragment(right_value);
                     out
                 }
-                BinOp::Mod if ctx.target == Target::PostgreSQL => {
-                    let mut out = SqlFragment::literal("MOD(CAST(");
-                    out.push_fragment(left_value);
-                    out.push_str(" AS numeric), CAST(");
-                    out.push_fragment(right_value);
-                    out.push_str(" AS numeric))");
-                    out
-                }
+                BinOp::Mod if ctx.target == Target::PostgreSQL => match result_type {
+                    ValueType::Int => {
+                        let mut out = SqlFragment::literal("MOD(CAST(");
+                        out.push_fragment(left_value);
+                        out.push_str(" AS BIGINT), CAST(");
+                        out.push_fragment(right_value);
+                        out.push_str(" AS BIGINT))");
+                        out
+                    }
+                    ValueType::Float => {
+                        let mut out = SqlFragment::literal("CAST(MOD(CAST(");
+                        out.push_fragment(left_value);
+                        out.push_str(" AS NUMERIC), CAST(");
+                        out.push_fragment(right_value);
+                        out.push_str(" AS NUMERIC)) AS DOUBLE PRECISION)");
+                        out
+                    }
+                    _ => {
+                        let mut out = SqlFragment::literal("MOD(CAST(");
+                        out.push_fragment(left_value);
+                        out.push_str(" AS NUMERIC), CAST(");
+                        out.push_fragment(right_value);
+                        out.push_str(" AS NUMERIC))");
+                        out
+                    }
+                },
                 _ => {
                     let mut out = left_value;
                     out.push_str(&format!(" {} ", op));
@@ -1142,7 +1204,7 @@ fn render_expr_with_depth(
                     out
                 }
             };
-            Ok(SqlFragment::wrap("(", rendered, ")"))
+            Ok((SqlFragment::wrap("(", rendered, ")"), result_type))
         }
         Expr::InList {
             expr: value,
@@ -1150,7 +1212,7 @@ fn render_expr_with_depth(
             negated,
         } => {
             let has_null_literal = values.iter().any(is_null_expr);
-            let mut out = render_expr_with_depth(
+            let (mut out, _) = render_expr_with_depth(
                 value,
                 &unknown,
                 empty_span,
@@ -1171,6 +1233,7 @@ fn render_expr_with_depth(
                         input_columns,
                         next_depth,
                     )
+                    .map(|(fragment, _)| fragment)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             out.push_str(if *negated { " NOT IN (" } else { " IN (" });
@@ -1182,7 +1245,7 @@ fn render_expr_with_depth(
                 let suffix = if *negated { " AND NULL)" } else { " OR NULL)" };
                 out = SqlFragment::wrap("(", out, suffix);
             }
-            Ok(out)
+            Ok((out, ValueType::Bool))
         }
         Expr::Between {
             expr: value,
@@ -1190,7 +1253,7 @@ fn render_expr_with_depth(
             high,
             negated,
         } => {
-            let value = render_expr_with_depth(
+            let (value, _) = render_expr_with_depth(
                 value,
                 &unknown,
                 empty_span,
@@ -1199,7 +1262,7 @@ fn render_expr_with_depth(
                 input_columns,
                 next_depth,
             )?;
-            let low = render_expr_with_depth(
+            let (low, _) = render_expr_with_depth(
                 low,
                 &unknown,
                 empty_span,
@@ -1208,7 +1271,7 @@ fn render_expr_with_depth(
                 input_columns,
                 next_depth,
             )?;
-            let high = render_expr_with_depth(
+            let (high, _) = render_expr_with_depth(
                 high,
                 &unknown,
                 empty_span,
@@ -1228,7 +1291,7 @@ fn render_expr_with_depth(
             out.push_str(" AND ");
             out.push_fragment(high);
             out.push_str(")");
-            Ok(out)
+            Ok((out, ValueType::Bool))
         }
         Expr::Function { name, args } => {
             let Some(signature) = function_signature(name) else {
@@ -1253,7 +1316,7 @@ fn render_expr_with_depth(
                     Some(span),
                 )));
             }
-            let values = args
+            let rendered_args = args
                 .iter()
                 .map(|a| {
                     render_expr_with_depth(
@@ -1267,9 +1330,32 @@ fn render_expr_with_depth(
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut values = Vec::with_capacity(rendered_args.len());
+            let mut arg_types = Vec::with_capacity(rendered_args.len());
+            for (fragment, ty) in rendered_args {
+                values.push(fragment);
+                arg_types.push(ty);
+            }
+            let return_type = match &signature.returns {
+                crate::functions::ReturnType::Fixed(value_type) => value_type.clone(),
+                crate::functions::ReturnType::Arg(index) => {
+                    arg_types.get(*index).cloned().unwrap_or(ValueType::Unknown)
+                }
+                crate::functions::ReturnType::CommonFrom(start) => arg_types
+                    .get(*start..)
+                    .and_then(|slice| {
+                        let first = slice.first()?;
+                        let mut acc = first.clone();
+                        for ty in &slice[1..] {
+                            acc = crate::ir::common_value_type(&acc, ty)?;
+                        }
+                        Some(acc)
+                    })
+                    .unwrap_or(ValueType::Unknown),
+            };
             let mut vals = values.into_iter();
             let mut next_arg = || vals.next().unwrap_or_default();
-            Ok(match signature.name {
+            let fragment = match signature.name {
                 "if" => {
                     let mut out = SqlFragment::literal("CASE WHEN ");
                     out.push_fragment(next_arg());
@@ -1462,7 +1548,8 @@ fn render_expr_with_depth(
                         Some(span),
                     )));
                 }
-            })
+            };
+            Ok((fragment, return_type))
         }
     }
 }
@@ -1575,12 +1662,12 @@ fn render_literal(
     lit: &Literal,
     ty: &ValueType,
     ctx: &mut RenderContext<'_>,
-) -> Result<SqlFragment, DiagnosticBundle> {
+) -> Result<(SqlFragment, ValueType), DiagnosticBundle> {
     if let Literal::Duration(duration) = lit {
-        return render_duration(duration, ctx);
+        return render_duration(duration, ctx).map(|frag| (frag, ValueType::Duration));
     }
     if matches!(lit, Literal::Null) {
-        return Ok(SqlFragment::literal("NULL"));
+        return Ok((SqlFragment::literal("NULL"), ValueType::Unknown));
     }
     let (value, inferred) = match lit {
         Literal::String(s) => (json!(s), ValueType::String),
@@ -1600,15 +1687,12 @@ fn render_literal(
         Literal::Bool(b) => (json!(b), ValueType::Bool),
         Literal::Null | Literal::Duration(_) => unreachable!("null and duration handled above"),
     };
-    Ok(bind(
-        ctx,
-        if *ty == ValueType::Unknown {
-            inferred
-        } else {
-            ty.clone()
-        },
-        value,
-    ))
+    let resolved_type = if *ty == ValueType::Unknown {
+        inferred
+    } else {
+        ty.clone()
+    };
+    Ok((bind(ctx, resolved_type.clone(), value), resolved_type))
 }
 
 fn render_duration(

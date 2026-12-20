@@ -432,15 +432,109 @@ fn postgres_numeric_division_modulo_and_round_emit_valid_sql() {
     );
     assert_eq!(div_pg.output_schema[0].field_type, ValueType::Float);
 
-    let mod_pg = render_query("from events | project 5.5 % 2.0", Target::PostgreSQL).unwrap();
+    let mod_float_pg = render_query("from events | project 5.5 % 2.0", Target::PostgreSQL).unwrap();
     assert!(
-        mod_pg
+        mod_float_pg
             .sql
-            .contains("(MOD(CAST($1 AS numeric), CAST($2 AS numeric)))"),
+            .contains("(CAST(MOD(CAST($1 AS NUMERIC), CAST($2 AS NUMERIC)) AS DOUBLE PRECISION))"),
         "{}",
-        mod_pg.sql
+        mod_float_pg.sql
     );
-    assert_eq!(mod_pg.parameters.len(), 2);
+    assert_eq!(mod_float_pg.output_schema[0].field_type, ValueType::Float);
+    assert_eq!(mod_float_pg.parameters.len(), 2);
+    assert_eq!(mod_float_pg.parameters[0].logical_type, ValueType::Float);
+    assert_eq!(mod_float_pg.parameters[1].logical_type, ValueType::Float);
+
+    let mod_int_pg = render_query(
+        "from events | project rem = status_code % 3",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        mod_int_pg
+            .sql
+            .contains(r#"(MOD(CAST(q."status_code" AS BIGINT), CAST($1 AS BIGINT))) AS "rem""#),
+        "{}",
+        mod_int_pg.sql
+    );
+    assert_eq!(mod_int_pg.output_schema[0].field_type, ValueType::Int);
+    assert_eq!(mod_int_pg.parameters.len(), 1);
+    assert_eq!(mod_int_pg.parameters[0].logical_type, ValueType::Int);
+    assert_eq!(mod_int_pg.parameters[0].value, json!(3));
+
+    let mod_nested_pg = render_query(
+        "from events | where (status_code % 2) = 0 | project t_int = typeof(10 % 3), t_flt = typeof(5.5 % 2.0)",
+        Target::PostgreSQL,
+    )
+    .unwrap();
+    assert!(
+        mod_nested_pg
+            .sql
+            .contains(r#"((MOD(CAST(q."status_code" AS BIGINT), CAST($53 AS BIGINT))) = $54)"#),
+        "{}",
+        mod_nested_pg.sql
+    );
+    assert!(
+        mod_nested_pg
+            .sql
+            .contains("pg_typeof((MOD(CAST($1 AS BIGINT), CAST($2 AS BIGINT))))"),
+        "{}",
+        mod_nested_pg.sql
+    );
+    assert!(
+        mod_nested_pg
+            .sql
+            .contains("pg_typeof((CAST(MOD(CAST($27 AS NUMERIC), CAST($28 AS NUMERIC)) AS DOUBLE PRECISION)))"),
+        "{}",
+        mod_nested_pg.sql
+    );
+
+    let mod_dec_pg = render_query_with_options(
+        "from events | project dec_rem = billing.amount % 2, flt_rem = billing.amount % 2.5, int_rem = delivery_attempts % 3, mixed_flt = latency.p99_ms % 2",
+        Target::PostgreSQL,
+        &Value::Null,
+        &Value::Null,
+        typed_raw_schema(),
+        QueryPolicy::default(),
+    )
+    .unwrap();
+    assert!(
+        mod_dec_pg.sql.contains(
+            r#"(MOD(CAST(q."billing.amount" AS NUMERIC), CAST($1 AS NUMERIC))) AS "dec_rem""#
+        ),
+        "{}",
+        mod_dec_pg.sql
+    );
+    assert!(
+        mod_dec_pg.sql.contains(
+            r#"(CAST(MOD(CAST(q."billing.amount" AS NUMERIC), CAST($2 AS NUMERIC)) AS DOUBLE PRECISION)) AS "flt_rem""#
+        ),
+        "{}",
+        mod_dec_pg.sql
+    );
+    assert!(
+        mod_dec_pg.sql.contains(
+            r#"(MOD(CAST(q."delivery_attempts" AS BIGINT), CAST($3 AS BIGINT))) AS "int_rem""#
+        ),
+        "{}",
+        mod_dec_pg.sql
+    );
+    assert!(
+        mod_dec_pg.sql.contains(
+            r#"(CAST(MOD(CAST(q."latency.p99_ms" AS NUMERIC), CAST($4 AS NUMERIC)) AS DOUBLE PRECISION)) AS "mixed_flt""#
+        ),
+        "{}",
+        mod_dec_pg.sql
+    );
+    assert_eq!(mod_dec_pg.output_schema[0].field_type, ValueType::Decimal);
+    assert_eq!(mod_dec_pg.output_schema[1].field_type, ValueType::Float);
+    assert_eq!(mod_dec_pg.output_schema[2].field_type, ValueType::Int);
+    assert_eq!(mod_dec_pg.output_schema[3].field_type, ValueType::Float);
+    assert_eq!(mod_dec_pg.parameters.len(), 4);
+    assert_eq!(mod_dec_pg.parameters[0].logical_type, ValueType::Int);
+    assert_eq!(mod_dec_pg.parameters[1].logical_type, ValueType::Float);
+    assert_eq!(mod_dec_pg.parameters[2].logical_type, ValueType::Int);
+    assert_eq!(mod_dec_pg.parameters[3].logical_type, ValueType::Int);
 
     let round2_pg = render_query(
         "from events | project round(duration_ms, 2)",

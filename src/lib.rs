@@ -620,6 +620,40 @@ pub fn render_query_with_options_and_limits(
     )
 }
 
+/// Analyze and render an already-parsed pipeline with explicit parameters,
+/// scope, schema, and policy. Avoids reparsing when the caller already parsed
+/// the query (for example, to inspect the `from` source for schema selection).
+pub fn render_parsed_query_with_options(
+    input: &str,
+    parsed: ast::SpannedParsedPipeline,
+    target: Target,
+    parameters: &serde_json::Value,
+    scope: &serde_json::Value,
+    schema: Schema,
+    policy: QueryPolicy,
+) -> Result<CompiledQuery, DiagnosticBundle> {
+    let options = CompileOptions {
+        target,
+        schema: SchemaSource::from(schema),
+        policy,
+        parameters: parameters.clone(),
+        scope: scope.clone(),
+        language_version: DEFAULT_LANGUAGE_VERSION.to_string(),
+        offset: None,
+    };
+    let effective_limits = CompileLimits::default().with_policy(&options.policy);
+    let mut budget = effective_limits.budget();
+    let typed = check_parsed_with_options_and_budget(
+        parsed,
+        input,
+        &options,
+        &effective_limits,
+        &mut budget,
+    )?;
+    let optimized = optimize::optimize_with_budget(&typed, &mut budget)?;
+    compiler::render_with_budget(&optimized, options.target, &mut budget)
+}
+
 pub fn render_query_with_offset(
     input: &str,
     target: Target,

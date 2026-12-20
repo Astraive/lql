@@ -1480,6 +1480,19 @@ fn assert_source_scope(plan: &lql::CompiledQuery) {
         "scope predicate must filter the source scan directly: {}",
         plan.sql
     );
+    let scope_pos = plan
+        .sql
+        .find(r#"WHERE (q."environment" = ?)"#)
+        .expect("scope predicate present");
+    for clause in ["GROUP BY", "ORDER BY", "LIMIT"] {
+        if let Some(clause_pos) = plan.sql.find(clause) {
+            assert!(
+                scope_pos < clause_pos,
+                "scope predicate must run before {clause}: {}",
+                plan.sql
+            );
+        }
+    }
     let values: Vec<_> = plan.parameters.iter().map(|p| p.value.clone()).collect();
     assert_eq!(
         &values[..2],

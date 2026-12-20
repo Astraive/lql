@@ -1426,20 +1426,26 @@ mod tests {
             );
             assert!(res["error"].is_null(), "target {target}: {res}");
             let sql = res["result"]["plan"]["sql"].as_str().unwrap();
-            let offset_pos = sql
-                .find("OFFSET ")
-                .unwrap_or_else(|| panic!("target {target}: missing OFFSET in {sql}"));
             let limit_pos = sql
                 .find("LIMIT ")
                 .unwrap_or_else(|| panic!("target {target}: missing LIMIT in {sql}"));
+            let offset_pos = sql
+                .find("OFFSET ")
+                .unwrap_or_else(|| panic!("target {target}: missing OFFSET in {sql}"));
+            // In SQL (DuckDB, PostgreSQL, ClickHouse), a single fused
+            // `LIMIT N OFFSET M` clause evaluates OFFSET before LIMIT.
             assert!(
-                offset_pos < limit_pos,
-                "target {target}: expected OFFSET before LIMIT in {sql}"
+                limit_pos < offset_pos,
+                "target {target}: expected fused LIMIT ... OFFSET in {sql}"
+            );
+            assert!(
+                !sql[limit_pos..offset_pos].contains("SELECT"),
+                "target {target}: LIMIT and OFFSET should be fused in the same SELECT block: {sql}"
             );
             let params = res["result"]["plan"]["parameters"].as_array().unwrap();
             assert_eq!(params.len(), 2, "target {target}: {params:?}");
-            assert_eq!(params[0]["value"], 40);
-            assert_eq!(params[1]["value"], 21);
+            assert_eq!(params[0]["value"], 21);
+            assert_eq!(params[1]["value"], 40);
         }
 
         let zero_offset = rpc_call(

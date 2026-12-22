@@ -1,0 +1,39 @@
+name: Cross-Repo Candidate Integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      loza_ref:
+        description: "Git ref or SHA of Astraive/loza to test (defaults to matrix/main)"
+        required: false
+        type: string
+        default: ""
+      lql_ref:
+        description: "Git ref or SHA of Astraive/lql to test (defaults to current commit)"
+        required: false
+        type: string
+        default: ""
+      lozana_ref:
+        description: "Git ref or SHA of Astraive/lozana to test (defaults to matrix/main)"
+        required: false
+        type: string
+        default: ""
+      build_lql_from_source:
+        description: "Build candidate lql binary from source instead of downloading the pinned release binary"
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  candidate-integration:
+    name: Candidate Cross-Repo Integration
+    permissions:
+      contents: read
+    uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@589780b2b3f283e2af533d7c5c86c0de9d394c36 # main
+    with:
+      loza_ref: ${{ inputs.loza_ref }}
+      lql_ref: ${{ inputs.lql_ref || github.sha }}
+      lozana_ref: ${{ inputs.lozana_ref }}
+      build_lql_from_source: ${{ inputs.build_lql_from_source }}

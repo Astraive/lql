@@ -290,5 +290,5 @@ jobs:
     with:
       loza_ref: 589780b2b3f283e2af533d7c5c86c0de9d394c36
       lql_ref: ${{ github.sha }}
-      lozana_ref: 776248acd0ca6840778bd3018568f31fe0112f31
+      lozana_ref: 9daea8ae9c584077f20a4acb830f48ee755ae1a8
       build_lql_from_source: true

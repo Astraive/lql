@@ -29,7 +29,7 @@ permissions: {}
 
 jobs:
   candidate-integration-pr:
-    name: Candidate Cross-Repo Integration (Loza #2308 edaa1dd9)
+    name: "Candidate Cross-Repo Integration (Loza #2308 edaa1dd9)"
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository

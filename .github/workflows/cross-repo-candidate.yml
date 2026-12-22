@@ -29,7 +29,7 @@ permissions: {}
 
 jobs:
   candidate-integration-pr:
-    name: "Candidate Cross-Repo Integration (Loza #2308 edaa1dd9)"
+    name: "Candidate Cross-Repo Integration (Loza #2308 b331b22f)"
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
@@ -37,7 +37,7 @@ jobs:
       contents: read
     uses: Astraive/loza/.github/workflows/cross-repo-ci.yml@589780b2b3f283e2af533d7c5c86c0de9d394c36 # main
     with:
-      loza_ref: edaa1dd958c09c13189cecb63693f91c752bcb5e
+      loza_ref: b331b22ffb0ad5862104283620797475b6b5ef20
       lql_ref: ${{ github.event.pull_request.head.sha }}
       lozana_ref: 9daea8ae9c584077f20a4acb830f48ee755ae1a8
       build_lql_from_source: true

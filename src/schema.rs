@@ -451,6 +451,28 @@ impl Schema {
     }
 }
 
+fn apply_raw_loza_events_layout(schema: &mut Schema) {
+    schema.table = "loza_events".to_string();
+    schema.ts_column = "ts".to_string();
+    if schema.raw_column.is_empty() {
+        schema.raw_column = "raw".to_string();
+    }
+    let raw_column = schema.raw_column.clone();
+    let ts_column = schema.ts_column.clone();
+    for (logical, (physical, storage)) in &mut schema.physical_columns {
+        if logical == "timestamp" || logical == &ts_column {
+            *physical = ts_column.clone();
+            *storage = "projection".to_string();
+        } else if logical == &raw_column {
+            *physical = raw_column.clone();
+            *storage = "projection".to_string();
+        } else {
+            *physical = raw_column.clone();
+            *storage = "raw".to_string();
+        }
+    }
+}
+
 fn duckdb_raw_expr(column: &str, segments: &[String], field_type: &FieldType) -> String {
     let path = format!("$.{}", segments.join("."));
     let text_expr = format!("json_extract_string({column}, '{path}')");
@@ -560,7 +582,7 @@ fn bundled_loza_v1_loza_events() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         let mut schema = bundled_loza_v1_events().clone();
-        schema.table = "loza_events".to_string();
+        apply_raw_loza_events_layout(&mut schema);
         schema
     })
 }
@@ -857,6 +879,50 @@ mod tests {
     }
 
     #[test]
+    fn loza_v1_targets_raw_loza_events_for_clickhouse_and_postgres() {
+        use crate::compiler::Target;
+
+        let duckdb = Schema::loza_v1(Target::DuckDB);
+        assert_eq!(duckdb.table, "events");
+        assert_eq!(duckdb.physical_storage("service"), Some("projection"));
+        assert_eq!(duckdb.physical_column("service"), Some("service"));
+        assert_eq!(
+            duckdb.physical_storage("http.status_code"),
+            Some("projection")
+        );
+
+        for target in [Target::ClickHouse, Target::PostgreSQL] {
+            let schema = Schema::loza_v1(target);
+            assert_eq!(schema.table, "loza_events", "{target:?}");
+            for field in schema.field_names() {
+                if field == "timestamp" {
+                    assert_eq!(
+                        schema.physical_column(field),
+                        Some("ts"),
+                        "{target:?} field {field}"
+                    );
+                    assert_eq!(
+                        schema.physical_storage(field),
+                        Some("projection"),
+                        "{target:?} field {field}"
+                    );
+                } else {
+                    assert_eq!(
+                        schema.physical_column(field),
+                        Some("raw"),
+                        "{target:?} field {field}"
+                    );
+                    assert_eq!(
+                        schema.physical_storage(field),
+                        Some("raw"),
+                        "{target:?} field {field}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn default_ref_returns_identical_static_references_per_target() {
         use crate::compiler::Target;
         let duckdb_a = Schema::default_ref(Target::DuckDB);
@@ -889,7 +955,7 @@ mod tests {
         for target in Target::ALL {
             let mut fresh = Schema::from_document(&document, "events").expect("fresh schema");
             if matches!(target, Target::ClickHouse | Target::PostgreSQL) {
-                fresh.table = "loza_events".to_string();
+                apply_raw_loza_events_layout(&mut fresh);
             }
             let cached = Schema::default_ref(target);
             assert_eq!(cached.source, fresh.source);
@@ -912,6 +978,73 @@ mod tests {
                 assert_eq!(cached.physical_storage(name), fresh.physical_storage(name));
             }
         }
+    }
+
+    #[test]
+    fn column_expr_emits_nested_json_paths_for_dotted_fields() {
+        use crate::compiler::Target;
+
+        let ch = Schema::loza_v1(Target::ClickHouse);
+        assert_eq!(
+            ch.column_expr("error.code", Target::ClickHouse),
+            "JSONExtract(`raw`, 'error', 'code', 'Nullable(String)')"
+        );
+        assert_eq!(
+            ch.column_expr("http.status_code", Target::ClickHouse),
+            "JSONExtract(`raw`, 'http', 'status_code', 'Nullable(Int64)')"
+        );
+        assert_eq!(
+            ch.column_expr("deployment.environment", Target::ClickHouse),
+            "JSONExtract(`raw`, 'deployment', 'environment', 'Nullable(String)')"
+        );
+        assert_eq!(
+            ch.column_expr("service", Target::ClickHouse),
+            "multiIf(NOT JSONHas(`raw`, 'service') OR JSONType(`raw`, 'service') = 'Null', NULL, JSONType(`raw`, 'service') = 'String', JSONExtractString(`raw`, 'service'), JSONExtractRaw(`raw`, 'service'))"
+        );
+
+        let pg = Schema::loza_v1(Target::PostgreSQL);
+        assert_eq!(
+            pg.column_expr("error.code", Target::PostgreSQL),
+            "(\"raw\"::jsonb -> 'error' ->> 'code')"
+        );
+        assert_eq!(
+            pg.column_expr("http.status_code", Target::PostgreSQL),
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'http' -> 'status_code') = 'number' AND (\"raw\"::jsonb -> 'http' ->> 'status_code') ~ '^-?[0-9]+$' THEN (\"raw\"::jsonb -> 'http' ->> 'status_code')::bigint END"
+        );
+        assert_eq!(
+            pg.column_expr("deployment.environment", Target::PostgreSQL),
+            "(\"raw\"::jsonb -> 'deployment' ->> 'environment')"
+        );
+        assert_eq!(
+            pg.column_expr("service", Target::PostgreSQL),
+            "(\"raw\"::jsonb ->> 'service')"
+        );
+
+        let duck = Schema::loza_v1(Target::DuckDB);
+        assert_eq!(
+            duck.column_expr("error.code", Target::DuckDB),
+            "json_extract_string(\"raw\", '$.error.code')"
+        );
+    }
+
+    #[test]
+    fn column_expr_escapes_dotted_injection_payloads_for_every_dialect() {
+        use crate::compiler::Target;
+
+        let schema = Schema::duckdb_default();
+        let payload = "error.code' OR '1'='1\\";
+        assert_eq!(
+            schema.column_expr(payload, Target::DuckDB),
+            r#"json_extract_string("raw", '$.error.code'' OR ''1''=''1\')"#
+        );
+        assert_eq!(
+            schema.column_expr(payload, Target::ClickHouse),
+            r"JSONExtract(`raw`, 'error', 'code\' OR \'1\'=\'1\\', 'Nullable(String)')"
+        );
+        assert_eq!(
+            schema.column_expr(payload, Target::PostgreSQL),
+            r#"("raw"::jsonb -> 'error' ->> 'code'' OR ''1''=''1\')"#
+        );
     }
 
     #[test]

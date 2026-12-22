@@ -356,7 +356,7 @@ impl Engine for ClickHouseEngine {
             "CREATE TEMPORARY TABLE loza_events (
                 event_id String,
                 timestamp DateTime64(3, 'UTC'),
-                ts Int64,
+                ts DateTime64(3, 'UTC'),
                 service String,
                 event_name String,
                 level Nullable(String),
@@ -395,10 +395,11 @@ impl Engine for ClickHouseEngine {
             self.require_fixture(&fixture)?;
             let mut body = String::with_capacity(chunk.len() * 512);
             for ev in chunk {
+                let ts_formatted = ev.timestamp.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
                 let row = json!({
                     "event_id": ev.event_id,
-                    "timestamp": ev.timestamp.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
-                    "ts": ev.timestamp.timestamp_millis(),
+                    "timestamp": ts_formatted,
+                    "ts": ts_formatted,
                     "service": ev.service,
                     "event_name": ev.event_name,
                     "level": ev.level,

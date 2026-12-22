@@ -248,25 +248,30 @@ fn attrs_null_and_empty_string_parity_across_all_three_engines() {
     use serde_json::json;
 
     let base_ts = Utc.with_ymd_and_hms(2026, 1, 15, 10, 0, 0).unwrap();
-    let make_event = |id: &str, raw_val: serde_json::Value| WideEvent {
-        event_id: id.to_string(),
-        timestamp: base_ts,
-        service: "checkout".to_string(),
-        event_name: "http.request".to_string(),
-        level: Some("info".to_string()),
-        outcome: Some("success".to_string()),
-        duration_ms: Some(10),
-        status_code: Some(200),
-        http_status: Some(200),
-        http_method: Some("GET".to_string()),
-        http_path: Some("/api/v1/checkout".to_string()),
-        host: Some("api.loza.internal".to_string()),
-        region: Some("us-east-1".to_string()),
-        request_id: Some(format!("req_{id}")),
-        trace_id: None,
-        span_id: None,
-        incident_id: None,
-        raw_json: raw_val.to_string(),
+    let make_event = |id: &str, mut raw_val: serde_json::Value| {
+        if let Some(obj) = raw_val.as_object_mut() {
+            obj.insert("event_id".to_string(), json!(id));
+        }
+        WideEvent {
+            event_id: id.to_string(),
+            timestamp: base_ts,
+            service: "checkout".to_string(),
+            event_name: "http.request".to_string(),
+            level: Some("info".to_string()),
+            outcome: Some("success".to_string()),
+            duration_ms: Some(10),
+            status_code: Some(200),
+            http_status: Some(200),
+            http_method: Some("GET".to_string()),
+            http_path: Some("/api/v1/checkout".to_string()),
+            host: Some("api.loza.internal".to_string()),
+            region: Some("us-east-1".to_string()),
+            request_id: Some(format!("req_{id}")),
+            trace_id: None,
+            span_id: None,
+            incident_id: None,
+            raw_json: raw_val.to_string(),
+        }
     };
 
     let events = vec![

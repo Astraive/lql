@@ -15,12 +15,21 @@ fn analysis_options(target: Target) -> AnalysisOptions {
     }
 }
 
-fn has_raw_json_extraction(sql: &str, target: Target) -> bool {
+fn count_raw_json_extractions(sql: &str, target: Target) -> usize {
     match target {
-        Target::DuckDB => sql.contains("json_extract_string("),
-        Target::ClickHouse => sql.contains("JSONExtractString("),
-        Target::PostgreSQL => sql.contains("::jsonb ->>"),
+        Target::DuckDB => sql.matches("json_extract_string(").count(),
+        Target::ClickHouse => {
+            sql.matches("JSONExtract(").count() + sql.matches("JSONExtractString(").count()
+        }
+        Target::PostgreSQL => sql
+            .split(" AS \"")
+            .filter(|part| part.contains("::jsonb"))
+            .count(),
     }
+}
+
+fn has_raw_json_extraction(sql: &str, target: Target) -> bool {
+    count_raw_json_extractions(sql, target) > 0
 }
 
 fn table_ident(target: Target) -> &'static str {
@@ -85,9 +94,14 @@ fn multi_stage_extend_drops_dead_extends_and_emits_zero_json_extractions() {
             "{target:?}"
         );
         assert_eq!(count_extends(&optimized.root), 1, "{target:?}");
-        assert!(
-            !has_raw_json_extraction(&plan.sql, target),
-            "{target:?} should emit zero raw JSON extractions: {}",
+        let expected_raw_extractions = match target {
+            Target::DuckDB => 0,
+            Target::ClickHouse | Target::PostgreSQL => 2,
+        };
+        assert_eq!(
+            count_raw_json_extractions(&plan.sql, target),
+            expected_raw_extractions,
+            "{target:?} should emit only referenced raw JSON extractions: {}",
             plan.sql
         );
         assert!(
@@ -127,23 +141,31 @@ fn filtered_timeseries_scans_only_level_and_timestamp() {
             vec!["level", "timestamp"],
             "{target:?}"
         );
-        assert!(
-            !has_raw_json_extraction(&plan.sql, target),
-            "{target:?} should emit zero raw JSON extractions: {}",
+        let expected_raw_extractions = match target {
+            Target::DuckDB => 0,
+            Target::ClickHouse | Target::PostgreSQL => 1,
+        };
+        assert_eq!(
+            count_raw_json_extractions(&plan.sql, target),
+            expected_raw_extractions,
+            "{target:?} should emit only referenced raw JSON extractions: {}",
             plan.sql
         );
-        let expected_level = format!(
-            "{}.{} AS {}",
-            table_ident(target),
-            quote_ident("level", target),
-            quote_ident("level", target)
-        );
-        let expected_ts = format!(
-            "{}.{} AS {}",
-            table_ident(target),
-            quote_ident("timestamp", target),
-            quote_ident("timestamp", target)
-        );
+        let expected_level = match target {
+            Target::DuckDB => "\"events\".\"level\" AS \"level\"".to_string(),
+            Target::ClickHouse => {
+                "JSONExtract(`loza_events`.`raw`, 'level', 'Nullable(String)') AS `level`"
+                    .to_string()
+            }
+            Target::PostgreSQL => {
+                "(\"loza_events\".\"raw\"::jsonb ->> 'level') AS \"level\"".to_string()
+            }
+        };
+        let expected_ts = match target {
+            Target::DuckDB => "\"events\".\"timestamp\" AS \"timestamp\"".to_string(),
+            Target::ClickHouse => "`loza_events`.`ts` AS `timestamp`".to_string(),
+            Target::PostgreSQL => "\"loza_events\".\"ts\" AS \"timestamp\"".to_string(),
+        };
         assert!(
             plan.sql.contains(&expected_level),
             "{target:?}: {}",
@@ -227,8 +249,13 @@ fn analytics_summarize_scans_only_referenced_columns() {
             vec!["duration_ms", "level", "service"],
             "{target:?}"
         );
-        assert!(
-            !has_raw_json_extraction(&plan.sql, target),
+        let expected_raw_extractions = match target {
+            Target::DuckDB => 0,
+            Target::ClickHouse | Target::PostgreSQL => 3,
+        };
+        assert_eq!(
+            count_raw_json_extractions(&plan.sql, target),
+            expected_raw_extractions,
             "{target:?}: {}",
             plan.sql
         );
@@ -307,8 +334,13 @@ fn safe_dead_extends_with_total_functions_are_eliminated() {
                 "safe dead extend should be eliminated for `{query}` on {target:?}"
             );
             assert_eq!(scan_columns(&optimized.root), vec!["service"], "{target:?}");
-            assert!(
-                !has_raw_json_extraction(&plan.sql, target),
+            let expected_raw_extractions = match target {
+                Target::DuckDB => 0,
+                Target::ClickHouse | Target::PostgreSQL => 1,
+            };
+            assert_eq!(
+                count_raw_json_extractions(&plan.sql, target),
+                expected_raw_extractions,
                 "{target:?}: {}",
                 plan.sql
             );
@@ -378,8 +410,13 @@ fn stacked_projects_prune_unused_intermediate_columns() {
         let optimized = optimize(&typed);
         let plan = render_query(query, target).unwrap();
         assert_eq!(scan_columns(&optimized.root), vec!["service"], "{target:?}");
-        assert!(
-            !has_raw_json_extraction(&plan.sql, target),
+        let expected_raw_extractions = match target {
+            Target::DuckDB => 0,
+            Target::ClickHouse | Target::PostgreSQL => 1,
+        };
+        assert_eq!(
+            count_raw_json_extractions(&plan.sql, target),
+            expected_raw_extractions,
             "{target:?}: {}",
             plan.sql
         );

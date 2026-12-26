@@ -861,8 +861,12 @@ fn split_top_level_commas(text: &str) -> Vec<&str> {
 }
 
 fn find_keyword_boundary(lower: &str, kw: &str) -> Option<usize> {
+    let kw_bytes = kw.as_bytes();
+    if kw_bytes.is_empty() {
+        return None;
+    }
     let bytes = lower.as_bytes();
-    let kw_len = kw.len();
+    let kw_len = kw_bytes.len();
     let mut i = 0usize;
     let mut depth = 0usize;
     while i + kw_len <= bytes.len() {
@@ -871,7 +875,11 @@ fn find_keyword_boundary(lower: &str, kw: &str) -> Option<usize> {
             b')' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        if depth == 0 && &lower[i..i + kw_len] == kw {
+        if depth == 0
+            && &bytes[i..i + kw_len] == kw_bytes
+            && lower.is_char_boundary(i)
+            && lower.is_char_boundary(i + kw_len)
+        {
             let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
             let right_ok = i + kw_len == bytes.len()
                 || !bytes[i + kw_len].is_ascii_alphanumeric() && bytes[i + kw_len] != b'_';
@@ -963,6 +971,65 @@ mod tests {
         let utf8_query = "from events | where message = \"héllo\" | ";
         let _ = complete(utf8_query, 9999, Target::DuckDB, &schema);
         let _ = complete(utf8_query, 33, Target::DuckDB, &schema);
+    }
+
+    #[test]
+    fn find_keyword_boundary_handles_multibyte_utf8_and_empty_keyword() {
+        assert_eq!(find_keyword_boundary("count() by service", ""), None);
+        assert_eq!(find_keyword_boundary("héllo 中 🔥", "by"), None);
+
+        let adjacent_by = "éby中";
+        assert_eq!(find_keyword_boundary(adjacent_by, "by"), Some("é".len()));
+
+        let adjacent_as = "🔥asé";
+        assert_eq!(find_keyword_boundary(adjacent_as, "as"), Some("🔥".len()));
+
+        let nested = "count(\"🔥\") by service";
+        assert_eq!(
+            find_keyword_boundary(nested, "by"),
+            nested.find(" by ").map(|idx| idx + 1)
+        );
+    }
+
+    #[test]
+    fn complete_never_panics_on_multibyte_utf8_across_stages_and_offsets() {
+        let schema = Schema::default_for(Target::DuckDB);
+        let queries = [
+            "from events | where message = \"é中🔥\" | summarize count() by ser",
+            "from events | summarize count(\"é中🔥\") as total_é by service | project tot",
+            "from events | where ??? | summarize count(\"é中🔥\") as total_cnt by service | where tot",
+            "from events | summarize éby中 | where ser",
+            "from events | summarize 🔥asé | where ser",
+            "from events | top 10 \"é中🔥\" by dur",
+            "from events | top 5 éby🔥 | project ser",
+        ];
+
+        for query in queries {
+            for pos in 0..=query.len() {
+                let res = complete(query, pos, Target::DuckDB, &schema);
+                assert!(
+                    query.is_char_boundary(res.position),
+                    "position {} not on char boundary for {query:?}",
+                    res.position
+                );
+                assert!(
+                    query.is_char_boundary(res.replace_span.start)
+                        && query.is_char_boundary(res.replace_span.end),
+                    "replace_span {:?} not on char boundary for {query:?}",
+                    res.replace_span
+                );
+            }
+            let _ = complete(query, query.len() + 10, Target::DuckDB, &schema);
+        }
+
+        // Verify lexical fallback still extracts ASCII aggregate alias after multi-byte text.
+        let alias_query =
+            "from events | where ??? | summarize count(\"é中🔥\") as total_cnt by service | where tot";
+        let res = complete(alias_query, alias_query.len(), Target::DuckDB, &schema);
+        assert!(res
+            .items
+            .iter()
+            .any(|i| i.label == "total_cnt" && i.kind == CompletionKind::Alias));
     }
 
     #[test]

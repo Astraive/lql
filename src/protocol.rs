@@ -1007,6 +1007,51 @@ mod tests {
     }
 
     #[test]
+    fn stdio_complete_handles_multibyte_utf8_in_summarize_and_keeps_serving() {
+        let query = "from events | summarize count(\"é中🔥\") as total_cnt by ser";
+        let complete_req = json!({
+            "id": 320,
+            "method": "complete",
+            "protocol_version": PROTOCOL_VERSION,
+            "language_version": LANGUAGE_VERSION,
+            "params": {
+                "query": query,
+                "position": query.len(),
+                "target": "duckdb"
+            }
+        });
+        let version_req = json!({
+            "id": 321,
+            "method": "version",
+            "protocol_version": PROTOCOL_VERSION,
+            "language_version": LANGUAGE_VERSION,
+            "params": Value::Null
+        });
+        let input = format!("{complete_req}\n{version_req}\n");
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output).unwrap();
+        let responses: Vec<Value> = output
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["id"], 320);
+        assert!(responses[0]["error"].is_null());
+        let labels: Vec<&str> = responses[0]["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["label"].as_str())
+            .collect();
+        assert!(labels.contains(&"service"), "got {labels:?}");
+
+        assert_eq!(responses[1]["id"], 321);
+        assert!(responses[1]["error"].is_null());
+        assert!(responses[1]["result"].is_object());
+    }
+
+    #[test]
     fn stdio_explain_returns_redacted_plan_and_diagnostics_on_error() {
         let res = rpc_call(
             33,

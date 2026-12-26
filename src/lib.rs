@@ -719,11 +719,12 @@ pub(crate) struct ValidatedScope {
 ///
 /// - `Value::Null` is treated as unscoped (`Ok(None)`).
 /// - Any non-object value, unknown key (other than `collector` or `environment`),
-///   non-string/non-null field value, blank/whitespace-only `collector`,
-///   whitespace-only `environment`, or non-null object yielding zero predicates
-///   fails closed with `LQL200`.
+///   non-string/non-null field value, whitespace-only `collector` or `environment`,
+///   or non-null object yielding zero predicates fails closed with `LQL200`.
 /// - `{"collector": "acme", "environment": ""}` preserves backward compatibility
 ///   by omitting the exact empty-string `environment` when `collector` is present.
+/// - `{"collector": ""}` preserves backward compatibility with Loza's zero-value
+///   `LQLScope{}` struct while remaining fail-closed by emitting `collector = ''`.
 pub(crate) fn parse_validated_scope(
     scope: &serde_json::Value,
 ) -> Result<Option<ValidatedScope>, DiagnosticBundle> {
@@ -744,10 +745,10 @@ pub(crate) fn parse_validated_scope(
             "collector" => match value {
                 serde_json::Value::Null => {}
                 serde_json::Value::String(s) => {
-                    if s.trim().is_empty() {
+                    if !s.is_empty() && s.trim().is_empty() {
                         return Err(DiagnosticBundle::one(Diagnostic::error(
                             "LQL200",
-                            "invalid scope: 'collector' must be a non-empty string",
+                            "invalid scope: 'collector' must not be whitespace-only",
                             None,
                         )));
                     }

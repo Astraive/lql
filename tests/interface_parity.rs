@@ -724,6 +724,16 @@ fn valid_loza_scopes_preserve_expected_predicates_across_all_interfaces() {
     assert!(plan.sql.contains("\"collector\""), "sql={}", plan.sql);
     assert!(!plan.sql.contains("\"environment\""), "sql={}", plan.sql);
     assert!(plan.parameters.iter().any(|p| p.value == json!("acme")));
+
+    // 5. Loza zero-value LQLScope{} serializes as {"collector": ""}; remains fail-closed
+    // by emitting a collector = '' predicate rather than running unscoped.
+    let mut empty_collector =
+        ParityCase::new("loza_scope_zero_value_collector", query, Target::DuckDB);
+    empty_collector.scope = json!({"collector": ""});
+    let plan = assert_success_parity(&empty_collector);
+    assert!(plan.sql.contains("\"collector\""), "sql={}", plan.sql);
+    assert!(!plan.sql.contains("\"environment\""), "sql={}", plan.sql);
+    assert!(plan.parameters.iter().any(|p| p.value == json!("")));
 }
 
 #[test]

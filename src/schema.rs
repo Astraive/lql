@@ -1186,7 +1186,7 @@ mod revisioned_document_tests {
             "from events | take 5",
             crate::compiler::Target::DuckDB,
             &json!({}),
-            &json!({}),
+            &serde_json::Value::Null,
             schema,
             crate::QueryPolicy::default(),
         )

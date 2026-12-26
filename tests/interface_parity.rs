@@ -523,3 +523,229 @@ fn policy_restrictions_match_across_all_interfaces() {
     max_params.cli_params = vec![("--param", "a=e1"), ("--param", "b=api")];
     assert_failure_parity(&max_params, "LQL122");
 }
+
+fn assert_option_validation_failure_parity(
+    case: &ParityCase<'_>,
+    expected_code: &str,
+    check_cli: bool,
+) -> Vec<Diagnostic> {
+    let options = case.compile_options();
+
+    // 1. Rust API
+    let rust_compile_err = compile_with_options(case.query, &options)
+        .expect_err(&format!("Rust compile should fail for {}", case.name));
+    let rust_check_err = check_with_options(case.query, &options)
+        .expect_err(&format!("Rust check should fail for {}", case.name));
+    assert_eq!(
+        rust_compile_err.diagnostics, rust_check_err.diagnostics,
+        "Rust compile vs check diagnostic drift for {}",
+        case.name
+    );
+    assert_eq!(
+        rust_compile_err.diagnostics[0].code, expected_code,
+        "unexpected diagnostic code for {}: {:?}",
+        case.name, rust_compile_err.diagnostics
+    );
+
+    // 2. CLI compile + check (when the payload can be passed via CLI flags)
+    if check_cli {
+        let (cli_compile_ok, cli_compile_body) = run_cli_json("compile", case);
+        assert!(!cli_compile_ok, "CLI compile should fail for {}", case.name);
+        assert_eq!(cli_compile_body["ok"], false);
+        let cli_compile_diags: Vec<Diagnostic> =
+            serde_json::from_value(cli_compile_body["diagnostics"].clone()).unwrap();
+        assert_eq!(
+            cli_compile_diags, rust_compile_err.diagnostics,
+            "CLI compile diagnostic drift for {}",
+            case.name
+        );
+
+        let (cli_check_ok, cli_check_body) = run_cli_json("check", case);
+        assert!(!cli_check_ok, "CLI check should fail for {}", case.name);
+        assert_eq!(cli_check_body["ok"], false);
+        let cli_check_diags: Vec<Diagnostic> =
+            serde_json::from_value(cli_check_body["diagnostics"].clone()).unwrap();
+        assert_eq!(
+            cli_check_diags, rust_compile_err.diagnostics,
+            "CLI check diagnostic drift for {}",
+            case.name
+        );
+    }
+
+    // 3. JSON-RPC compile + check
+    let rpc_compile = run_rpc("compile", case);
+    assert_eq!(
+        rpc_compile["error"]["code"], "invalid_params",
+        "RPC compile error code mismatch for {}: {rpc_compile}",
+        case.name
+    );
+    let rpc_compile_diags: Vec<Diagnostic> =
+        serde_json::from_value(rpc_compile["error"]["diagnostics"].clone()).unwrap();
+    assert_eq!(
+        rpc_compile_diags, rust_compile_err.diagnostics,
+        "RPC compile diagnostic drift for {}",
+        case.name
+    );
+
+    let rpc_check = run_rpc("check", case);
+    assert_eq!(
+        rpc_check["error"]["code"], "invalid_params",
+        "RPC check error code mismatch for {}: {rpc_check}",
+        case.name
+    );
+    let rpc_check_diags: Vec<Diagnostic> =
+        serde_json::from_value(rpc_check["error"]["diagnostics"].clone()).unwrap();
+    assert_eq!(
+        rpc_check_diags, rust_compile_err.diagnostics,
+        "RPC check diagnostic drift for {}",
+        case.name
+    );
+
+    // 4. WASM adapter compile + check
+    let wasm_opts = case.wasm_options_json();
+    let wasm_compile_diags = wasm_compile_value(case.query, &wasm_opts)
+        .expect_err(&format!("WASM compile should fail for {}", case.name));
+    assert_eq!(
+        wasm_compile_diags, rust_compile_err.diagnostics,
+        "WASM compile diagnostic drift for {}",
+        case.name
+    );
+
+    let wasm_check_diags = wasm_check_value(case.query, &wasm_opts)
+        .expect_err(&format!("WASM check should fail for {}", case.name));
+    assert_eq!(
+        wasm_check_diags, rust_compile_err.diagnostics,
+        "WASM check diagnostic drift for {}",
+        case.name
+    );
+
+    rust_compile_err.diagnostics
+}
+
+#[test]
+fn malformed_scopes_fail_closed_with_lql200_across_all_interfaces() {
+    let malformed_scopes: Vec<(&str, Value)> = vec![
+        ("scope_string", json!("acme")),
+        ("scope_array", json!(["acme"])),
+        ("scope_number", json!(42)),
+        ("scope_bool", json!(true)),
+        (
+            "scope_unknown_key",
+            json!({"collector": "acme", "env": "prod"}),
+        ),
+        ("scope_non_string_value", json!({"collector": 123})),
+        ("scope_blank_collector", json!({"collector": "   "})),
+        (
+            "scope_whitespace_environment",
+            json!({"collector": "acme", "environment": "   "}),
+        ),
+        ("scope_empty_object", json!({})),
+        (
+            "scope_empty_env_without_collector",
+            json!({"environment": ""}),
+        ),
+        (
+            "scope_null_fields_only",
+            json!({"collector": null, "environment": null}),
+        ),
+    ];
+
+    for (name, scope) in malformed_scopes {
+        let mut case = ParityCase::new(name, "from events | take 5", Target::DuckDB);
+        case.scope = scope;
+        assert_option_validation_failure_parity(&case, "LQL200", true);
+    }
+}
+
+#[test]
+fn non_object_parameters_fail_closed_with_lql200_before_max_parameters() {
+    let non_object_params: Vec<(&str, Value)> = vec![
+        ("params_array", json!(["a", "b"])),
+        ("params_string", json!("raw")),
+        ("params_number", json!(123)),
+        ("params_bool", json!(true)),
+    ];
+
+    for (name, params) in non_object_params {
+        let mut case = ParityCase::new(name, "from events | take 5", Target::DuckDB);
+        case.policy = json!({"max_parameters": 1});
+        case.parameters = params.clone();
+        assert_option_validation_failure_parity(&case, "LQL200", false);
+
+        // Rust explain_query_with_parameters
+        let mut analysis_opts = AnalysisOptions::duckdb();
+        analysis_opts.policy.max_parameters = Some(1);
+        let explain_err =
+            lql::explain::explain_query_with_parameters(case.query, &analysis_opts, &params)
+                .expect_err(&format!("Rust explain should reject {name}"));
+        assert_eq!(explain_err.diagnostics[0].code, "LQL200");
+
+        // JSON-RPC explain
+        let rpc_explain = run_rpc("explain", &case);
+        assert_eq!(
+            rpc_explain["error"]["code"], "invalid_params",
+            "RPC explain error code mismatch for {name}: {rpc_explain}"
+        );
+        assert_eq!(rpc_explain["error"]["diagnostics"][0]["code"], "LQL200");
+    }
+}
+
+#[test]
+fn valid_loza_scopes_preserve_expected_predicates_across_all_interfaces() {
+    let query = "from events | project service | take 5";
+
+    // 1. Unscoped (scope: null)
+    let unscoped = ParityCase::new("loza_scope_null", query, Target::DuckDB);
+    let plan = assert_success_parity(&unscoped);
+    assert!(!plan.sql.contains("\"collector\""), "sql={}", plan.sql);
+    assert!(!plan.sql.contains("\"environment\""), "sql={}", plan.sql);
+
+    // 2. Collector only
+    let mut collector_only = ParityCase::new("loza_scope_collector_only", query, Target::DuckDB);
+    collector_only.scope = json!({"collector": "acme"});
+    let plan = assert_success_parity(&collector_only);
+    assert!(plan.sql.contains("\"collector\""), "sql={}", plan.sql);
+    assert!(!plan.sql.contains("\"environment\""), "sql={}", plan.sql);
+    assert!(plan.parameters.iter().any(|p| p.value == json!("acme")));
+
+    // 3. Collector + environment
+    let mut both = ParityCase::new("loza_scope_collector_and_env", query, Target::DuckDB);
+    both.scope = json!({"collector": "acme", "environment": "prod"});
+    let plan = assert_success_parity(&both);
+    assert!(plan.sql.contains("\"collector\""), "sql={}", plan.sql);
+    assert!(plan.sql.contains("\"environment\""), "sql={}", plan.sql);
+    assert!(plan.parameters.iter().any(|p| p.value == json!("acme")));
+    assert!(plan.parameters.iter().any(|p| p.value == json!("prod")));
+
+    // 4. Collector + exact empty string environment (omits environment predicate)
+    let mut empty_env = ParityCase::new("loza_scope_collector_empty_env", query, Target::DuckDB);
+    empty_env.scope = json!({"collector": "acme", "environment": ""});
+    let plan = assert_success_parity(&empty_env);
+    assert!(plan.sql.contains("\"collector\""), "sql={}", plan.sql);
+    assert!(!plan.sql.contains("\"environment\""), "sql={}", plan.sql);
+    assert!(plan.parameters.iter().any(|p| p.value == json!("acme")));
+}
+
+#[test]
+fn explain_rejects_unknown_parameter_keys_with_lql104_matching_compile() {
+    let query = "from events | take 1";
+    let params = json!({"unused": {"type": "string", "value": "x"}});
+
+    let mut compile_opts = CompileOptions::duckdb();
+    compile_opts.parameters = params.clone();
+    let compile_err = compile_with_options(query, &compile_opts).expect_err("compile should fail");
+    assert_eq!(compile_err.diagnostics[0].code, "LQL104");
+
+    let analysis_opts = AnalysisOptions::duckdb();
+    let explain_err = lql::explain::explain_query_with_parameters(query, &analysis_opts, &params)
+        .expect_err("Rust explain should fail on unknown parameter");
+    assert_eq!(explain_err.diagnostics, compile_err.diagnostics);
+
+    let mut case = ParityCase::new("explain_unknown_param", query, Target::DuckDB);
+    case.parameters = params;
+    let rpc_explain = run_rpc("explain", &case);
+    assert_eq!(rpc_explain["error"]["code"], "explain_failed");
+    let rpc_diags: Vec<Diagnostic> =
+        serde_json::from_value(rpc_explain["error"]["diagnostics"].clone()).unwrap();
+    assert_eq!(rpc_diags, compile_err.diagnostics);
+}

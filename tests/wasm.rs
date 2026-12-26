@@ -300,3 +300,28 @@ fn wasm_complete_enforces_compile_limits() {
     assert!(!diags.is_empty());
     assert_eq!(diags[0].get("code").and_then(Value::as_str), Some("LQL005"));
 }
+
+#[wasm_bindgen_test]
+fn wasm_compile_and_check_reject_malformed_scope_and_non_object_parameters() {
+    let query = "from events | take 5";
+    for bad_opts in [
+        json!({ "scope": "acme" }),
+        json!({ "scope": {} }),
+        json!({ "scope": { "env": "prod" } }),
+        json!({ "scope": { "collector": "acme", "environment": "   " } }),
+        json!({ "parameters": ["a"], "policy": { "max_parameters": 1 } }),
+        json!({ "parameters": 42 }),
+    ] {
+        let js_opts = to_js_options(&bad_opts);
+        for err in [
+            lql::wasm::compile(query, js_opts.clone())
+                .expect_err("wasm::compile should reject malformed options"),
+            lql::wasm::check(query, js_opts)
+                .expect_err("wasm::check should reject malformed options"),
+        ] {
+            let diags = parse_js_diagnostics(err);
+            assert!(!diags.is_empty());
+            assert_eq!(diags[0].get("code").and_then(Value::as_str), Some("LQL200"));
+        }
+    }
+}

@@ -195,6 +195,7 @@ pub(crate) fn explain_parsed_with_parameters_and_budget(
         crate::collect_statement_parameters(statement, &mut used, &mut total_references, budget)?;
     }
     crate::check_parameter_reference_count(total_references, limits)?;
+    crate::check_unknown_parameter_keys(parameters, &used, input, &parsed.token_spans)?;
     let param_types = extract_declared_parameter_types(parameters, budget)?;
     let typed = crate::ir::analyze_with_node_spans_and_budget(
         &parsed.pipeline,

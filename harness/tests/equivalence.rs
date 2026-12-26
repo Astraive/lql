@@ -1196,7 +1196,9 @@ fn live_three_engine_collector_object_semantics_and_scope_enforcement() {
         .into_iter()
         .map(|row| {
             let id: String = row.get(0);
-            let col_obj: Option<Value> = row.get(1);
+            let col_raw: Option<String> = row.get(1);
+            let col_obj =
+                col_raw.map(|s| serde_json::from_str::<Value>(&s).expect("valid PG JSON"));
             let slug: Option<String> = row.get(2);
             let cid: Option<String> = row.get(3);
             (id, col_obj, slug, cid)

@@ -12,7 +12,7 @@ use crate::ir::{
 use crate::limits::CompileBudget;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Defensive ceiling on the length of a `RelationNode` chain rendered to SQL.
 const MAX_RENDER_RELATION_DEPTH: usize = 512;
@@ -219,73 +219,19 @@ fn render_relation(
                 columns,
                 physical_columns,
                 filtered: _,
-            } => {
-                let table = quote_identifier(source, ctx.target);
-                if columns.is_empty() {
-                    SqlFragment::literal(format!("SELECT 1 FROM {}", table))
-                } else {
-                    let mut physical_by_logical: HashMap<&str, &PhysicalColumn> =
-                        HashMap::with_capacity(physical_columns.len());
-                    for mapping in physical_columns {
-                        physical_by_logical
-                            .entry(mapping.logical.as_str())
-                            .or_insert(mapping);
-                    }
-                    let values = columns
-                        .iter()
-                        .map(|column| {
-                            let mapping = physical_by_logical.get(column.name.as_str()).copied();
-                            let mut item = match mapping {
-                                Some(mapping) if mapping.storage == "raw" => {
-                                    let expression =
-                                        mapping.expression.as_deref().ok_or_else(|| {
-                                            DiagnosticBundle::one(Diagnostic::error(
-                                                "LQL202",
-                                                format!(
-                                                    "raw mapping for column '{}' is missing a schema expression",
-                                                    column.name
-                                                ),
-                                                Some(Span::empty(0)),
-                                            ))
-                                        })?;
-                                    if ctx.target == Target::DuckDB {
-                                        let raw_col =
-                                            quote_identifier(&mapping.physical, ctx.target);
-                                        SqlFragment::literal(format!(
-                                            "CASE WHEN json_valid({table}.{raw_col}) THEN {expression} END"
-                                        ))
-                                    } else {
-                                        SqlFragment::literal(expression)
-                                    }
-                                }
-                                Some(mapping) => SqlFragment::literal(format!(
-                                    "{}.{}",
-                                    table,
-                                    quote_identifier(&mapping.physical, ctx.target)
-                                )),
-                                None => SqlFragment::literal(format!(
-                                    "{}.{}",
-                                    table,
-                                    quote_identifier(&column.name, ctx.target)
-                                )),
-                            };
-                            item.push_str(" AS ");
-                            item.push_str(&quote_identifier(&column.name, ctx.target));
-                            Ok(item)
-                        })
-                        .collect::<Result<Vec<_>, DiagnosticBundle>>()?;
-                    let mut sql = SqlFragment::literal("SELECT ");
-                    sql.push_joined(&values, ", ");
-                    sql.push_str(" FROM ");
-                    sql.push_str(&table);
-                    sql
-                }
-            }
+                raw_decrypt_function,
+            } => render_scan(
+                source,
+                columns,
+                physical_columns,
+                raw_decrypt_function.as_deref(),
+                ctx.target,
+            )?,
             RelationNode::Filter {
                 input, predicate, ..
             } => {
                 if let RelationNode::Scan {
-                    source,
+                    source: _,
                     columns: scan_columns,
                     physical_columns,
                     ..
@@ -304,8 +250,15 @@ fn render_relation(
                                 mapping.logical == "collector" && mapping.storage == "raw"
                             })
                             .expect("raw collector mapping verified");
-                        let scope_expr =
-                            raw_collector_scope_expr(source, collector_mapping, ctx.target);
+                        let raw_plan = build_scan_raw_plan(scan_columns, physical_columns)
+                            .expect("raw collector mapping implies non-empty raw scan plan");
+                        let parsed_alias =
+                            &raw_plan.raw_alias_by_physical[collector_mapping.physical.as_str()];
+                        let parsed_ref = format!(
+                            "{SCAN_RAW_ALIAS}.{}",
+                            quote_identifier(parsed_alias, ctx.target)
+                        );
+                        let scope_expr = raw_collector_scope_expr(&parsed_ref, ctx.target);
                         let placeholder = bind(ctx, ValueType::String, json!(collector_value));
                         let mut filtered_scan = inner;
                         filtered_scan.push_str(" WHERE (");
@@ -908,29 +861,275 @@ fn extract_raw_collector_scope_predicate<'a>(
     None
 }
 
-fn raw_collector_scope_expr(source: &str, mapping: &PhysicalColumn, target: Target) -> String {
+const SCAN_RAW_ALIAS: &str = "__lql_raw_scan";
+const SCAN_DECRYPT_ALIAS: &str = "__lql_raw_dec";
+
+struct ScanRawPlan<'a> {
+    raw_columns: Vec<(&'a str, String, String)>,
+    raw_alias_by_physical: HashMap<&'a str, String>,
+    projected_physical: Vec<&'a str>,
+}
+
+fn fresh_scan_alias(base: &str, index: usize, reserved: &mut HashSet<String>) -> String {
+    let mut candidate = format!("{base}_{index}");
+    while reserved.contains(&candidate) {
+        candidate.push('_');
+    }
+    reserved.insert(candidate.clone());
+    candidate
+}
+
+fn build_scan_raw_plan<'a>(
+    columns: &'a [TypedColumn],
+    physical_columns: &'a [PhysicalColumn],
+) -> Option<ScanRawPlan<'a>> {
+    let mut physical_by_logical: HashMap<&str, &PhysicalColumn> =
+        HashMap::with_capacity(physical_columns.len());
+    for mapping in physical_columns {
+        physical_by_logical
+            .entry(mapping.logical.as_str())
+            .or_insert(mapping);
+    }
+
+    let mut reserved: HashSet<String> = HashSet::with_capacity(columns.len() * 2);
+    for column in columns {
+        reserved.insert(column.name.clone());
+        if let Some(mapping) = physical_by_logical.get(column.name.as_str()).copied() {
+            reserved.insert(mapping.physical.clone());
+        }
+    }
+
+    let mut raw_columns: Vec<(&'a str, String, String)> = Vec::new();
+    let mut raw_alias_by_physical: HashMap<&'a str, String> = HashMap::new();
+    let mut projected_physical: Vec<&'a str> = Vec::new();
+    let mut seen_projected: HashSet<&'a str> = HashSet::new();
+
+    for column in columns {
+        match physical_by_logical.get(column.name.as_str()).copied() {
+            Some(mapping) if mapping.storage == "raw" => {
+                let phys = mapping.physical.as_str();
+                if !raw_alias_by_physical.contains_key(phys) {
+                    let index = raw_columns.len();
+                    let parsed_alias = fresh_scan_alias("__lql_raw", index, &mut reserved);
+                    let decrypt_alias = fresh_scan_alias("__lql_raw_text", index, &mut reserved);
+                    raw_alias_by_physical.insert(phys, parsed_alias.clone());
+                    raw_columns.push((phys, parsed_alias, decrypt_alias));
+                }
+            }
+            Some(mapping) => {
+                let phys = mapping.physical.as_str();
+                if seen_projected.insert(phys) {
+                    projected_physical.push(phys);
+                }
+            }
+            None => {
+                let phys = column.name.as_str();
+                if seen_projected.insert(phys) {
+                    projected_physical.push(phys);
+                }
+            }
+        }
+    }
+
+    if raw_columns.is_empty() {
+        return None;
+    }
+
+    Some(ScanRawPlan {
+        raw_columns,
+        raw_alias_by_physical,
+        projected_physical,
+    })
+}
+
+fn render_scan(
+    source: &str,
+    columns: &[TypedColumn],
+    physical_columns: &[PhysicalColumn],
+    raw_decrypt_function: Option<&str>,
+    target: Target,
+) -> Result<SqlFragment, DiagnosticBundle> {
     let table = quote_identifier(source, target);
-    let raw_col = quote_identifier(&mapping.physical, target);
-    let default_raw_expr = format!("{table}.{raw_col}");
-    let raw_expr = match target {
-        Target::DuckDB => mapping
-            .expression
-            .as_deref()
-            .and_then(|expr| expr.split_once("json_extract("))
-            .and_then(|(_, rest)| rest.split_once(", '$.collector')"))
-            .map(|(inner, _)| inner)
-            .unwrap_or(default_raw_expr.as_str()),
-        Target::ClickHouse | Target::PostgreSQL => default_raw_expr.as_str(),
+    if columns.is_empty() {
+        return Ok(SqlFragment::literal(format!("SELECT 1 FROM {table}")));
+    }
+
+    let mut physical_by_logical: HashMap<&str, &PhysicalColumn> =
+        HashMap::with_capacity(physical_columns.len());
+    for mapping in physical_columns {
+        physical_by_logical
+            .entry(mapping.logical.as_str())
+            .or_insert(mapping);
+    }
+
+    let Some(raw_plan) = build_scan_raw_plan(columns, physical_columns) else {
+        // Projection-only scan: omit raw-parsing subquery and read directly from the base table.
+        let values = columns
+            .iter()
+            .map(|column| {
+                let phys = physical_by_logical
+                    .get(column.name.as_str())
+                    .map(|mapping| mapping.physical.as_str())
+                    .unwrap_or(column.name.as_str());
+                SqlFragment::literal(format!(
+                    "{table}.{} AS {}",
+                    quote_identifier(phys, target),
+                    quote_identifier(&column.name, target)
+                ))
+            })
+            .collect::<Vec<_>>();
+        let mut sql = SqlFragment::literal("SELECT ");
+        sql.push_joined(&values, ", ");
+        sql.push_str(" FROM ");
+        sql.push_str(&table);
+        return Ok(sql);
     };
+
+    // Preserve LQL202 validation when a raw mapping lacks a schema expression.
+    for column in columns {
+        if let Some(mapping) = physical_by_logical.get(column.name.as_str()).copied() {
+            if mapping.storage == "raw" && mapping.expression.is_none() {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL202",
+                    format!(
+                        "raw mapping for column '{}' is missing a schema expression",
+                        column.name
+                    ),
+                    Some(Span::empty(0)),
+                )));
+            }
+        }
+    }
+
+    let prep_subquery = if target == Target::DuckDB {
+        if let Some(decrypt_fn) = raw_decrypt_function {
+            let mut dec_selects: Vec<String> =
+                Vec::with_capacity(raw_plan.projected_physical.len() + raw_plan.raw_columns.len());
+            for phys in &raw_plan.projected_physical {
+                dec_selects.push(format!("{table}.{}", quote_identifier(phys, target)));
+            }
+            for (raw_phys, _, decrypt_alias) in &raw_plan.raw_columns {
+                dec_selects.push(format!(
+                    "{decrypt_fn}({table}.{}) AS {}",
+                    quote_identifier(raw_phys, target),
+                    quote_identifier(decrypt_alias, target)
+                ));
+            }
+            let dec_subquery = format!("SELECT {} FROM {table}", dec_selects.join(", "));
+
+            let mut parse_selects: Vec<String> =
+                Vec::with_capacity(raw_plan.projected_physical.len() + raw_plan.raw_columns.len());
+            for phys in &raw_plan.projected_physical {
+                parse_selects.push(format!(
+                    "{SCAN_DECRYPT_ALIAS}.{}",
+                    quote_identifier(phys, target)
+                ));
+            }
+            for (_, parsed_alias, decrypt_alias) in &raw_plan.raw_columns {
+                let dec_col = format!(
+                    "{SCAN_DECRYPT_ALIAS}.{}",
+                    quote_identifier(decrypt_alias, target)
+                );
+                parse_selects.push(format!(
+                    "CASE WHEN json_valid({dec_col}) THEN CAST({dec_col} AS JSON) END AS {}",
+                    quote_identifier(parsed_alias, target)
+                ));
+            }
+            format!(
+                "SELECT {} FROM ({dec_subquery}) AS {SCAN_DECRYPT_ALIAS}",
+                parse_selects.join(", ")
+            )
+        } else {
+            let mut parse_selects: Vec<String> =
+                Vec::with_capacity(raw_plan.projected_physical.len() + raw_plan.raw_columns.len());
+            for phys in &raw_plan.projected_physical {
+                parse_selects.push(format!("{table}.{}", quote_identifier(phys, target)));
+            }
+            for (raw_phys, parsed_alias, _) in &raw_plan.raw_columns {
+                let raw_col = format!("{table}.{}", quote_identifier(raw_phys, target));
+                parse_selects.push(format!(
+                    "CASE WHEN json_valid({raw_col}) THEN CAST({raw_col} AS JSON) END AS {}",
+                    quote_identifier(parsed_alias, target)
+                ));
+            }
+            format!("SELECT {} FROM {table}", parse_selects.join(", "))
+        }
+    } else {
+        let mut parse_selects: Vec<String> =
+            Vec::with_capacity(raw_plan.projected_physical.len() + raw_plan.raw_columns.len());
+        for phys in &raw_plan.projected_physical {
+            parse_selects.push(format!("{table}.{}", quote_identifier(phys, target)));
+        }
+        for (raw_phys, parsed_alias, _) in &raw_plan.raw_columns {
+            let raw_col = format!("{table}.{}", quote_identifier(raw_phys, target));
+            let prep_expr = match target {
+                Target::PostgreSQL => format!("{raw_col}::jsonb"),
+                Target::ClickHouse => format!(
+                    "CAST(JSONExtractKeysAndValuesRaw(coalesce({raw_col}, '')) AS Map(String, String))"
+                ),
+                Target::DuckDB => unreachable!("handled above"),
+            };
+            parse_selects.push(format!(
+                "{prep_expr} AS {}",
+                quote_identifier(parsed_alias, target)
+            ));
+        }
+        format!("SELECT {} FROM {table}", parse_selects.join(", "))
+    };
+
+    let values = columns
+        .iter()
+        .map(|column| {
+            let mapping = physical_by_logical.get(column.name.as_str()).copied();
+            let expr = match mapping {
+                Some(mapping) if mapping.storage == "raw" => {
+                    let parsed_alias = &raw_plan.raw_alias_by_physical[mapping.physical.as_str()];
+                    let parsed_ref = format!(
+                        "{SCAN_RAW_ALIAS}.{}",
+                        quote_identifier(parsed_alias, target)
+                    );
+                    crate::schema::hoisted_raw_expr(
+                        &parsed_ref,
+                        &column.name,
+                        &column.field_type.to_field_type(),
+                        target,
+                    )
+                }
+                Some(mapping) => format!(
+                    "{SCAN_RAW_ALIAS}.{}",
+                    quote_identifier(&mapping.physical, target)
+                ),
+                None => format!(
+                    "{SCAN_RAW_ALIAS}.{}",
+                    quote_identifier(&column.name, target)
+                ),
+            };
+            SqlFragment::literal(format!(
+                "{expr} AS {}",
+                quote_identifier(&column.name, target)
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    let mut sql = SqlFragment::literal("SELECT ");
+    sql.push_joined(&values, ", ");
+    sql.push_str(&format!(" FROM ({prep_subquery}) AS {SCAN_RAW_ALIAS}"));
+    Ok(sql)
+}
+
+fn raw_collector_scope_expr(parsed_ref: &str, target: Target) -> String {
     match target {
         Target::DuckDB => format!(
-            "CASE WHEN json_valid({raw_expr}) THEN CASE WHEN json_type(json_extract({raw_expr}, '$.collector')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector') WHEN json_type(json_extract({raw_expr}, '$.collector')) = 'OBJECT' THEN COALESCE(CASE WHEN json_type(json_extract({raw_expr}, '$.collector.slug')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.slug') END, CASE WHEN json_type(json_extract({raw_expr}, '$.collector.id')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.id') END, CASE WHEN json_type(json_extract({raw_expr}, '$.collector.name')) = 'VARCHAR' THEN json_extract_string({raw_expr}, '$.collector.name') END) END END"
+            "CASE WHEN json_type({parsed_ref}, '$.collector') = 'VARCHAR' THEN json_extract_string({parsed_ref}, '$.collector') WHEN json_type({parsed_ref}, '$.collector') = 'OBJECT' THEN COALESCE(CASE WHEN json_type({parsed_ref}, '$.collector.slug') = 'VARCHAR' THEN json_extract_string({parsed_ref}, '$.collector.slug') END, CASE WHEN json_type({parsed_ref}, '$.collector.id') = 'VARCHAR' THEN json_extract_string({parsed_ref}, '$.collector.id') END, CASE WHEN json_type({parsed_ref}, '$.collector.name') = 'VARCHAR' THEN json_extract_string({parsed_ref}, '$.collector.name') END) END"
         ),
-        Target::ClickHouse => format!(
-            "multiIf(JSONType({raw_expr}, 'collector') = 'String', JSONExtract({raw_expr}, 'collector', 'Nullable(String)'), JSONType({raw_expr}, 'collector') = 'Object', coalesce(if(JSONType({raw_expr}, 'collector', 'slug') = 'String', JSONExtract({raw_expr}, 'collector', 'slug', 'Nullable(String)'), NULL), if(JSONType({raw_expr}, 'collector', 'id') = 'String', JSONExtract({raw_expr}, 'collector', 'id', 'Nullable(String)'), NULL), if(JSONType({raw_expr}, 'collector', 'name') = 'String', JSONExtract({raw_expr}, 'collector', 'name', 'Nullable(String)'), NULL)), NULL)"
-        ),
+        Target::ClickHouse => {
+            let top = format!("{parsed_ref}['collector']");
+            format!(
+                "multiIf(JSONType({top}) = 'String', JSONExtract({top}, 'Nullable(String)'), JSONType({top}) = 'Object', coalesce(if(JSONType({top}, 'slug') = 'String', JSONExtract({top}, 'slug', 'Nullable(String)'), NULL), if(JSONType({top}, 'id') = 'String', JSONExtract({top}, 'id', 'Nullable(String)'), NULL), if(JSONType({top}, 'name') = 'String', JSONExtract({top}, 'name', 'Nullable(String)'), NULL)), NULL)"
+            )
+        }
         Target::PostgreSQL => format!(
-            "CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector') = 'string' THEN ({raw_expr}::jsonb ->> 'collector') WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector') = 'object' THEN COALESCE(CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'slug') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'slug') END, CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'id') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'id') END, CASE WHEN jsonb_typeof({raw_expr}::jsonb -> 'collector' -> 'name') = 'string' THEN ({raw_expr}::jsonb -> 'collector' ->> 'name') END) END"
+            "CASE WHEN jsonb_typeof({parsed_ref} -> 'collector') = 'string' THEN ({parsed_ref} ->> 'collector') WHEN jsonb_typeof({parsed_ref} -> 'collector') = 'object' THEN COALESCE(CASE WHEN jsonb_typeof({parsed_ref} -> 'collector' -> 'slug') = 'string' THEN ({parsed_ref} -> 'collector' ->> 'slug') END, CASE WHEN jsonb_typeof({parsed_ref} -> 'collector' -> 'id') = 'string' THEN ({parsed_ref} -> 'collector' ->> 'id') END, CASE WHEN jsonb_typeof({parsed_ref} -> 'collector' -> 'name') = 'string' THEN ({parsed_ref} -> 'collector' ->> 'name') END) END"
         ),
     }
 }
@@ -2236,8 +2435,12 @@ mod tests {
         let sql = render(&optimized, Target::DuckDB).unwrap().sql;
 
         assert!(sql.contains(
-            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\""
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN CAST(\"events\".\"raw\" AS JSON) END AS \"__lql_raw_0\""
         ));
+        assert!(sql.contains(
+            "json_extract_string(__lql_raw_scan.\"__lql_raw_0\", '$.message') AS \"message\""
+        ));
+        assert_eq!(sql.matches("json_valid(").count(), 1);
         assert!(!sql.contains("\"events\".\"ts\""));
         assert!(!sql.contains("'$.attrs'"));
     }
@@ -2267,8 +2470,12 @@ mod tests {
         let sql = render(&typed, Target::DuckDB).unwrap().sql;
 
         assert!(sql.contains(
-            "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.raw') END AS \"raw\""
+            "CASE WHEN json_valid(\"events\".\"raw\") THEN CAST(\"events\".\"raw\" AS JSON) END AS \"__lql_raw_0\""
         ));
+        assert!(
+            sql.contains("json_extract_string(__lql_raw_scan.\"__lql_raw_0\", '$.raw') AS \"raw\"")
+        );
+        assert_eq!(sql.matches("json_valid(").count(), 1);
     }
 
     #[test]
@@ -2515,6 +2722,7 @@ mod tests {
             }],
             physical_columns: Vec::new(),
             filtered: false,
+            raw_decrypt_function: None,
         };
 
         for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -2572,6 +2780,7 @@ mod tests {
             columns: Vec::new(),
             physical_columns: Vec::new(),
             filtered: false,
+            raw_decrypt_function: None,
         };
         for _ in 0..600 {
             root = RelationNode::Limit {
@@ -2605,6 +2814,7 @@ mod tests {
                     columns: Vec::new(),
                     physical_columns: Vec::new(),
                     filtered: false,
+                    raw_decrypt_function: None,
                 }),
                 predicate: TypedExpr {
                     expr: deep_expr,
@@ -2656,6 +2866,7 @@ mod tests {
                             expression: None,
                         }],
                         filtered: false,
+                        raw_decrypt_function: None,
                     }),
                     name: alias.to_string(),
                     expr: TypedExpr {
@@ -2704,6 +2915,7 @@ mod tests {
                     expression: None,
                 }],
                 filtered: false,
+                raw_decrypt_function: None,
             },
             output_schema: columns,
             language_version: "0.1".to_string(),
@@ -2912,5 +3124,170 @@ mod tests {
             "unexpected ClickHouse ago() SQL: {}",
             clickhouse.sql
         );
+    }
+
+    #[test]
+    fn unprojected_loza_v1_scan_hoists_raw_parsing_and_decryption_once_per_dialect() {
+        let query = r#"from events | where level = "error" | sort timestamp desc | limit 50"#;
+
+        // 1. DuckDB with raw_decrypt_function configured
+        let mut doc: serde_json::Value =
+            serde_json::from_str(crate::schema::LOZA_V1_SCHEMA_JSON).unwrap();
+        doc["sources"]["events"]["raw_decrypt_function"] = serde_json::json!("loza_decrypt_raw");
+        let duck_schema = crate::schema::Schema::from_document(&doc, "events").unwrap();
+        let duck = crate::render_query_with_options(
+            query,
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            duck_schema,
+            crate::ir::QueryPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            duck.sql.matches("loza_decrypt_raw(").count(),
+            1,
+            "DuckDB must invoke raw_decrypt_function once: {}",
+            duck.sql
+        );
+        assert_eq!(
+            duck.sql.matches("json_valid(").count(),
+            1,
+            "DuckDB must evaluate json_valid once: {}",
+            duck.sql
+        );
+        assert!(
+            !duck.sql.contains("json_valid(\"events\".\"raw\")"),
+            "DuckDB must evaluate json_valid on decrypted payload, not raw ciphertext: {}",
+            duck.sql
+        );
+        assert!(
+            duck.sql
+                .contains("loza_decrypt_raw(\"events\".\"raw\") AS \"__lql_raw_text_0\""),
+            "expected single decrypt projection: {}",
+            duck.sql
+        );
+        assert!(
+            duck.sql.contains(
+                "CASE WHEN json_valid(__lql_raw_dec.\"__lql_raw_text_0\") THEN CAST(__lql_raw_dec.\"__lql_raw_text_0\" AS JSON) END AS \"__lql_raw_0\""
+            ),
+            "expected json_valid + CAST on decrypted text: {}",
+            duck.sql
+        );
+        assert_eq!(
+            duck.sql.matches("AS JSON)").count(),
+            1,
+            "DuckDB must cast decrypted raw to JSON once: {}",
+            duck.sql
+        );
+        assert_eq!(
+            duck.sql
+                .matches("json_extract(__lql_raw_scan.\"__lql_raw_0\", '$.attrs')")
+                .count(),
+            1,
+            "DuckDB FieldType::Object should only call json_extract once: {}",
+            duck.sql
+        );
+
+        // 2. DuckDB without raw_decrypt_function
+        let duck_plain = crate::render_query(query, Target::DuckDB).unwrap();
+        assert_eq!(duck_plain.sql.matches("json_valid(").count(), 1);
+        assert_eq!(duck_plain.sql.matches("AS JSON)").count(), 1);
+        assert!(!duck_plain.sql.contains("__lql_raw_dec"));
+
+        // 3. PostgreSQL: exactly 1 ::jsonb cast
+        let pg = crate::render_query(query, Target::PostgreSQL).unwrap();
+        assert_eq!(
+            pg.sql.matches("::jsonb").count(),
+            1,
+            "PostgreSQL must cast raw to jsonb once: {}",
+            pg.sql
+        );
+
+        // 4. ClickHouse: exactly 1 top-level full-document raw parse
+        let ch = crate::render_query(query, Target::ClickHouse).unwrap();
+        assert_eq!(
+            ch.sql.matches("JSONExtractKeysAndValuesRaw(").count(),
+            1,
+            "ClickHouse must parse top-level raw JSON once: {}",
+            ch.sql
+        );
+        assert!(
+            !ch.sql.contains("JSONExtract(`loza_events`.`raw`"),
+            "ClickHouse must not re-parse raw column directly: {}",
+            ch.sql
+        );
+    }
+
+    #[test]
+    fn projection_only_query_omits_raw_subquery_and_decrypt_function() {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(crate::schema::LOZA_V1_SCHEMA_JSON).unwrap();
+        doc["sources"]["events"]["raw_decrypt_function"] = serde_json::json!("loza_decrypt_raw");
+        let duck_schema = crate::schema::Schema::from_document(&doc, "events").unwrap();
+        let query = r#"from events | where level = "error" | project event_id, timestamp, level"#;
+
+        let duck = crate::render_query_with_options(
+            query,
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            duck_schema,
+            crate::ir::QueryPolicy::default(),
+        )
+        .unwrap();
+        assert!(!duck.sql.contains("__lql_raw_scan"), "{}", duck.sql);
+        assert!(!duck.sql.contains("__lql_raw_dec"), "{}", duck.sql);
+        assert!(!duck.sql.contains("loza_decrypt_raw"), "{}", duck.sql);
+        assert!(!duck.sql.contains("json_valid"), "{}", duck.sql);
+
+        let pg = crate::render_query(query, Target::PostgreSQL).unwrap();
+        assert!(!pg.sql.contains("__lql_raw_scan"), "{}", pg.sql);
+        assert!(!pg.sql.contains("::jsonb"), "{}", pg.sql);
+
+        let ch = crate::render_query(query, Target::ClickHouse).unwrap();
+        assert!(!ch.sql.contains("__lql_raw_scan"), "{}", ch.sql);
+        assert!(
+            !ch.sql.contains("JSONExtractKeysAndValuesRaw"),
+            "{}",
+            ch.sql
+        );
+    }
+
+    #[test]
+    fn scan_raw_aliases_avoid_collisions_with_user_columns_and_support_multiple_raw_columns() {
+        let document = serde_json::json!({
+            "schema_version": "v1",
+            "sources": {
+                "events": {
+                    "physical": "events",
+                    "raw_decrypt_function": "loza_decrypt_raw",
+                    "fields": [
+                        {"name": "__lql_raw_0", "field_type": "string", "physical": {"column": "__lql_raw_0", "storage": "projection"}},
+                        {"name": "message", "field_type": "string", "physical": {"column": "raw_a", "storage": "raw"}},
+                        {"name": "error.code", "field_type": "string", "physical": {"column": "raw_b", "storage": "raw"}}
+                    ]
+                }
+            }
+        });
+        let schema = crate::schema::Schema::from_document(&document, "events").unwrap();
+        let duck = crate::render_query_with_options(
+            "from events | project __lql_raw_0, message, error.code",
+            Target::DuckDB,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            schema,
+            crate::ir::QueryPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            duck.sql.matches("loza_decrypt_raw(").count(),
+            2,
+            "{}",
+            duck.sql
+        );
+        assert_eq!(duck.sql.matches("json_valid(").count(), 2, "{}", duck.sql);
+        assert!(duck.sql.contains("AS \"__lql_raw_0_\""), "{}", duck.sql);
+        assert!(duck.sql.contains("AS \"__lql_raw_1\""), "{}", duck.sql);
     }
 }

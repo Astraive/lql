@@ -1472,14 +1472,15 @@ fn semantic_corpus_v01_keeps_target_contracts() {
 /// directly to the source scan (not appended after aggregation/projection).
 fn assert_source_scope(plan: &lql::CompiledQuery) {
     assert!(
-        plan.sql
-            .contains(r#"FROM "events" WHERE (CASE WHEN json_valid("events"."raw")"#)
-            && plan
-                .sql
-                .contains(r#"= ?)) AS q WHERE (q."environment" = ?)"#),
+        plan.sql.contains(
+            r#"AS __lql_raw_scan WHERE (CASE WHEN json_type(__lql_raw_scan."__lql_raw_0", '$.collector')"#
+        ) && plan
+            .sql
+            .contains(r#"= ?)) AS q WHERE (q."environment" = ?)"#),
         "scope predicate must filter the source scan directly: {}",
         plan.sql
     );
+    assert_eq!(plan.sql.matches("json_valid(").count(), 1, "{}", plan.sql);
     let values: Vec<_> = plan.parameters.iter().map(|p| p.value.clone()).collect();
     assert_eq!(
         &values[..2],
@@ -1549,12 +1550,13 @@ fn scoped_query_with_single_scope_field_filters_at_source() {
     .unwrap();
 
     assert!(
-        plan.sql
-            .contains(r#"FROM "events" WHERE (CASE WHEN json_valid("events"."raw")"#)
-            && plan.sql.contains(r#"= ?)) AS q GROUP BY 1"#),
+        plan.sql.contains(
+            r#"AS __lql_raw_scan WHERE (CASE WHEN json_type(__lql_raw_scan."__lql_raw_0", '$.collector')"#
+        ) && plan.sql.contains(r#"= ?)) AS q GROUP BY 1"#),
         "single scope predicate must filter the source: {}",
         plan.sql
     );
+    assert_eq!(plan.sql.matches("json_valid(").count(), 1, "{}", plan.sql);
     assert_eq!(plan.parameters.len(), 1);
     assert_eq!(plan.parameters[0].value, serde_json::json!("tenant-a"));
 }
@@ -2421,46 +2423,64 @@ fn scan_pruning_tracks_extend_summarize_distinct_and_timeseries() {
 fn raw_nested_typed_and_null_queries_compile_across_all_targets() {
     // 1. Nested string raw field
     let q_nested = r#"from events | where deployment.environment = "prod" | project event_id"#;
-    assert!(compile_to_duckdb(q_nested).unwrap().contains(
-        "CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.deployment.environment') END AS \"deployment.environment\""
+    let duck_nested = compile_to_duckdb(q_nested).unwrap();
+    assert_eq!(duck_nested.matches("json_valid(").count(), 1);
+    assert!(duck_nested.contains(
+        "json_extract_string(__lql_raw_scan.\"__lql_raw_0\", '$.deployment.environment') AS \"deployment.environment\""
     ));
-    assert!(compile_to_clickhouse(q_nested)
-        .unwrap()
-        .contains("JSONExtract(`loza_events`.`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`"));
-    assert!(compile_to_postgres(q_nested).unwrap().contains(
-        "(\"loza_events\".\"raw\"::jsonb -> 'deployment' ->> 'environment') AS \"deployment.environment\""
+    let ch_nested = compile_to_clickhouse(q_nested).unwrap();
+    assert_eq!(ch_nested.matches("JSONExtractKeysAndValuesRaw(").count(), 1);
+    assert!(ch_nested.contains(
+        "JSONExtract(__lql_raw_scan.`__lql_raw_0`['deployment'], 'environment', 'Nullable(String)') AS `deployment.environment`"
+    ));
+    let pg_nested = compile_to_postgres(q_nested).unwrap();
+    assert_eq!(pg_nested.matches("::jsonb").count(), 1);
+    assert!(pg_nested.contains(
+        "(__lql_raw_scan.\"__lql_raw_0\" -> 'deployment' ->> 'environment') AS \"deployment.environment\""
     ));
 
     // 2. Numeric raw field
     let q_int = "from events | where delivery_attempts > 1 | project event_id";
-    assert!(compile_to_duckdb(q_int)
-        .unwrap()
-        .contains("CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END AS \"delivery_attempts\""));
-    assert!(compile_to_clickhouse(q_int).unwrap().contains(
-        "JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
+    let duck_int = compile_to_duckdb(q_int).unwrap();
+    assert_eq!(duck_int.matches("json_valid(").count(), 1);
+    assert!(duck_int.contains(
+        "TRY_CAST(json_extract_string(__lql_raw_scan.\"__lql_raw_0\", '$.delivery_attempts') AS BIGINT) AS \"delivery_attempts\""
     ));
-    assert!(compile_to_postgres(q_int)
-        .unwrap()
-        .contains("CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\""));
+    let ch_int = compile_to_clickhouse(q_int).unwrap();
+    assert_eq!(ch_int.matches("JSONExtractKeysAndValuesRaw(").count(), 1);
+    assert!(ch_int.contains(
+        "JSONExtract(__lql_raw_scan.`__lql_raw_0`['delivery_attempts'], 'Nullable(Int64)') AS `delivery_attempts`"
+    ));
+    let pg_int = compile_to_postgres(q_int).unwrap();
+    assert_eq!(pg_int.matches("::jsonb").count(), 1);
+    assert!(pg_int.contains(
+        "CASE WHEN jsonb_typeof(__lql_raw_scan.\"__lql_raw_0\" -> 'delivery_attempts') = 'number' AND (__lql_raw_scan.\"__lql_raw_0\" ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (__lql_raw_scan.\"__lql_raw_0\" ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\""
+    ));
 
     // 3. Boolean nested raw field
     let q_bool = "from events | where error.retriable = true | project event_id";
-    assert!(compile_to_duckdb(q_bool)
-        .unwrap()
-        .contains("CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.error.retriable') AS BOOLEAN) END AS \"error.retriable\""));
-    assert!(compile_to_clickhouse(q_bool).unwrap().contains(
-        "JSONExtract(`loza_events`.`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
+    let duck_bool = compile_to_duckdb(q_bool).unwrap();
+    assert_eq!(duck_bool.matches("json_valid(").count(), 1);
+    assert!(duck_bool.contains(
+        "TRY_CAST(json_extract_string(__lql_raw_scan.\"__lql_raw_0\", '$.error.retriable') AS BOOLEAN) AS \"error.retriable\""
     ));
-    assert!(compile_to_postgres(q_bool)
-        .unwrap()
-        .contains("CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\""));
+    let ch_bool = compile_to_clickhouse(q_bool).unwrap();
+    assert_eq!(ch_bool.matches("JSONExtractKeysAndValuesRaw(").count(), 1);
+    assert!(ch_bool.contains(
+        "JSONExtract(__lql_raw_scan.`__lql_raw_0`['error'], 'retriable', 'Nullable(Bool)') AS `error.retriable`"
+    ));
+    let pg_bool = compile_to_postgres(q_bool).unwrap();
+    assert_eq!(pg_bool.matches("::jsonb").count(), 1);
+    assert!(pg_bool.contains(
+        "CASE WHEN jsonb_typeof(__lql_raw_scan.\"__lql_raw_0\" -> 'error' -> 'retriable') = 'boolean' THEN (__lql_raw_scan.\"__lql_raw_0\" -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\""
+    ));
 
     // 4. Null check on ClickHouse uses Nullable(String) extraction + IS NULL
     let q_null = "from events | where environment = null | project event_id";
     let ch_null = compile_to_clickhouse(q_null).unwrap();
     assert!(
         ch_null.contains(
-            "JSONExtract(`loza_events`.`raw`, 'environment', 'Nullable(String)') AS `environment`"
+            "JSONExtract(__lql_raw_scan.`__lql_raw_0`['environment'], 'Nullable(String)') AS `environment`"
         ),
         "{ch_null}"
     );
@@ -2710,6 +2730,7 @@ fn iterative_drop_handles_twenty_thousand_deep_trees_on_two_mib_stack() {
                 columns: Vec::new(),
                 physical_columns: Vec::new(),
                 filtered: false,
+                raw_decrypt_function: None,
             };
             for _ in 0..25_000 {
                 relation = lql::RelationNode::Limit {

@@ -502,21 +502,21 @@ fn clickhouse_raw_expr(column: &str, segments: &[String], field_type: &FieldType
 }
 
 fn postgres_raw_expr(column: &str, segments: &[String], field_type: &FieldType) -> String {
-    let jsonb_path = segments
-        .iter()
-        .fold(format!("{column}::jsonb"), |acc, segment| {
-            format!("{acc} -> '{segment}'")
-        });
+    postgres_jsonb_expr(&format!("{column}::jsonb"), segments, field_type)
+}
+
+fn postgres_jsonb_expr(jsonb_col: &str, segments: &[String], field_type: &FieldType) -> String {
+    let jsonb_path = segments.iter().fold(jsonb_col.to_string(), |acc, segment| {
+        format!("{acc} -> '{segment}'")
+    });
     let text_path = match segments.split_last() {
         Some((last, init)) => {
-            let prefix = init
-                .iter()
-                .fold(format!("{column}::jsonb"), |acc, segment| {
-                    format!("{acc} -> '{segment}'")
-                });
+            let prefix = init.iter().fold(jsonb_col.to_string(), |acc, segment| {
+                format!("{acc} -> '{segment}'")
+            });
             format!("({prefix} ->> '{last}')")
         }
-        None => format!("({column}::jsonb ->> '')"),
+        None => format!("({jsonb_col} ->> '')"),
     };
     match field_type {
         FieldType::String | FieldType::Any => text_path,
@@ -544,6 +544,81 @@ fn postgres_raw_expr(column: &str, segments: &[String], field_type: &FieldType) 
         FieldType::Object => {
             format!("CASE WHEN jsonb_typeof({jsonb_path}) = 'object' THEN ({jsonb_path}) END")
         }
+    }
+}
+
+/// Extract a typed logical field from a hoisted, pre-parsed raw column alias
+/// produced by the base scan subquery:
+/// - DuckDB: `parsed_column` is a `JSON` value (already decrypted if configured,
+///   validated via `json_valid`, and cast to `JSON`; `NULL` for invalid/null raw).
+/// - PostgreSQL: `parsed_column` is a `jsonb` value (already cast once).
+/// - ClickHouse: `parsed_column` is a `Map(String, String)` of top-level keys to
+///   raw JSON values (parsed once via `JSONExtractKeysAndValuesRaw`).
+pub(crate) fn hoisted_raw_expr(
+    parsed_column: &str,
+    field: &str,
+    field_type: &FieldType,
+    target: crate::compiler::Target,
+) -> String {
+    use crate::compiler::Target;
+    let segments: Vec<String> = field
+        .split('.')
+        .map(|segment| escape_string_literal(segment, target))
+        .collect();
+    match target {
+        Target::DuckDB => duckdb_hoisted_raw_expr(parsed_column, &segments, field_type),
+        Target::ClickHouse => clickhouse_hoisted_raw_expr(parsed_column, &segments, field_type),
+        Target::PostgreSQL => postgres_jsonb_expr(parsed_column, &segments, field_type),
+    }
+}
+
+fn duckdb_hoisted_raw_expr(column: &str, segments: &[String], field_type: &FieldType) -> String {
+    let path = format!("$.{}", segments.join("."));
+    let text_expr = format!("json_extract_string({column}, '{path}')");
+    let json_expr = format!("json_extract({column}, '{path}')");
+    match field_type {
+        FieldType::String | FieldType::Any => text_expr,
+        FieldType::Integer => format!("TRY_CAST({text_expr} AS BIGINT)"),
+        FieldType::Float => format!("TRY_CAST({text_expr} AS DOUBLE)"),
+        FieldType::Decimal => format!("TRY_CAST({text_expr} AS DECIMAL(38, 9))"),
+        FieldType::Boolean => format!("TRY_CAST({text_expr} AS BOOLEAN)"),
+        FieldType::Timestamp => format!("TRY_CAST({text_expr} AS TIMESTAMPTZ)"),
+        FieldType::Duration => format!("TRY_CAST({text_expr} AS INTERVAL)"),
+        FieldType::Array => format!("TRY_CAST({json_expr} AS JSON[])"),
+        FieldType::Object => {
+            format!("CASE WHEN json_type({column}, '{path}') = 'OBJECT' THEN {json_expr} END")
+        }
+    }
+}
+
+fn clickhouse_hoisted_raw_expr(
+    map_column: &str,
+    segments: &[String],
+    field_type: &FieldType,
+) -> String {
+    let Some((first, rest)) = segments.split_first() else {
+        return clickhouse_raw_expr(map_column, segments, field_type);
+    };
+    let top_val = format!("{map_column}['{first}']");
+    if !rest.is_empty() {
+        return clickhouse_raw_expr(&top_val, rest, field_type);
+    }
+    match field_type {
+        FieldType::String => format!("JSONExtract({top_val}, 'Nullable(String)')"),
+        FieldType::Integer | FieldType::Duration => {
+            format!("JSONExtract({top_val}, 'Nullable(Int64)')")
+        }
+        FieldType::Float => format!("JSONExtract({top_val}, 'Nullable(Float64)')"),
+        FieldType::Decimal => format!("toDecimal128OrNull({top_val}, 9)"),
+        FieldType::Boolean => format!("JSONExtract({top_val}, 'Nullable(Bool)')"),
+        FieldType::Timestamp => format!(
+            "parseDateTime64BestEffortOrNull(JSONExtract({top_val}, 'Nullable(String)'), 3)"
+        ),
+        FieldType::Array => format!("if(JSONType({top_val}) = 'Array', {top_val}, NULL)"),
+        FieldType::Object => format!("if(JSONType({top_val}) = 'Object', {top_val}, NULL)"),
+        FieldType::Any => format!(
+            "multiIf({top_val} = '' OR JSONType({top_val}) = 'Null', NULL, JSONType({top_val}) = 'String', JSONExtractString({top_val}), {top_val})"
+        ),
     }
 }
 
@@ -1197,9 +1272,10 @@ mod revisioned_document_tests {
             compiled.sql
         );
         assert!(
-            compiled
-                .sql
-                .contains(r#""events"."timestamp" AS "timestamp""#),
+            compiled.sql.contains(r#""events"."timestamp""#)
+                && compiled
+                    .sql
+                    .contains(r#"__lql_raw_scan."timestamp" AS "timestamp""#),
             "compiled SQL should project timestamp column: {}",
             compiled.sql
         );

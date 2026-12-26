@@ -81,6 +81,21 @@ impl ValueType {
             FieldType::Any => Self::Dynamic,
         }
     }
+
+    pub(crate) fn to_field_type(&self) -> FieldType {
+        match self {
+            Self::String => FieldType::String,
+            Self::Int => FieldType::Integer,
+            Self::Float => FieldType::Float,
+            Self::Decimal => FieldType::Decimal,
+            Self::Bool => FieldType::Boolean,
+            Self::Timestamp => FieldType::Timestamp,
+            Self::Duration => FieldType::Duration,
+            Self::Array => FieldType::Array,
+            Self::Object => FieldType::Object,
+            Self::Dynamic | Self::Json | Self::Unknown => FieldType::Any,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +131,8 @@ pub enum RelationNode {
         physical_columns: Vec<PhysicalColumn>,
         #[serde(default)]
         filtered: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_decrypt_function: Option<String>,
     },
     Filter {
         input: Box<RelationNode>,
@@ -217,6 +234,7 @@ impl Drop for RelationNode {
                 columns: Vec::new(),
                 physical_columns: Vec::new(),
                 filtered: false,
+                raw_decrypt_function: None,
             }
         }
 
@@ -770,6 +788,7 @@ pub(crate) fn analyze_borrowed(
         columns: columns.clone(),
         physical_columns,
         filtered: restricted,
+        raw_decrypt_function: schema.raw_decrypt_function().map(str::to_string),
     };
     let mut derived_fields = HashSet::new();
     for (statement_index, statement) in pipeline.statements.iter().enumerate().skip(1) {

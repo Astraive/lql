@@ -971,3 +971,46 @@ fn cli_complete_rejects_oversized_stdin() {
     let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(body["ok"], false);
 }
+
+#[test]
+fn cli_compile_rejects_malformed_scope_with_lql200() {
+    for bad_scope in [
+        r#""acme""#,
+        r#"["acme"]"#,
+        r#"{}"#,
+        r#"{"env":"prod"}"#,
+        r#"{"collector":123}"#,
+        r#"{"collector":"   "}"#,
+        r#"{"collector":"acme","environment":"   "}"#,
+        r#"{"environment":""}"#,
+    ] {
+        let output = run(&[
+            "compile",
+            "--json",
+            "--scope",
+            bad_scope,
+            "from events | take 5",
+        ]);
+        assert!(
+            !output.status.success(),
+            "CLI should reject malformed scope {bad_scope}"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(
+            body["diagnostics"][0]["code"], "LQL200",
+            "scope={bad_scope} body={body}"
+        );
+    }
+
+    // Human-readable mode also prints LQL200 to stderr and exits non-zero.
+    let text_output = run(&[
+        "compile",
+        "--scope",
+        r#"{"env":"prod"}"#,
+        "from events | take 5",
+    ]);
+    assert!(!text_output.status.success());
+    let stderr = String::from_utf8_lossy(&text_output.stderr);
+    assert!(stderr.contains("LQL200"), "stderr: {stderr}");
+}

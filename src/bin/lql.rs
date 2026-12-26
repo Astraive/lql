@@ -212,14 +212,28 @@ mod cli {
         input
     }
 
+    enum OfflineArgError {
+        Message(String),
+        Diagnostics(lql::DiagnosticBundle),
+    }
+
+    impl From<String> for OfflineArgError {
+        fn from(message: String) -> Self {
+            Self::Message(message)
+        }
+    }
+
     fn run_offline(command: &str, command_args: &[String], json_output: bool) {
         let default_target = if command == "compile-ch" {
             lql::Target::ClickHouse
         } else {
             lql::Target::DuckDB
         };
-        let (options, query_args) = parse_offline_args(command_args, default_target)
-            .unwrap_or_else(|error| emit_message_error(json_output, &error));
+        let (options, query_args) = match parse_offline_args(command_args, default_target) {
+            Ok(parsed) => parsed,
+            Err(OfflineArgError::Message(error)) => emit_message_error(json_output, &error),
+            Err(OfflineArgError::Diagnostics(bundle)) => emit_diagnostics(json_output, &bundle, ""),
+        };
         let mut input = if query_args.is_empty() {
             read_bounded_stdin(io::stdin(), max_cli_input_bytes())
                 .unwrap_or_else(|err| emit_message_error(json_output, &err))
@@ -251,7 +265,7 @@ mod cli {
     fn parse_offline_args(
         args: &[String],
         default_target: lql::Target,
-    ) -> Result<(lql::CompileOptions, Vec<String>), String> {
+    ) -> Result<(lql::CompileOptions, Vec<String>), OfflineArgError> {
         let mut options = lql::CompileOptions::new(default_target);
         let mut params_map = serde_json::Map::new();
         let mut query_args = Vec::new();
@@ -315,11 +329,13 @@ mod cli {
                     let raw = args
                         .get(index + 1)
                         .ok_or_else(|| "--scope requires a JSON object or file path".to_string())?;
-                    options.scope = load_json_arg("--scope", raw)?;
+                    let value = load_json_arg("--scope", raw)?;
+                    lql::validate_scope(&value).map_err(OfflineArgError::Diagnostics)?;
+                    options.scope = value;
                     index += 2;
                 }
                 flag if flag.starts_with('-') => {
-                    return Err(format!("unknown option: {flag}"));
+                    return Err(OfflineArgError::Message(format!("unknown option: {flag}")));
                 }
                 _ => {
                     query_args.push(args[index].clone());

@@ -293,6 +293,8 @@ impl CompileOptions {
             .language_version
             .filter(|version| !version.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_LANGUAGE_VERSION.to_string());
+        validate_parameters_object(&raw.parameters)?;
+        validate_scope(&raw.scope)?;
         Ok(Self {
             target,
             schema,
@@ -706,13 +708,133 @@ pub fn render_query_with_compile_options_and_limits(
     }
 }
 
+/// Validated tenant scope predicates extracted from a JSON `scope` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedScope {
+    pub collector: Option<String>,
+    pub environment: Option<String>,
+}
+
+/// Validate a JSON `scope` payload and extract its predicates.
+///
+/// - `Value::Null` is treated as unscoped (`Ok(None)`).
+/// - Any non-object value, unknown key (other than `collector` or `environment`),
+///   non-string/non-null field value, whitespace-only `collector` or `environment`,
+///   or non-null object yielding zero predicates fails closed with `LQL200`.
+/// - `{"collector": "acme", "environment": ""}` preserves backward compatibility
+///   by omitting the exact empty-string `environment` when `collector` is present.
+/// - `{"collector": ""}` preserves backward compatibility with Loza's zero-value
+///   `LQLScope{}` struct while remaining fail-closed by emitting `collector = ''`.
+pub(crate) fn parse_validated_scope(
+    scope: &serde_json::Value,
+) -> Result<Option<ValidatedScope>, DiagnosticBundle> {
+    if scope.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = scope.as_object() else {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL200",
+            "invalid scope: expected a JSON object or null",
+            None,
+        )));
+    };
+    let mut collector = None;
+    let mut environment = None;
+    for (key, value) in obj {
+        match key.as_str() {
+            "collector" => match value {
+                serde_json::Value::Null => {}
+                serde_json::Value::String(s) => {
+                    if !s.is_empty() && s.trim().is_empty() {
+                        return Err(DiagnosticBundle::one(Diagnostic::error(
+                            "LQL200",
+                            "invalid scope: 'collector' must not be whitespace-only",
+                            None,
+                        )));
+                    }
+                    collector = Some(s.clone());
+                }
+                _ => {
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL200",
+                        "invalid scope: 'collector' must be a string or null",
+                        None,
+                    )));
+                }
+            },
+            "environment" => match value {
+                serde_json::Value::Null => {}
+                serde_json::Value::String(s) => {
+                    if s.is_empty() {
+                        // Preserve backward compatibility for {"collector": "...", "environment": ""}.
+                        // If collector is also absent, the zero-predicate check below rejects it.
+                    } else if s.trim().is_empty() {
+                        return Err(DiagnosticBundle::one(Diagnostic::error(
+                            "LQL200",
+                            "invalid scope: 'environment' must not be whitespace-only",
+                            None,
+                        )));
+                    } else {
+                        environment = Some(s.clone());
+                    }
+                }
+                _ => {
+                    return Err(DiagnosticBundle::one(Diagnostic::error(
+                        "LQL200",
+                        "invalid scope: 'environment' must be a string or null",
+                        None,
+                    )));
+                }
+            },
+            other => {
+                return Err(DiagnosticBundle::one(Diagnostic::error(
+                    "LQL200",
+                    format!("invalid scope: unknown key '{other}'"),
+                    None,
+                )));
+            }
+        }
+    }
+    if collector.is_none() && environment.is_none() {
+        return Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL200",
+            "invalid scope: scope object must specify at least one non-empty 'collector' or 'environment' filter",
+            None,
+        )));
+    }
+    Ok(Some(ValidatedScope {
+        collector,
+        environment,
+    }))
+}
+
+/// Validate a JSON `scope` payload, failing closed with `LQL200` on malformed input.
+pub fn validate_scope(scope: &serde_json::Value) -> Result<(), DiagnosticBundle> {
+    parse_validated_scope(scope).map(|_| ())
+}
+
+/// Validate that a JSON `parameters` payload is either `null` or a JSON object,
+/// failing closed with `LQL200` on arrays, strings, numbers, or booleans.
+pub fn validate_parameters_object(
+    parameters: &serde_json::Value,
+) -> Result<Option<&serde_json::Map<String, serde_json::Value>>, DiagnosticBundle> {
+    match parameters {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Object(map) => Ok(Some(map)),
+        _ => Err(DiagnosticBundle::one(Diagnostic::error(
+            "LQL200",
+            "invalid parameters: expected a JSON object or null",
+            None,
+        ))),
+    }
+}
+
 pub(crate) fn check_provided_parameter_keys(
     parameters: &serde_json::Value,
     policy: &QueryPolicy,
     limits: &CompileLimits,
 ) -> Result<(), DiagnosticBundle> {
-    let provided_keys = parameters
-        .as_object()
+    let provided_keys = validate_parameters_object(parameters)?
         .map(|values| values.len())
         .unwrap_or(0);
     if let Some(max_parameters) = policy.max_parameters {
@@ -733,6 +855,30 @@ pub(crate) fn check_provided_parameter_keys(
             ),
             Some(Span::empty(0)),
         )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_unknown_parameter_keys(
+    parameters: &serde_json::Value,
+    used: &HashSet<String>,
+    input: &str,
+    token_spans: &[Span],
+) -> Result<(), DiagnosticBundle> {
+    if let Some(values) = validate_parameters_object(parameters)? {
+        if let Some(unknown) = values.keys().find(|name| !used.contains(*name)) {
+            let unknown_parameter = format!("${unknown}");
+            let span = token_spans
+                .iter()
+                .copied()
+                .find(|span| input.get(span.start..span.end) == Some(unknown_parameter.as_str()))
+                .unwrap_or_else(|| Span::empty(0));
+            return Err(DiagnosticBundle::one(Diagnostic::error(
+                "LQL104",
+                format!("unknown parameter '${unknown}'"),
+                Some(span),
+            )));
+        }
     }
     Ok(())
 }
@@ -787,19 +933,19 @@ fn apply_scope_filter(
     pipeline: &mut Pipeline,
     scope: &serde_json::Value,
 ) -> Result<Option<usize>, DiagnosticBundle> {
-    let Some(scope) = scope.as_object() else {
+    let Some(validated) = parse_validated_scope(scope)? else {
         return Ok(None);
     };
     let mut predicates = Vec::new();
-    for (field, key) in [("collector", "collector"), ("environment", "environment")] {
-        if let Some(value) = scope.get(key).and_then(serde_json::Value::as_str) {
-            if field == "environment" && value.trim().is_empty() {
-                continue;
-            }
+    for (field, value) in [
+        ("collector", validated.collector),
+        ("environment", validated.environment),
+    ] {
+        if let Some(value) = value {
             predicates.push(Expr::BinaryOp {
                 left: Box::new(Expr::Column(field.to_string())),
                 op: ast::BinOp::Eq,
-                right: Box::new(Expr::Literal(Literal::String(value.to_string()))),
+                right: Box::new(Expr::Literal(Literal::String(value))),
             });
         }
     }
@@ -870,21 +1016,7 @@ fn bind_pipeline(
         collect_statement_parameters(statement, &mut used, &mut total_references, budget)?;
     }
     check_parameter_reference_count(total_references, limits)?;
-    if let Some(values) = parameters.as_object() {
-        if let Some(unknown) = values.keys().find(|name| !used.contains(*name)) {
-            let unknown_parameter = format!("${unknown}");
-            let span = token_spans
-                .iter()
-                .copied()
-                .find(|span| input.get(span.start..span.end) == Some(unknown_parameter.as_str()))
-                .unwrap_or_else(|| Span::empty(0));
-            return Err(DiagnosticBundle::one(Diagnostic::error(
-                "LQL104",
-                format!("unknown parameter '${unknown}'"),
-                Some(span),
-            )));
-        }
-    }
+    check_unknown_parameter_keys(parameters, &used, input, token_spans)?;
     for statement in &mut pipeline.statements {
         match statement {
             Statement::Where(expr) => bind_expr(expr, parameters, &mut span_cursor, budget)?,

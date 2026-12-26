@@ -131,6 +131,32 @@ fn parse_compile_request(
         Ok(policy) => policy,
         Err(error) => return Err(Box::new(failure(id, "invalid_policy", &error, None))),
     };
+    if let Err(bundle) = crate::validate_parameters_object(&params.parameters) {
+        let message = bundle
+            .diagnostics
+            .first()
+            .map(|diagnostic| diagnostic.message.clone())
+            .unwrap_or_else(|| "invalid parameters".to_string());
+        return Err(Box::new(failure(
+            id,
+            "invalid_params",
+            &message,
+            Some(bundle),
+        )));
+    }
+    if let Err(bundle) = crate::validate_scope(&params.scope) {
+        let message = bundle
+            .diagnostics
+            .first()
+            .map(|diagnostic| diagnostic.message.clone())
+            .unwrap_or_else(|| "invalid scope".to_string());
+        return Err(Box::new(failure(
+            id,
+            "invalid_params",
+            &message,
+            Some(bundle),
+        )));
+    }
     let schema = if params.schema.is_null() {
         SchemaSource::Default
     } else {
@@ -460,6 +486,14 @@ fn explain_rpc(id: Value, params: Value) -> RpcResponse {
         Ok(policy) => policy,
         Err(error) => return failure(id, "invalid_policy", &error, None),
     };
+    if let Err(bundle) = crate::validate_parameters_object(&params.parameters) {
+        let message = bundle
+            .diagnostics
+            .first()
+            .map(|diagnostic| diagnostic.message.clone())
+            .unwrap_or_else(|| "invalid parameters".to_string());
+        return failure(id, "invalid_params", &message, Some(bundle));
+    }
     let effective_limits = CompileLimits::default().with_policy(&policy);
     let (parsed, mut budget) = match crate::parse_with_node_spans_and_budget(
         &params.query,
@@ -1509,5 +1543,81 @@ mod tests {
         );
         assert!(ok["error"].is_null(), "explain should succeed: {ok}");
         assert_eq!(ok["result"]["plan"]["stages"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn stdio_rejects_malformed_scopes_and_non_object_parameters_with_lql200() {
+        let malformed_scopes = [
+            json!("acme"),
+            json!(["acme"]),
+            json!(123),
+            json!(true),
+            json!({"tenant": "acme"}),
+            json!({"collector": 123}),
+            json!({"collector": "  "}),
+            json!({"collector": "acme", "environment": "  "}),
+            json!({}),
+            json!({"environment": ""}),
+        ];
+        for (idx, scope) in malformed_scopes.iter().enumerate() {
+            for method in ["compile", "check"] {
+                let res = rpc_call(
+                    100 + idx as u32,
+                    method,
+                    json!({
+                        "query": "from events | take 5",
+                        "target": "duckdb",
+                        "scope": scope
+                    }),
+                );
+                assert_eq!(
+                    res["error"]["code"], "invalid_params",
+                    "method={method} scope={scope}: {res}"
+                );
+                assert_eq!(
+                    res["error"]["diagnostics"][0]["code"], "LQL200",
+                    "method={method} scope={scope}: {res}"
+                );
+            }
+        }
+
+        let non_object_params = [json!(["a"]), json!("a"), json!(42), json!(true)];
+        for (idx, params) in non_object_params.iter().enumerate() {
+            for method in ["compile", "check", "explain"] {
+                let res = rpc_call(
+                    200 + idx as u32,
+                    method,
+                    json!({
+                        "query": "from events | take 5",
+                        "target": "duckdb",
+                        "policy": {"max_parameters": 1},
+                        "parameters": params
+                    }),
+                );
+                assert_eq!(
+                    res["error"]["code"], "invalid_params",
+                    "method={method} params={params}: {res}"
+                );
+                assert_eq!(
+                    res["error"]["diagnostics"][0]["code"], "LQL200",
+                    "method={method} params={params}: {res}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stdio_explain_rejects_unknown_parameter_keys_with_lql104() {
+        let res = rpc_call(
+            250,
+            "explain",
+            json!({
+                "query": "from events | take 1",
+                "target": "duckdb",
+                "parameters": {"unused": {"type": "string", "value": "x"}}
+            }),
+        );
+        assert_eq!(res["error"]["code"], "explain_failed", "response: {res}");
+        assert_eq!(res["error"]["diagnostics"][0]["code"], "LQL104");
     }
 }

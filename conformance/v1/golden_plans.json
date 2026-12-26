@@ -5441,7 +5441,7 @@
       "clickhouse": {
         "status": "compiled",
         "target": "clickhouse",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service`, q.`custom_tag` AS `custom_tag` FROM (SELECT * FROM (SELECT q.*, {p0:String} AS `custom_tag` FROM (SELECT * FROM (SELECT if(JSONType(`loza_events`.`raw`, 'attrs') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'attrs'), NULL) AS `attrs`, if(JSONType(`loza_events`.`raw`, 'checkpoints') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'checkpoints'), NULL) AS `checkpoints`, if(JSONType(`loza_events`.`raw`, 'collector') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'collector'), NULL) AS `collector`, JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`, if(JSONType(`loza_events`.`raw`, 'deployment') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'deployment'), NULL) AS `deployment`, JSONExtract(`loza_events`.`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`, `loza_events`.`region` AS `deployment.region`, `loza_events`.`duration_ms` AS `duration_ms`, JSONExtract(`loza_events`.`raw`, 'environment', 'Nullable(String)') AS `environment`, if(JSONType(`loza_events`.`raw`, 'error') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'error'), NULL) AS `error`, JSONExtract(`loza_events`.`raw`, 'error', 'cause', 'Nullable(String)') AS `error.cause`, JSONExtract(`loza_events`.`raw`, 'error', 'code', 'Nullable(String)') AS `error.code`, JSONExtract(`loza_events`.`raw`, 'error', 'message', 'Nullable(String)') AS `error.message`, JSONExtract(`loza_events`.`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`, JSONExtract(`loza_events`.`raw`, 'error', 'stack', 'Nullable(String)') AS `error.stack`, JSONExtract(`loza_events`.`raw`, 'error', 'type', 'Nullable(String)') AS `error.type`, if(JSONType(`loza_events`.`raw`, 'errors') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'errors'), NULL) AS `errors`, `loza_events`.`event_name` AS `event`, `loza_events`.`event_id` AS `event_id`, JSONExtract(`loza_events`.`raw`, 'event_state', 'Nullable(String)') AS `event_state`, JSONExtract(`loza_events`.`raw`, 'event_version', 'Nullable(String)') AS `event_version`, parseDateTime64BestEffortOrNull(JSONExtract(`loza_events`.`raw`, 'finished_at', 'Nullable(String)'), 3) AS `finished_at`, if(JSONType(`loza_events`.`raw`, 'groups') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'groups'), NULL) AS `groups`, if(JSONType(`loza_events`.`raw`, 'http') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'http'), NULL) AS `http`, JSONExtract(`loza_events`.`raw`, 'http', 'client_ip', 'Nullable(String)') AS `http.client_ip`, `loza_events`.`host` AS `http.host`, JSONExtract(`loza_events`.`raw`, 'http', 'method', 'Nullable(String)') AS `http.method`, JSONExtract(`loza_events`.`raw`, 'http', 'path', 'Nullable(String)') AS `http.path`, JSONExtract(`loza_events`.`raw`, 'http', 'route', 'Nullable(String)') AS `http.route`, `loza_events`.`http_status` AS `http.status_code`, JSONExtract(`loza_events`.`raw`, 'http', 'url', 'Nullable(String)') AS `http.url`, JSONExtract(`loza_events`.`raw`, 'http', 'user_agent', 'Nullable(String)') AS `http.user_agent`, `loza_events`.`incident_id` AS `incident_id`, JSONExtract(`loza_events`.`raw`, 'kind', 'Nullable(String)') AS `kind`, `loza_events`.`level` AS `level`, if(JSONType(`loza_events`.`raw`, 'links') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'links'), NULL) AS `links`, JSONExtract(`loza_events`.`raw`, 'message', 'Nullable(String)') AS `message`, `loza_events`.`http_method` AS `method`, if(JSONType(`loza_events`.`raw`, 'organization') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'organization'), NULL) AS `organization`, JSONExtract(`loza_events`.`raw`, 'organization', 'id', 'Nullable(String)') AS `organization.id`, `loza_events`.`outcome` AS `outcome`, JSONExtract(`loza_events`.`raw`, 'parent_span_id', 'Nullable(String)') AS `parent_span_id`, JSONExtract(`loza_events`.`raw`, 'partial', 'Nullable(Bool)') AS `partial`, JSONExtract(`loza_events`.`raw`, 'partial_reason', 'Nullable(String)') AS `partial_reason`, `loza_events`.`http_path` AS `path`, if(JSONType(`loza_events`.`raw`, 'pii') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'pii'), NULL) AS `pii`, JSONExtract(`loza_events`.`raw`, 'pii', 'classification', 'Nullable(String)') AS `pii.classification`, JSONExtract(`loza_events`.`raw`, 'pii', 'redacted', 'Nullable(Bool)') AS `pii.redacted`, JSONExtract(`loza_events`.`raw`, 'pii', 'redaction_policy', 'Nullable(String)') AS `pii.redaction_policy`, if(JSONType(`loza_events`.`raw`, 'processes') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'processes'), NULL) AS `processes`, if(JSONType(`loza_events`.`raw`, 'redaction') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'redaction'), NULL) AS `redaction`, JSONExtract(`loza_events`.`raw`, 'release', 'Nullable(String)') AS `release`, `loza_events`.`request_id` AS `request_id`, if(JSONType(`loza_events`.`raw`, 'resource') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'resource'), NULL) AS `resource`, JSONExtract(`loza_events`.`raw`, 'route', 'Nullable(String)') AS `route`, if(JSONType(`loza_events`.`raw`, 'sampling') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'sampling'), NULL) AS `sampling`, JSONExtract(`loza_events`.`raw`, 'schema_version', 'Nullable(String)') AS `schema_version`, if(JSONType(`loza_events`.`raw`, 'sdk') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'sdk'), NULL) AS `sdk`, JSONExtract(`loza_events`.`raw`, 'sdk', 'language', 'Nullable(String)') AS `sdk.language`, JSONExtract(`loza_events`.`raw`, 'sdk', 'name', 'Nullable(String)') AS `sdk.name`, JSONExtract(`loza_events`.`raw`, 'sdk', 'version', 'Nullable(String)') AS `sdk.version`, `loza_events`.`service` AS `service`, JSONExtract(`loza_events`.`raw`, 'service', 'name', 'Nullable(String)') AS `service.name`, JSONExtract(`loza_events`.`raw`, 'service', 'version', 'Nullable(String)') AS `service.version`, if(JSONType(`loza_events`.`raw`, 'source') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'source'), NULL) AS `source`, JSONExtract(`loza_events`.`raw`, 'source', 'instance_id', 'Nullable(String)') AS `source.instance_id`, multiIf(NOT JSONHas(`loza_events`.`raw`, 'source', 'sdk') OR JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'Null', NULL, JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'String', JSONExtractString(`loza_events`.`raw`, 'source', 'sdk'), JSONExtractRaw(`loza_events`.`raw`, 'source', 'sdk')) AS `source.sdk`, JSONExtract(`loza_events`.`raw`, 'source', 'sdk', 'name', 'Nullable(String)') AS `source.sdk.name`, JSONExtract(`loza_events`.`raw`, 'source', 'sdk', 'version', 'Nullable(String)') AS `source.sdk.version`, `loza_events`.`span_id` AS `span_id`, parseDateTime64BestEffortOrNull(JSONExtract(`loza_events`.`raw`, 'started_at', 'Nullable(String)'), 3) AS `started_at`, `loza_events`.`status_code` AS `status_code`, if(JSONType(`loza_events`.`raw`, 'tenant') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'tenant'), NULL) AS `tenant`, JSONExtract(`loza_events`.`raw`, 'tenant', 'id', 'Nullable(String)') AS `tenant.id`, if(JSONType(`loza_events`.`raw`, 'timers') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'timers'), NULL) AS `timers`, `loza_events`.`timestamp` AS `timestamp`, JSONExtract(`loza_events`.`raw`, 'trace_flags', 'Nullable(String)') AS `trace_flags`, `loza_events`.`trace_id` AS `trace_id`, if(JSONType(`loza_events`.`raw`, 'user') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'user'), NULL) AS `user`, JSONExtract(`loza_events`.`raw`, 'user', 'email', 'Nullable(String)') AS `user.email`, JSONExtract(`loza_events`.`raw`, 'user', 'id', 'Nullable(String)') AS `user.id`, JSONExtract(`loza_events`.`raw`, 'user', 'plan', 'Nullable(String)') AS `user.plan`, JSONExtract(`loza_events`.`raw`, 'version', 'Nullable(String)') AS `version`, if(JSONType(`loza_events`.`raw`, 'workspace') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'workspace'), NULL) AS `workspace`, JSONExtract(`loza_events`.`raw`, 'workspace', 'id', 'Nullable(String)') AS `workspace.id` FROM `loza_events`) AS q) AS q) AS q WHERE (q.`custom_tag` = {p1:String})) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p2:Int64}",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`service` AS `service`, q.`custom_tag` AS `custom_tag` FROM (SELECT * FROM (SELECT q.*, {p0:String} AS `custom_tag` FROM (SELECT * FROM (SELECT if(JSONType(`loza_events`.`raw`, 'attrs') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'attrs'), NULL) AS `attrs`, if(JSONType(`loza_events`.`raw`, 'checkpoints') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'checkpoints'), NULL) AS `checkpoints`, if(JSONType(`loza_events`.`raw`, 'collector') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'collector'), NULL) AS `collector`, if(JSONType(`loza_events`.`raw`, 'delivery_attempts') = 'Int64', JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)'), NULL) AS `delivery_attempts`, if(JSONType(`loza_events`.`raw`, 'deployment') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'deployment'), NULL) AS `deployment`, JSONExtract(`loza_events`.`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`, `loza_events`.`region` AS `deployment.region`, `loza_events`.`duration_ms` AS `duration_ms`, JSONExtract(`loza_events`.`raw`, 'environment', 'Nullable(String)') AS `environment`, if(JSONType(`loza_events`.`raw`, 'error') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'error'), NULL) AS `error`, JSONExtract(`loza_events`.`raw`, 'error', 'cause', 'Nullable(String)') AS `error.cause`, JSONExtract(`loza_events`.`raw`, 'error', 'code', 'Nullable(String)') AS `error.code`, JSONExtract(`loza_events`.`raw`, 'error', 'message', 'Nullable(String)') AS `error.message`, if(JSONType(`loza_events`.`raw`, 'error', 'retriable') = 'Bool', JSONExtract(`loza_events`.`raw`, 'error', 'retriable', 'Nullable(Bool)'), NULL) AS `error.retriable`, JSONExtract(`loza_events`.`raw`, 'error', 'stack', 'Nullable(String)') AS `error.stack`, JSONExtract(`loza_events`.`raw`, 'error', 'type', 'Nullable(String)') AS `error.type`, if(JSONType(`loza_events`.`raw`, 'errors') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'errors'), NULL) AS `errors`, `loza_events`.`event_name` AS `event`, `loza_events`.`event_id` AS `event_id`, JSONExtract(`loza_events`.`raw`, 'event_state', 'Nullable(String)') AS `event_state`, JSONExtract(`loza_events`.`raw`, 'event_version', 'Nullable(String)') AS `event_version`, if(JSONType(`loza_events`.`raw`, 'finished_at') = 'String', parseDateTime64BestEffortOrNull(JSONExtractString(`loza_events`.`raw`, 'finished_at'), 3), NULL) AS `finished_at`, if(JSONType(`loza_events`.`raw`, 'groups') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'groups'), NULL) AS `groups`, if(JSONType(`loza_events`.`raw`, 'http') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'http'), NULL) AS `http`, JSONExtract(`loza_events`.`raw`, 'http', 'client_ip', 'Nullable(String)') AS `http.client_ip`, `loza_events`.`host` AS `http.host`, JSONExtract(`loza_events`.`raw`, 'http', 'method', 'Nullable(String)') AS `http.method`, JSONExtract(`loza_events`.`raw`, 'http', 'path', 'Nullable(String)') AS `http.path`, JSONExtract(`loza_events`.`raw`, 'http', 'route', 'Nullable(String)') AS `http.route`, `loza_events`.`http_status` AS `http.status_code`, JSONExtract(`loza_events`.`raw`, 'http', 'url', 'Nullable(String)') AS `http.url`, JSONExtract(`loza_events`.`raw`, 'http', 'user_agent', 'Nullable(String)') AS `http.user_agent`, `loza_events`.`incident_id` AS `incident_id`, JSONExtract(`loza_events`.`raw`, 'kind', 'Nullable(String)') AS `kind`, `loza_events`.`level` AS `level`, if(JSONType(`loza_events`.`raw`, 'links') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'links'), NULL) AS `links`, JSONExtract(`loza_events`.`raw`, 'message', 'Nullable(String)') AS `message`, `loza_events`.`http_method` AS `method`, if(JSONType(`loza_events`.`raw`, 'organization') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'organization'), NULL) AS `organization`, JSONExtract(`loza_events`.`raw`, 'organization', 'id', 'Nullable(String)') AS `organization.id`, `loza_events`.`outcome` AS `outcome`, JSONExtract(`loza_events`.`raw`, 'parent_span_id', 'Nullable(String)') AS `parent_span_id`, if(JSONType(`loza_events`.`raw`, 'partial') = 'Bool', JSONExtract(`loza_events`.`raw`, 'partial', 'Nullable(Bool)'), NULL) AS `partial`, JSONExtract(`loza_events`.`raw`, 'partial_reason', 'Nullable(String)') AS `partial_reason`, `loza_events`.`http_path` AS `path`, if(JSONType(`loza_events`.`raw`, 'pii') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'pii'), NULL) AS `pii`, JSONExtract(`loza_events`.`raw`, 'pii', 'classification', 'Nullable(String)') AS `pii.classification`, if(JSONType(`loza_events`.`raw`, 'pii', 'redacted') = 'Bool', JSONExtract(`loza_events`.`raw`, 'pii', 'redacted', 'Nullable(Bool)'), NULL) AS `pii.redacted`, JSONExtract(`loza_events`.`raw`, 'pii', 'redaction_policy', 'Nullable(String)') AS `pii.redaction_policy`, if(JSONType(`loza_events`.`raw`, 'processes') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'processes'), NULL) AS `processes`, if(JSONType(`loza_events`.`raw`, 'redaction') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'redaction'), NULL) AS `redaction`, JSONExtract(`loza_events`.`raw`, 'release', 'Nullable(String)') AS `release`, `loza_events`.`request_id` AS `request_id`, if(JSONType(`loza_events`.`raw`, 'resource') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'resource'), NULL) AS `resource`, JSONExtract(`loza_events`.`raw`, 'route', 'Nullable(String)') AS `route`, if(JSONType(`loza_events`.`raw`, 'sampling') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'sampling'), NULL) AS `sampling`, JSONExtract(`loza_events`.`raw`, 'schema_version', 'Nullable(String)') AS `schema_version`, if(JSONType(`loza_events`.`raw`, 'sdk') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'sdk'), NULL) AS `sdk`, JSONExtract(`loza_events`.`raw`, 'sdk', 'language', 'Nullable(String)') AS `sdk.language`, JSONExtract(`loza_events`.`raw`, 'sdk', 'name', 'Nullable(String)') AS `sdk.name`, JSONExtract(`loza_events`.`raw`, 'sdk', 'version', 'Nullable(String)') AS `sdk.version`, `loza_events`.`service` AS `service`, JSONExtract(`loza_events`.`raw`, 'service', 'name', 'Nullable(String)') AS `service.name`, JSONExtract(`loza_events`.`raw`, 'service', 'version', 'Nullable(String)') AS `service.version`, if(JSONType(`loza_events`.`raw`, 'source') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'source'), NULL) AS `source`, JSONExtract(`loza_events`.`raw`, 'source', 'instance_id', 'Nullable(String)') AS `source.instance_id`, multiIf(NOT JSONHas(`loza_events`.`raw`, 'source', 'sdk') OR JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'Null', NULL, JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'String', JSONExtractString(`loza_events`.`raw`, 'source', 'sdk'), JSONExtractRaw(`loza_events`.`raw`, 'source', 'sdk')) AS `source.sdk`, JSONExtract(`loza_events`.`raw`, 'source', 'sdk', 'name', 'Nullable(String)') AS `source.sdk.name`, JSONExtract(`loza_events`.`raw`, 'source', 'sdk', 'version', 'Nullable(String)') AS `source.sdk.version`, `loza_events`.`span_id` AS `span_id`, if(JSONType(`loza_events`.`raw`, 'started_at') = 'String', parseDateTime64BestEffortOrNull(JSONExtractString(`loza_events`.`raw`, 'started_at'), 3), NULL) AS `started_at`, `loza_events`.`status_code` AS `status_code`, if(JSONType(`loza_events`.`raw`, 'tenant') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'tenant'), NULL) AS `tenant`, JSONExtract(`loza_events`.`raw`, 'tenant', 'id', 'Nullable(String)') AS `tenant.id`, if(JSONType(`loza_events`.`raw`, 'timers') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'timers'), NULL) AS `timers`, `loza_events`.`timestamp` AS `timestamp`, JSONExtract(`loza_events`.`raw`, 'trace_flags', 'Nullable(String)') AS `trace_flags`, `loza_events`.`trace_id` AS `trace_id`, if(JSONType(`loza_events`.`raw`, 'user') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'user'), NULL) AS `user`, JSONExtract(`loza_events`.`raw`, 'user', 'email', 'Nullable(String)') AS `user.email`, JSONExtract(`loza_events`.`raw`, 'user', 'id', 'Nullable(String)') AS `user.id`, JSONExtract(`loza_events`.`raw`, 'user', 'plan', 'Nullable(String)') AS `user.plan`, JSONExtract(`loza_events`.`raw`, 'version', 'Nullable(String)') AS `version`, if(JSONType(`loza_events`.`raw`, 'workspace') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'workspace'), NULL) AS `workspace`, JSONExtract(`loza_events`.`raw`, 'workspace', 'id', 'Nullable(String)') AS `workspace.id` FROM `loza_events`) AS q) AS q) AS q WHERE (q.`custom_tag` = {p1:String})) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST) AS q LIMIT {p2:Int64}",
         "parameters": [
           {
             "logical_type": "string",
@@ -5481,7 +5481,7 @@
       "duckdb": {
         "status": "compiled",
         "target": "duckdb",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"custom_tag\" AS \"custom_tag\" FROM (SELECT * FROM (SELECT q.*, ? AS \"custom_tag\" FROM (SELECT * FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.attrs')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.attrs') END END AS \"attrs\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.checkpoints') AS JSON[]) END AS \"checkpoints\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.collector')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.collector') END END AS \"collector\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END AS \"delivery_attempts\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.deployment')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.deployment') END END AS \"deployment\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.deployment.environment') END AS \"deployment.environment\", \"events\".\"region\" AS \"deployment.region\", \"events\".\"duration_ms\" AS \"duration_ms\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.environment') END AS \"environment\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.error')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.error') END END AS \"error\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.cause') END AS \"error.cause\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.code') END AS \"error.code\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.message') END AS \"error.message\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.error.retriable') AS BOOLEAN) END AS \"error.retriable\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.stack') END AS \"error.stack\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.type') END AS \"error.type\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.errors') AS JSON[]) END AS \"errors\", \"events\".\"event_name\" AS \"event\", \"events\".\"event_id\" AS \"event_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.event_state') END AS \"event_state\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.event_version') END AS \"event_version\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.finished_at') AS TIMESTAMPTZ) END AS \"finished_at\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.groups') AS JSON[]) END AS \"groups\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.http')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.http') END END AS \"http\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.client_ip') END AS \"http.client_ip\", \"events\".\"host\" AS \"http.host\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.method') END AS \"http.method\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.path') END AS \"http.path\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.route') END AS \"http.route\", \"events\".\"http_status\" AS \"http.status_code\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.url') END AS \"http.url\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.user_agent') END AS \"http.user_agent\", \"events\".\"incident_id\" AS \"incident_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.kind') END AS \"kind\", \"events\".\"level\" AS \"level\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.links') AS JSON[]) END AS \"links\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\", \"events\".\"http_method\" AS \"method\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.organization')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.organization') END END AS \"organization\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.organization.id') END AS \"organization.id\", \"events\".\"outcome\" AS \"outcome\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.parent_span_id') END AS \"parent_span_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.partial') AS BOOLEAN) END AS \"partial\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.partial_reason') END AS \"partial_reason\", \"events\".\"http_path\" AS \"path\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.pii')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.pii') END END AS \"pii\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.pii.classification') END AS \"pii.classification\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.pii.redacted') AS BOOLEAN) END AS \"pii.redacted\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.pii.redaction_policy') END AS \"pii.redaction_policy\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.processes') AS JSON[]) END AS \"processes\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.redaction')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.redaction') END END AS \"redaction\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.release') END AS \"release\", \"events\".\"request_id\" AS \"request_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.resource')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.resource') END END AS \"resource\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.route') END AS \"route\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.sampling')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.sampling') END END AS \"sampling\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.schema_version') END AS \"schema_version\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.sdk')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.sdk') END END AS \"sdk\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.sdk.language') END AS \"sdk.language\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.sdk.name') END AS \"sdk.name\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.sdk.version') END AS \"sdk.version\", \"events\".\"service\" AS \"service\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.service.name') END AS \"service.name\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.service.version') END AS \"service.version\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.source')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.source') END END AS \"source\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.instance_id') END AS \"source.instance_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.sdk') END AS \"source.sdk\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.sdk.name') END AS \"source.sdk.name\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.sdk.version') END AS \"source.sdk.version\", \"events\".\"span_id\" AS \"span_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.started_at') AS TIMESTAMPTZ) END AS \"started_at\", \"events\".\"status_code\" AS \"status_code\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.tenant')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.tenant') END END AS \"tenant\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.tenant.id') END AS \"tenant.id\", CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.timers') AS JSON[]) END AS \"timers\", \"events\".\"timestamp\" AS \"timestamp\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.trace_flags') END AS \"trace_flags\", \"events\".\"trace_id\" AS \"trace_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.user')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.user') END END AS \"user\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.user.email') END AS \"user.email\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.user.id') END AS \"user.id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.user.plan') END AS \"user.plan\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.version') END AS \"version\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.workspace')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.workspace') END END AS \"workspace\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.workspace.id') END AS \"workspace.id\" FROM \"events\") AS q) AS q) AS q WHERE (q.\"custom_tag\" = ?)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"custom_tag\" AS \"custom_tag\" FROM (SELECT * FROM (SELECT q.*, ? AS \"custom_tag\" FROM (SELECT * FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.attrs')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.attrs') END END AS \"attrs\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.checkpoints')) = 'ARRAY' THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.checkpoints') AS VARCHAR[]) END END AS \"checkpoints\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.collector')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.collector') END END AS \"collector\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.delivery_attempts')) IN ('BIGINT', 'UBIGINT') THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END END AS \"delivery_attempts\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.deployment')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.deployment') END END AS \"deployment\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.deployment.environment') END AS \"deployment.environment\", \"events\".\"region\" AS \"deployment.region\", \"events\".\"duration_ms\" AS \"duration_ms\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.environment') END AS \"environment\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.error')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.error') END END AS \"error\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.cause') END AS \"error.cause\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.code') END AS \"error.code\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.message') END AS \"error.message\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.error.retriable')) = 'BOOLEAN' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.error.retriable') AS BOOLEAN) END END AS \"error.retriable\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.stack') END AS \"error.stack\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.error.type') END AS \"error.type\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.errors')) = 'ARRAY' THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.errors') AS VARCHAR[]) END END AS \"errors\", \"events\".\"event_name\" AS \"event\", \"events\".\"event_id\" AS \"event_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.event_state') END AS \"event_state\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.event_version') END AS \"event_version\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.finished_at')) = 'VARCHAR' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.finished_at') AS TIMESTAMPTZ) END END AS \"finished_at\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.groups')) = 'ARRAY' THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.groups') AS VARCHAR[]) END END AS \"groups\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.http')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.http') END END AS \"http\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.client_ip') END AS \"http.client_ip\", \"events\".\"host\" AS \"http.host\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.method') END AS \"http.method\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.path') END AS \"http.path\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.route') END AS \"http.route\", \"events\".\"http_status\" AS \"http.status_code\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.url') END AS \"http.url\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.http.user_agent') END AS \"http.user_agent\", \"events\".\"incident_id\" AS \"incident_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.kind') END AS \"kind\", \"events\".\"level\" AS \"level\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.links')) = 'ARRAY' THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.links') AS VARCHAR[]) END END AS \"links\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.message') END AS \"message\", \"events\".\"http_method\" AS \"method\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.organization')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.organization') END END AS \"organization\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.organization.id') END AS \"organization.id\", \"events\".\"outcome\" AS \"outcome\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.parent_span_id') END AS \"parent_span_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.partial')) = 'BOOLEAN' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.partial') AS BOOLEAN) END END AS \"partial\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.partial_reason') END AS \"partial_reason\", \"events\".\"http_path\" AS \"path\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.pii')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.pii') END END AS \"pii\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.pii.classification') END AS \"pii.classification\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.pii.redacted')) = 'BOOLEAN' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.pii.redacted') AS BOOLEAN) END END AS \"pii.redacted\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.pii.redaction_policy') END AS \"pii.redaction_policy\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.processes')) = 'ARRAY' THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.processes') AS VARCHAR[]) END END AS \"processes\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.redaction')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.redaction') END END AS \"redaction\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.release') END AS \"release\", \"events\".\"request_id\" AS \"request_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.resource')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.resource') END END AS \"resource\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.route') END AS \"route\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.sampling')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.sampling') END END AS \"sampling\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.schema_version') END AS \"schema_version\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.sdk')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.sdk') END END AS \"sdk\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.sdk.language') END AS \"sdk.language\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.sdk.name') END AS \"sdk.name\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.sdk.version') END AS \"sdk.version\", \"events\".\"service\" AS \"service\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.service.name') END AS \"service.name\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.service.version') END AS \"service.version\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.source')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.source') END END AS \"source\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.instance_id') END AS \"source.instance_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.sdk') END AS \"source.sdk\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.sdk.name') END AS \"source.sdk.name\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.sdk.version') END AS \"source.sdk.version\", \"events\".\"span_id\" AS \"span_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.started_at')) = 'VARCHAR' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.started_at') AS TIMESTAMPTZ) END END AS \"started_at\", \"events\".\"status_code\" AS \"status_code\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.tenant')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.tenant') END END AS \"tenant\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.tenant.id') END AS \"tenant.id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.timers')) = 'ARRAY' THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.timers') AS VARCHAR[]) END END AS \"timers\", \"events\".\"timestamp\" AS \"timestamp\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.trace_flags') END AS \"trace_flags\", \"events\".\"trace_id\" AS \"trace_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.user')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.user') END END AS \"user\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.user.email') END AS \"user.email\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.user.id') END AS \"user.id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.user.plan') END AS \"user.plan\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.version') END AS \"version\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.workspace')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.workspace') END END AS \"workspace\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.workspace.id') END AS \"workspace.id\" FROM \"events\") AS q) AS q) AS q WHERE (q.\"custom_tag\" = ?)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT ?",
         "parameters": [
           {
             "logical_type": "string",
@@ -5521,7 +5521,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"custom_tag\" AS \"custom_tag\" FROM (SELECT * FROM (SELECT q.*, $1 AS \"custom_tag\" FROM (SELECT * FROM (SELECT CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'attrs') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'attrs') END AS \"attrs\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'checkpoints') = 'array' THEN (\"loza_events\".\"raw\"::jsonb -> 'checkpoints') END AS \"checkpoints\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector') END AS \"collector\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'deployment') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'deployment') END AS \"deployment\", (\"loza_events\".\"raw\"::jsonb -> 'deployment' ->> 'environment') AS \"deployment.environment\", \"loza_events\".\"region\" AS \"deployment.region\", \"loza_events\".\"duration_ms\" AS \"duration_ms\", (\"loza_events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'error') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'error') END AS \"error\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'cause') AS \"error.cause\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'code') AS \"error.code\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'message') AS \"error.message\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'stack') AS \"error.stack\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'type') AS \"error.type\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'errors') = 'array' THEN (\"loza_events\".\"raw\"::jsonb -> 'errors') END AS \"errors\", \"loza_events\".\"event_name\" AS \"event\", \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'event_state') AS \"event_state\", (\"loza_events\".\"raw\"::jsonb ->> 'event_version') AS \"event_version\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'finished_at') = 'string' AND (\"loza_events\".\"raw\"::jsonb ->> 'finished_at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?$' THEN (\"loza_events\".\"raw\"::jsonb ->> 'finished_at')::timestamptz END AS \"finished_at\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'groups') = 'array' THEN (\"loza_events\".\"raw\"::jsonb -> 'groups') END AS \"groups\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'http') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'http') END AS \"http\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'client_ip') AS \"http.client_ip\", \"loza_events\".\"host\" AS \"http.host\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'method') AS \"http.method\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'path') AS \"http.path\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'route') AS \"http.route\", \"loza_events\".\"http_status\" AS \"http.status_code\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'url') AS \"http.url\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'user_agent') AS \"http.user_agent\", \"loza_events\".\"incident_id\" AS \"incident_id\", (\"loza_events\".\"raw\"::jsonb ->> 'kind') AS \"kind\", \"loza_events\".\"level\" AS \"level\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'links') = 'array' THEN (\"loza_events\".\"raw\"::jsonb -> 'links') END AS \"links\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\", \"loza_events\".\"http_method\" AS \"method\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'organization') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'organization') END AS \"organization\", (\"loza_events\".\"raw\"::jsonb -> 'organization' ->> 'id') AS \"organization.id\", \"loza_events\".\"outcome\" AS \"outcome\", (\"loza_events\".\"raw\"::jsonb ->> 'parent_span_id') AS \"parent_span_id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'partial') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb ->> 'partial')::boolean END AS \"partial\", (\"loza_events\".\"raw\"::jsonb ->> 'partial_reason') AS \"partial_reason\", \"loza_events\".\"http_path\" AS \"path\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'pii') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'pii') END AS \"pii\", (\"loza_events\".\"raw\"::jsonb -> 'pii' ->> 'classification') AS \"pii.classification\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'pii' -> 'redacted') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb -> 'pii' ->> 'redacted')::boolean END AS \"pii.redacted\", (\"loza_events\".\"raw\"::jsonb -> 'pii' ->> 'redaction_policy') AS \"pii.redaction_policy\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'processes') = 'array' THEN (\"loza_events\".\"raw\"::jsonb -> 'processes') END AS \"processes\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'redaction') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'redaction') END AS \"redaction\", (\"loza_events\".\"raw\"::jsonb ->> 'release') AS \"release\", \"loza_events\".\"request_id\" AS \"request_id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'resource') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'resource') END AS \"resource\", (\"loza_events\".\"raw\"::jsonb ->> 'route') AS \"route\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'sampling') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'sampling') END AS \"sampling\", (\"loza_events\".\"raw\"::jsonb ->> 'schema_version') AS \"schema_version\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'sdk') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'sdk') END AS \"sdk\", (\"loza_events\".\"raw\"::jsonb -> 'sdk' ->> 'language') AS \"sdk.language\", (\"loza_events\".\"raw\"::jsonb -> 'sdk' ->> 'name') AS \"sdk.name\", (\"loza_events\".\"raw\"::jsonb -> 'sdk' ->> 'version') AS \"sdk.version\", \"loza_events\".\"service\" AS \"service\", (\"loza_events\".\"raw\"::jsonb -> 'service' ->> 'name') AS \"service.name\", (\"loza_events\".\"raw\"::jsonb -> 'service' ->> 'version') AS \"service.version\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'source') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'source') END AS \"source\", (\"loza_events\".\"raw\"::jsonb -> 'source' ->> 'instance_id') AS \"source.instance_id\", (\"loza_events\".\"raw\"::jsonb -> 'source' ->> 'sdk') AS \"source.sdk\", (\"loza_events\".\"raw\"::jsonb -> 'source' -> 'sdk' ->> 'name') AS \"source.sdk.name\", (\"loza_events\".\"raw\"::jsonb -> 'source' -> 'sdk' ->> 'version') AS \"source.sdk.version\", \"loza_events\".\"span_id\" AS \"span_id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'started_at') = 'string' AND (\"loza_events\".\"raw\"::jsonb ->> 'started_at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?$' THEN (\"loza_events\".\"raw\"::jsonb ->> 'started_at')::timestamptz END AS \"started_at\", \"loza_events\".\"status_code\" AS \"status_code\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'tenant') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'tenant') END AS \"tenant\", (\"loza_events\".\"raw\"::jsonb -> 'tenant' ->> 'id') AS \"tenant.id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'timers') = 'array' THEN (\"loza_events\".\"raw\"::jsonb -> 'timers') END AS \"timers\", \"loza_events\".\"timestamp\" AS \"timestamp\", (\"loza_events\".\"raw\"::jsonb ->> 'trace_flags') AS \"trace_flags\", \"loza_events\".\"trace_id\" AS \"trace_id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'user') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'user') END AS \"user\", (\"loza_events\".\"raw\"::jsonb -> 'user' ->> 'email') AS \"user.email\", (\"loza_events\".\"raw\"::jsonb -> 'user' ->> 'id') AS \"user.id\", (\"loza_events\".\"raw\"::jsonb -> 'user' ->> 'plan') AS \"user.plan\", (\"loza_events\".\"raw\"::jsonb ->> 'version') AS \"version\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'workspace') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'workspace') END AS \"workspace\", (\"loza_events\".\"raw\"::jsonb -> 'workspace' ->> 'id') AS \"workspace.id\" FROM \"loza_events\") AS q) AS q) AS q WHERE (q.\"custom_tag\" = $2)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $3",
+        "sql": "SELECT * FROM (SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"service\" AS \"service\", q.\"custom_tag\" AS \"custom_tag\" FROM (SELECT * FROM (SELECT q.*, $1 AS \"custom_tag\" FROM (SELECT * FROM (SELECT CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'attrs') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'attrs')::text END AS \"attrs\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'checkpoints') = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements(\"loza_events\".\"raw\"::json -> 'checkpoints') WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END AS \"checkpoints\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'collector') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'collector')::text END AS \"collector\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]{1,19}$' THEN CASE WHEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::bigint END END AS \"delivery_attempts\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'deployment') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'deployment')::text END AS \"deployment\", (\"loza_events\".\"raw\"::jsonb -> 'deployment' ->> 'environment') AS \"deployment.environment\", \"loza_events\".\"region\" AS \"deployment.region\", \"loza_events\".\"duration_ms\" AS \"duration_ms\", (\"loza_events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'error') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'error')::text END AS \"error\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'cause') AS \"error.cause\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'code') AS \"error.code\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'message') AS \"error.message\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'retriable')::boolean END AS \"error.retriable\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'stack') AS \"error.stack\", (\"loza_events\".\"raw\"::jsonb -> 'error' ->> 'type') AS \"error.type\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'errors') = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements(\"loza_events\".\"raw\"::json -> 'errors') WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END AS \"errors\", \"loza_events\".\"event_name\" AS \"event\", \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::jsonb ->> 'event_state') AS \"event_state\", (\"loza_events\".\"raw\"::jsonb ->> 'event_version') AS \"event_version\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'finished_at') = 'string' AND (\"loza_events\".\"raw\"::jsonb ->> 'finished_at') ~ '^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?(Z|[+-](0[0-9]|1[0-5]):?[0-5][0-9])?)?$' THEN CASE WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'finished_at'), 9, 2)::int <= CASE WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'finished_at'), 6, 2)::int IN (4, 6, 9, 11) THEN 30 WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'finished_at'), 6, 2)::int = 2 THEN CASE WHEN (substr((\"loza_events\".\"raw\"::jsonb ->> 'finished_at'), 1, 4)::int % 4 = 0 AND substr((\"loza_events\".\"raw\"::jsonb ->> 'finished_at'), 1, 4)::int % 100 != 0) OR (substr((\"loza_events\".\"raw\"::jsonb ->> 'finished_at'), 1, 4)::int % 400 = 0) THEN 29 ELSE 28 END ELSE 31 END THEN (\"loza_events\".\"raw\"::jsonb ->> 'finished_at')::timestamptz END END AS \"finished_at\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'groups') = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements(\"loza_events\".\"raw\"::json -> 'groups') WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END AS \"groups\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'http') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'http')::text END AS \"http\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'client_ip') AS \"http.client_ip\", \"loza_events\".\"host\" AS \"http.host\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'method') AS \"http.method\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'path') AS \"http.path\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'route') AS \"http.route\", \"loza_events\".\"http_status\" AS \"http.status_code\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'url') AS \"http.url\", (\"loza_events\".\"raw\"::jsonb -> 'http' ->> 'user_agent') AS \"http.user_agent\", \"loza_events\".\"incident_id\" AS \"incident_id\", (\"loza_events\".\"raw\"::jsonb ->> 'kind') AS \"kind\", \"loza_events\".\"level\" AS \"level\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'links') = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements(\"loza_events\".\"raw\"::json -> 'links') WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END AS \"links\", (\"loza_events\".\"raw\"::jsonb ->> 'message') AS \"message\", \"loza_events\".\"http_method\" AS \"method\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'organization') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'organization')::text END AS \"organization\", (\"loza_events\".\"raw\"::jsonb -> 'organization' ->> 'id') AS \"organization.id\", \"loza_events\".\"outcome\" AS \"outcome\", (\"loza_events\".\"raw\"::jsonb ->> 'parent_span_id') AS \"parent_span_id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'partial') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb ->> 'partial')::boolean END AS \"partial\", (\"loza_events\".\"raw\"::jsonb ->> 'partial_reason') AS \"partial_reason\", \"loza_events\".\"http_path\" AS \"path\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'pii') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'pii')::text END AS \"pii\", (\"loza_events\".\"raw\"::jsonb -> 'pii' ->> 'classification') AS \"pii.classification\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'pii' -> 'redacted') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb -> 'pii' ->> 'redacted')::boolean END AS \"pii.redacted\", (\"loza_events\".\"raw\"::jsonb -> 'pii' ->> 'redaction_policy') AS \"pii.redaction_policy\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'processes') = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements(\"loza_events\".\"raw\"::json -> 'processes') WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END AS \"processes\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'redaction') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'redaction')::text END AS \"redaction\", (\"loza_events\".\"raw\"::jsonb ->> 'release') AS \"release\", \"loza_events\".\"request_id\" AS \"request_id\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'resource') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'resource')::text END AS \"resource\", (\"loza_events\".\"raw\"::jsonb ->> 'route') AS \"route\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'sampling') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'sampling')::text END AS \"sampling\", (\"loza_events\".\"raw\"::jsonb ->> 'schema_version') AS \"schema_version\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'sdk') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'sdk')::text END AS \"sdk\", (\"loza_events\".\"raw\"::jsonb -> 'sdk' ->> 'language') AS \"sdk.language\", (\"loza_events\".\"raw\"::jsonb -> 'sdk' ->> 'name') AS \"sdk.name\", (\"loza_events\".\"raw\"::jsonb -> 'sdk' ->> 'version') AS \"sdk.version\", \"loza_events\".\"service\" AS \"service\", (\"loza_events\".\"raw\"::jsonb -> 'service' ->> 'name') AS \"service.name\", (\"loza_events\".\"raw\"::jsonb -> 'service' ->> 'version') AS \"service.version\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'source') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'source')::text END AS \"source\", (\"loza_events\".\"raw\"::jsonb -> 'source' ->> 'instance_id') AS \"source.instance_id\", (\"loza_events\".\"raw\"::json -> 'source' ->> 'sdk') AS \"source.sdk\", (\"loza_events\".\"raw\"::jsonb -> 'source' -> 'sdk' ->> 'name') AS \"source.sdk.name\", (\"loza_events\".\"raw\"::jsonb -> 'source' -> 'sdk' ->> 'version') AS \"source.sdk.version\", \"loza_events\".\"span_id\" AS \"span_id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'started_at') = 'string' AND (\"loza_events\".\"raw\"::jsonb ->> 'started_at') ~ '^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?(Z|[+-](0[0-9]|1[0-5]):?[0-5][0-9])?)?$' THEN CASE WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 9, 2)::int <= CASE WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 6, 2)::int IN (4, 6, 9, 11) THEN 30 WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 6, 2)::int = 2 THEN CASE WHEN (substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 1, 4)::int % 4 = 0 AND substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 1, 4)::int % 100 != 0) OR (substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 1, 4)::int % 400 = 0) THEN 29 ELSE 28 END ELSE 31 END THEN (\"loza_events\".\"raw\"::jsonb ->> 'started_at')::timestamptz END END AS \"started_at\", \"loza_events\".\"status_code\" AS \"status_code\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'tenant') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'tenant')::text END AS \"tenant\", (\"loza_events\".\"raw\"::jsonb -> 'tenant' ->> 'id') AS \"tenant.id\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'timers') = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements(\"loza_events\".\"raw\"::json -> 'timers') WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END AS \"timers\", \"loza_events\".\"timestamp\" AS \"timestamp\", (\"loza_events\".\"raw\"::jsonb ->> 'trace_flags') AS \"trace_flags\", \"loza_events\".\"trace_id\" AS \"trace_id\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'user') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'user')::text END AS \"user\", (\"loza_events\".\"raw\"::jsonb -> 'user' ->> 'email') AS \"user.email\", (\"loza_events\".\"raw\"::jsonb -> 'user' ->> 'id') AS \"user.id\", (\"loza_events\".\"raw\"::jsonb -> 'user' ->> 'plan') AS \"user.plan\", (\"loza_events\".\"raw\"::jsonb ->> 'version') AS \"version\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'workspace') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'workspace')::text END AS \"workspace\", (\"loza_events\".\"raw\"::jsonb -> 'workspace' ->> 'id') AS \"workspace.id\" FROM \"loza_events\") AS q) AS q) AS q WHERE (q.\"custom_tag\" = $2)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST) AS q LIMIT $3",
         "parameters": [
           {
             "logical_type": "string",
@@ -5824,7 +5824,7 @@
       "postgresql": {
         "status": "compiled",
         "target": "postgresql",
-        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT * FROM (SELECT CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector') END AS \"collector\", (\"loza_events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\" WHERE (CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector') = 'string' THEN (\"loza_events\".\"raw\"::jsonb ->> 'collector') WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector') = 'object' THEN COALESCE(CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector' -> 'slug') = 'string' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector' ->> 'slug') END, CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector' -> 'id') = 'string' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector' ->> 'id') END, CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector' -> 'name') = 'string' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector' ->> 'name') END) END = $1)) AS q WHERE (q.\"environment\" = $2)) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC NULLS LAST",
+        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", COUNT(*) AS \"total\" FROM (SELECT * FROM (SELECT CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'collector') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'collector')::text END AS \"collector\", (\"loza_events\".\"raw\"::jsonb ->> 'environment') AS \"environment\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\" WHERE (CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector') = 'string' THEN (\"loza_events\".\"raw\"::jsonb ->> 'collector') WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector') = 'object' THEN COALESCE(CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector' -> 'slug') = 'string' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector' ->> 'slug') END, CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector' -> 'id') = 'string' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector' ->> 'id') END, CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector' -> 'name') = 'string' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector' ->> 'name') END) END = $1)) AS q WHERE (q.\"environment\" = $2)) AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC NULLS LAST",
         "parameters": [
           {
             "logical_type": "string",
@@ -6316,6 +6316,696 @@
           {
             "name": "service",
             "field_type": "dynamic",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "raw_array_length_parity": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id`, if(isNull(q.`errors`), NULL, JSONLength(assumeNotNull(q.`errors`))) AS `n` FROM (SELECT * FROM (SELECT if(JSONType(`loza_events`.`raw`, 'errors') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'errors'), NULL) AS `errors`, `loza_events`.`event_id` AS `event_id` FROM `loza_events`) AS q WHERE q.`event_id` IN ({p0:String}, {p1:String}, {p2:String}, {p3:String}, {p4:String})) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "raw-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-03"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-04"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-05"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "n",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", ARRAY_LENGTH(q.\"errors\") AS \"n\" FROM (SELECT * FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.errors')) = 'ARRAY' THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.errors') AS VARCHAR[]) END END AS \"errors\", \"events\".\"event_id\" AS \"event_id\" FROM \"events\") AS q WHERE q.\"event_id\" IN (?, ?, ?, ?, ?)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "raw-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-03"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-04"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-05"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "n",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", CARDINALITY(q.\"errors\") AS \"n\" FROM (SELECT * FROM (SELECT CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'errors') = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements(\"loza_events\".\"raw\"::json -> 'errors') WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END AS \"errors\", \"loza_events\".\"event_id\" AS \"event_id\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($1, $2, $3, $4, $5)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "raw-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-03"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-04"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-05"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "n",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "raw_invalid_dates_and_int64_overflows": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`started_at` AS `started_at`, q.`delivery_attempts` AS `delivery_attempts` FROM (SELECT if(JSONType(`loza_events`.`raw`, 'delivery_attempts') = 'Int64', JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)'), NULL) AS `delivery_attempts`, `loza_events`.`event_id` AS `event_id`, if(JSONType(`loza_events`.`raw`, 'started_at') = 'String', parseDateTime64BestEffortOrNull(JSONExtractString(`loza_events`.`raw`, 'started_at'), 3), NULL) AS `started_at` FROM `loza_events`) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "started_at",
+            "field_type": "timestamp",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "delivery_attempts",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"started_at\" AS \"started_at\", q.\"delivery_attempts\" AS \"delivery_attempts\" FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.delivery_attempts')) IN ('BIGINT', 'UBIGINT') THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END END AS \"delivery_attempts\", \"events\".\"event_id\" AS \"event_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.started_at')) = 'VARCHAR' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.started_at') AS TIMESTAMPTZ) END END AS \"started_at\" FROM \"events\") AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "started_at",
+            "field_type": "timestamp",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "delivery_attempts",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"started_at\" AS \"started_at\", q.\"delivery_attempts\" AS \"delivery_attempts\" FROM (SELECT CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]{1,19}$' THEN CASE WHEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::bigint END END AS \"delivery_attempts\", \"loza_events\".\"event_id\" AS \"event_id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'started_at') = 'string' AND (\"loza_events\".\"raw\"::jsonb ->> 'started_at') ~ '^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?(Z|[+-](0[0-9]|1[0-5]):?[0-5][0-9])?)?$' THEN CASE WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 9, 2)::int <= CASE WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 6, 2)::int IN (4, 6, 9, 11) THEN 30 WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 6, 2)::int = 2 THEN CASE WHEN (substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 1, 4)::int % 4 = 0 AND substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 1, 4)::int % 100 != 0) OR (substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 1, 4)::int % 400 = 0) THEN 29 ELSE 28 END ELSE 31 END THEN (\"loza_events\".\"raw\"::jsonb ->> 'started_at')::timestamptz END END AS \"started_at\" FROM \"loza_events\") AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "started_at",
+            "field_type": "timestamp",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "delivery_attempts",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "raw_object_and_dynamic_projection": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`attrs` AS `attrs`, q.`source.sdk` AS `source.sdk` FROM (SELECT * FROM (SELECT if(JSONType(`loza_events`.`raw`, 'attrs') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'attrs'), NULL) AS `attrs`, `loza_events`.`event_id` AS `event_id`, multiIf(NOT JSONHas(`loza_events`.`raw`, 'source', 'sdk') OR JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'Null', NULL, JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'String', JSONExtractString(`loza_events`.`raw`, 'source', 'sdk'), JSONExtractRaw(`loza_events`.`raw`, 'source', 'sdk')) AS `source.sdk` FROM `loza_events`) AS q WHERE q.`event_id` IN ({p0:String}, {p1:String}, {p2:String}, {p3:String})) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "raw-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-03"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-04"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "attrs",
+            "field_type": "object",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "source.sdk",
+            "field_type": "dynamic",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"attrs\" AS \"attrs\", q.\"source.sdk\" AS \"source.sdk\" FROM (SELECT * FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.attrs')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.attrs') END END AS \"attrs\", \"events\".\"event_id\" AS \"event_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.sdk') END AS \"source.sdk\" FROM \"events\") AS q WHERE q.\"event_id\" IN (?, ?, ?, ?)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "raw-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-03"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-04"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "attrs",
+            "field_type": "object",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "source.sdk",
+            "field_type": "dynamic",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"attrs\" AS \"attrs\", q.\"source.sdk\" AS \"source.sdk\" FROM (SELECT * FROM (SELECT CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'attrs') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'attrs')::text END AS \"attrs\", \"loza_events\".\"event_id\" AS \"event_id\", (\"loza_events\".\"raw\"::json -> 'source' ->> 'sdk') AS \"source.sdk\" FROM \"loza_events\") AS q WHERE q.\"event_id\" IN ($1, $2, $3, $4)) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "raw-01"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-02"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-03"
+          },
+          {
+            "logical_type": "string",
+            "value": "raw-04"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "attrs",
+            "field_type": "object",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "source.sdk",
+            "field_type": "dynamic",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "raw_scalar_mixed_type_aggregates": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`service` AS `service`, SUM(q.`delivery_attempts`) AS `total`, AVG(q.`delivery_attempts`) AS `mean` FROM (SELECT if(JSONType(`loza_events`.`raw`, 'delivery_attempts') = 'Int64', JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)'), NULL) AS `delivery_attempts`, `loza_events`.`service` AS `service` FROM `loza_events`) AS q GROUP BY q.`service`) AS q ORDER BY q.`service` ASC NULLS LAST",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "total",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "aggregate"
+          },
+          {
+            "name": "mean",
+            "field_type": "float",
+            "nullable": true,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", SUM(q.\"delivery_attempts\") AS \"total\", AVG(q.\"delivery_attempts\") AS \"mean\" FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.delivery_attempts')) IN ('BIGINT', 'UBIGINT') THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END END AS \"delivery_attempts\", \"events\".\"service\" AS \"service\" FROM \"events\") AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC NULLS LAST",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "total",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "aggregate"
+          },
+          {
+            "name": "mean",
+            "field_type": "float",
+            "nullable": true,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"service\" AS \"service\", SUM(q.\"delivery_attempts\") AS \"total\", AVG(q.\"delivery_attempts\") AS \"mean\" FROM (SELECT CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]{1,19}$' THEN CASE WHEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::bigint END END AS \"delivery_attempts\", \"loza_events\".\"service\" AS \"service\" FROM \"loza_events\") AS q GROUP BY 1) AS q ORDER BY q.\"service\" ASC NULLS LAST",
+        "parameters": [],
+        "output_schema": [
+          {
+            "name": "service",
+            "field_type": "dynamic",
+            "nullable": false,
+            "origin": "group"
+          },
+          {
+            "name": "total",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "aggregate"
+          },
+          {
+            "name": "mean",
+            "field_type": "decimal",
+            "nullable": true,
+            "origin": "aggregate"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "raw_scalar_mixed_type_filters": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT * FROM (SELECT q.`event_id` AS `event_id`, q.`delivery_attempts` AS `delivery_attempts`, q.`partial` AS `partial` FROM (SELECT * FROM (SELECT if(JSONType(`loza_events`.`raw`, 'delivery_attempts') = 'Int64', JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)'), NULL) AS `delivery_attempts`, `loza_events`.`event_id` AS `event_id`, if(JSONType(`loza_events`.`raw`, 'partial') = 'Bool', JSONExtract(`loza_events`.`raw`, 'partial', 'Nullable(Bool)'), NULL) AS `partial` FROM `loza_events`) AS q WHERE ((q.`delivery_attempts` > {p0:Int64}) AND (q.`partial` = {p1:Bool}))) AS q) AS q ORDER BY q.`event_id` ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          },
+          {
+            "logical_type": "bool",
+            "value": true
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "delivery_attempts",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "partial",
+            "field_type": "bool",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"delivery_attempts\" AS \"delivery_attempts\", q.\"partial\" AS \"partial\" FROM (SELECT * FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.delivery_attempts')) IN ('BIGINT', 'UBIGINT') THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END END AS \"delivery_attempts\", \"events\".\"event_id\" AS \"event_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.partial')) = 'BOOLEAN' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.partial') AS BOOLEAN) END END AS \"partial\" FROM \"events\") AS q WHERE ((q.\"delivery_attempts\" > ?) AND (q.\"partial\" = ?))) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          },
+          {
+            "logical_type": "bool",
+            "value": true
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "delivery_attempts",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "partial",
+            "field_type": "bool",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT * FROM (SELECT q.\"event_id\" AS \"event_id\", q.\"delivery_attempts\" AS \"delivery_attempts\", q.\"partial\" AS \"partial\" FROM (SELECT * FROM (SELECT CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]{1,19}$' THEN CASE WHEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::bigint END END AS \"delivery_attempts\", \"loza_events\".\"event_id\" AS \"event_id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'partial') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb ->> 'partial')::boolean END AS \"partial\" FROM \"loza_events\") AS q WHERE ((q.\"delivery_attempts\" > $1) AND (q.\"partial\" = $2))) AS q) AS q ORDER BY q.\"event_id\" ASC NULLS LAST",
+        "parameters": [
+          {
+            "logical_type": "int",
+            "value": 2
+          },
+          {
+            "logical_type": "bool",
+            "value": true
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "event_id",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "delivery_attempts",
+            "field_type": "int",
+            "nullable": true,
+            "origin": "project"
+          },
+          {
+            "name": "partial",
+            "field_type": "bool",
+            "nullable": true,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      }
+    },
+    "raw_typeof_canonical_parity": {
+      "clickhouse": {
+        "status": "compiled",
+        "target": "clickhouse",
+        "sql": "SELECT CASE WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IS NOT NULL THEN 'array' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'array(%' THEN 'array' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'bool' THEN 'bool' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('float32', 'float64') THEN 'float' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'decimal%' THEN 'decimal' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('string', 'uuid') OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'fixedstring%' THEN 'string' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'datetime%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('date', 'date32') THEN 'timestamp' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'interval%' THEN 'duration' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'json' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'object%' THEN 'json' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'map(%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'tuple(%' THEN 'object' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'nothing' THEN 'unknown' ELSE lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`errors`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) END AS `ta`, CASE WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IS NOT NULL THEN 'object' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'array(%' THEN 'array' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'bool' THEN 'bool' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('float32', 'float64') THEN 'float' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'decimal%' THEN 'decimal' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('string', 'uuid') OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'fixedstring%' THEN 'string' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'datetime%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('date', 'date32') THEN 'timestamp' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'interval%' THEN 'duration' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'json' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'object%' THEN 'json' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'map(%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'tuple(%' THEN 'object' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'nothing' THEN 'unknown' ELSE lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`attrs`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) END AS `to`, CASE WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'array(%' THEN 'array' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'bool' THEN 'bool' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('float32', 'float64') THEN 'float' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'decimal%' THEN 'decimal' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('string', 'uuid') OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'fixedstring%' THEN 'string' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'datetime%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('date', 'date32') THEN 'timestamp' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'interval%' THEN 'duration' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'json' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'object%' THEN 'json' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'map(%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'tuple(%' THEN 'object' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'nothing' THEN 'unknown' ELSE lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`source.sdk`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) END AS `td`, CASE WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'array(%' THEN 'array' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'bool' THEN 'bool' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('float32', 'float64') THEN 'float' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'decimal%' THEN 'decimal' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('string', 'uuid') OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'fixedstring%' THEN 'string' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'datetime%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('date', 'date32') THEN 'timestamp' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'interval%' THEN 'duration' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'json' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'object%' THEN 'json' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'map(%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'tuple(%' THEN 'object' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'nothing' THEN 'unknown' ELSE lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`delivery_attempts`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) END AS `ti`, CASE WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'array(%' THEN 'array' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'bool' THEN 'bool' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('float32', 'float64') THEN 'float' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'decimal%' THEN 'decimal' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('string', 'uuid') OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'fixedstring%' THEN 'string' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'datetime%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('date', 'date32') THEN 'timestamp' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'interval%' THEN 'duration' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'json' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'object%' THEN 'json' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'map(%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'tuple(%' THEN 'object' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'nothing' THEN 'unknown' ELSE lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`partial`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) END AS `tb`, CASE WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'array(%' THEN 'array' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'bool' THEN 'bool' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('float32', 'float64') THEN 'float' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'decimal%' THEN 'decimal' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('string', 'uuid') OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'fixedstring%' THEN 'string' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'datetime%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) IN ('date', 'date32') THEN 'timestamp' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'interval%' THEN 'duration' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'json' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'object%' THEN 'json' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'map(%' OR lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) LIKE 'tuple(%' THEN 'object' WHEN lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) = 'nothing' THEN 'unknown' ELSE lower(replaceRegexpOne(replaceRegexpOne(toTypeName(q.`started_at`), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1')) END AS `tt` FROM (SELECT * FROM (SELECT if(JSONType(`loza_events`.`raw`, 'attrs') = 'Object', JSONExtractRaw(`loza_events`.`raw`, 'attrs'), NULL) AS `attrs`, if(JSONType(`loza_events`.`raw`, 'delivery_attempts') = 'Int64', JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)'), NULL) AS `delivery_attempts`, if(JSONType(`loza_events`.`raw`, 'errors') = 'Array', JSONExtractRaw(`loza_events`.`raw`, 'errors'), NULL) AS `errors`, `loza_events`.`event_id` AS `event_id`, if(JSONType(`loza_events`.`raw`, 'partial') = 'Bool', JSONExtract(`loza_events`.`raw`, 'partial', 'Nullable(Bool)'), NULL) AS `partial`, multiIf(NOT JSONHas(`loza_events`.`raw`, 'source', 'sdk') OR JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'Null', NULL, JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'String', JSONExtractString(`loza_events`.`raw`, 'source', 'sdk'), JSONExtractRaw(`loza_events`.`raw`, 'source', 'sdk')) AS `source.sdk`, if(JSONType(`loza_events`.`raw`, 'started_at') = 'String', parseDateTime64BestEffortOrNull(JSONExtractString(`loza_events`.`raw`, 'started_at'), 3), NULL) AS `started_at` FROM `loza_events`) AS q WHERE (q.`event_id` = {p0:String})) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "raw-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "ta",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "to",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "td",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "ti",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "tb",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "tt",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "duckdb": {
+        "status": "compiled",
+        "target": "duckdb",
+        "sql": "SELECT CASE WHEN LOWER(TYPEOF(q.\"errors\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"errors\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"errors\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"errors\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"errors\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"errors\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"errors\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"errors\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"errors\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"errors\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"errors\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"errors\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"errors\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"errors\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"errors\")) IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE LOWER(TYPEOF(q.\"errors\")) END AS \"ta\", CASE WHEN LOWER(TYPEOF(q.\"attrs\")) IS NOT NULL THEN 'object' WHEN LOWER(TYPEOF(q.\"attrs\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"attrs\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"attrs\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"attrs\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"attrs\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"attrs\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"attrs\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"attrs\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"attrs\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"attrs\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"attrs\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"attrs\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"attrs\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"attrs\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"attrs\")) IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE LOWER(TYPEOF(q.\"attrs\")) END AS \"to\", CASE WHEN LOWER(TYPEOF(q.\"source.sdk\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"source.sdk\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"source.sdk\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"source.sdk\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"source.sdk\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"source.sdk\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"source.sdk\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"source.sdk\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"source.sdk\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"source.sdk\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"source.sdk\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"source.sdk\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"source.sdk\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"source.sdk\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"source.sdk\")) IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE LOWER(TYPEOF(q.\"source.sdk\")) END AS \"td\", CASE WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"delivery_attempts\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"delivery_attempts\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"delivery_attempts\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"delivery_attempts\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"delivery_attempts\")) IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE LOWER(TYPEOF(q.\"delivery_attempts\")) END AS \"ti\", CASE WHEN LOWER(TYPEOF(q.\"partial\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"partial\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"partial\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"partial\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"partial\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"partial\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"partial\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"partial\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"partial\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"partial\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"partial\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"partial\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"partial\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"partial\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"partial\")) IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE LOWER(TYPEOF(q.\"partial\")) END AS \"tb\", CASE WHEN LOWER(TYPEOF(q.\"started_at\")) LIKE '%[]' OR LOWER(TYPEOF(q.\"started_at\")) LIKE 'array%' OR LOWER(TYPEOF(q.\"started_at\")) LIKE 'list%' THEN 'array' WHEN LOWER(TYPEOF(q.\"started_at\")) = 'boolean' THEN 'bool' WHEN LOWER(TYPEOF(q.\"started_at\")) IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' WHEN LOWER(TYPEOF(q.\"started_at\")) IN ('float', 'double') THEN 'float' WHEN LOWER(TYPEOF(q.\"started_at\")) LIKE 'decimal%' THEN 'decimal' WHEN LOWER(TYPEOF(q.\"started_at\")) = 'varchar' THEN 'string' WHEN LOWER(TYPEOF(q.\"started_at\")) LIKE 'timestamp%' OR LOWER(TYPEOF(q.\"started_at\")) = 'date' THEN 'timestamp' WHEN LOWER(TYPEOF(q.\"started_at\")) = 'interval' THEN 'duration' WHEN LOWER(TYPEOF(q.\"started_at\")) = 'json' THEN 'json' WHEN LOWER(TYPEOF(q.\"started_at\")) LIKE 'struct%' OR LOWER(TYPEOF(q.\"started_at\")) LIKE 'map%' THEN 'object' WHEN LOWER(TYPEOF(q.\"started_at\")) IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' ELSE LOWER(TYPEOF(q.\"started_at\")) END AS \"tt\" FROM (SELECT * FROM (SELECT CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.attrs')) = 'OBJECT' THEN json_extract(\"events\".\"raw\", '$.attrs') END END AS \"attrs\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.delivery_attempts')) IN ('BIGINT', 'UBIGINT') THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END END AS \"delivery_attempts\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.errors')) = 'ARRAY' THEN TRY_CAST(json_extract(\"events\".\"raw\", '$.errors') AS VARCHAR[]) END END AS \"errors\", \"events\".\"event_id\" AS \"event_id\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.partial')) = 'BOOLEAN' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.partial') AS BOOLEAN) END END AS \"partial\", CASE WHEN json_valid(\"events\".\"raw\") THEN json_extract_string(\"events\".\"raw\", '$.source.sdk') END AS \"source.sdk\", CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.started_at')) = 'VARCHAR' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.started_at') AS TIMESTAMPTZ) END END AS \"started_at\" FROM \"events\") AS q WHERE (q.\"event_id\" = ?)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "raw-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "ta",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "to",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "td",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "ti",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "tb",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "tt",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          }
+        ],
+        "language_version": "0.1"
+      },
+      "postgresql": {
+        "status": "compiled",
+        "target": "postgresql",
+        "sql": "SELECT CASE WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"errors\") AS TEXT)) END AS \"ta\", CASE WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) IS NOT NULL THEN 'object' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"attrs\") AS TEXT)) END AS \"to\", CASE WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"source.sdk\") AS TEXT)) END AS \"td\", CASE WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"delivery_attempts\") AS TEXT)) END AS \"ti\", CASE WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"partial\") AS TEXT)) END AS \"tb\", CASE WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) LIKE '%[]' THEN 'array' WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) = 'boolean' THEN 'bool' WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) IN ('smallint', 'integer', 'bigint') THEN 'int' WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) IN ('real', 'double precision') THEN 'float' WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) LIKE 'numeric%' THEN 'decimal' WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) IN ('text', 'bpchar', 'name', 'uuid') OR LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) LIKE 'character%' THEN 'string' WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) LIKE 'timestamp%' OR LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) = 'date' THEN 'timestamp' WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) = 'interval' THEN 'duration' WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) IN ('json', 'jsonb') THEN 'json' WHEN LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) IN ('record', 'hstore') THEN 'object' ELSE LOWER(CAST(pg_typeof(q.\"started_at\") AS TEXT)) END AS \"tt\" FROM (SELECT * FROM (SELECT CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'attrs') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'attrs')::text END AS \"attrs\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]{1,19}$' THEN CASE WHEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::bigint END END AS \"delivery_attempts\", CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'errors') = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements(\"loza_events\".\"raw\"::json -> 'errors') WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END AS \"errors\", \"loza_events\".\"event_id\" AS \"event_id\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'partial') = 'boolean' THEN (\"loza_events\".\"raw\"::jsonb ->> 'partial')::boolean END AS \"partial\", (\"loza_events\".\"raw\"::json -> 'source' ->> 'sdk') AS \"source.sdk\", CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'started_at') = 'string' AND (\"loza_events\".\"raw\"::jsonb ->> 'started_at') ~ '^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?(Z|[+-](0[0-9]|1[0-5]):?[0-5][0-9])?)?$' THEN CASE WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 9, 2)::int <= CASE WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 6, 2)::int IN (4, 6, 9, 11) THEN 30 WHEN substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 6, 2)::int = 2 THEN CASE WHEN (substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 1, 4)::int % 4 = 0 AND substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 1, 4)::int % 100 != 0) OR (substr((\"loza_events\".\"raw\"::jsonb ->> 'started_at'), 1, 4)::int % 400 = 0) THEN 29 ELSE 28 END ELSE 31 END THEN (\"loza_events\".\"raw\"::jsonb ->> 'started_at')::timestamptz END END AS \"started_at\" FROM \"loza_events\") AS q WHERE (q.\"event_id\" = $1)) AS q",
+        "parameters": [
+          {
+            "logical_type": "string",
+            "value": "raw-01"
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "ta",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "to",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "td",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "ti",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "tb",
+            "field_type": "string",
+            "nullable": false,
+            "origin": "project"
+          },
+          {
+            "name": "tt",
+            "field_type": "string",
             "nullable": false,
             "origin": "project"
           }

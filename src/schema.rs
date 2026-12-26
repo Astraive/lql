@@ -457,13 +457,27 @@ fn duckdb_raw_expr(column: &str, segments: &[String], field_type: &FieldType) ->
     let json_expr = format!("json_extract({column}, '{path}')");
     match field_type {
         FieldType::String | FieldType::Any => text_expr,
-        FieldType::Integer => format!("TRY_CAST({text_expr} AS BIGINT)"),
-        FieldType::Float => format!("TRY_CAST({text_expr} AS DOUBLE)"),
-        FieldType::Decimal => format!("TRY_CAST({text_expr} AS DECIMAL(38, 9))"),
-        FieldType::Boolean => format!("TRY_CAST({text_expr} AS BOOLEAN)"),
-        FieldType::Timestamp => format!("TRY_CAST({text_expr} AS TIMESTAMPTZ)"),
-        FieldType::Duration => format!("TRY_CAST({text_expr} AS INTERVAL)"),
-        FieldType::Array => format!("TRY_CAST({json_expr} AS JSON[])"),
+        FieldType::Integer => format!(
+            "CASE WHEN json_type({json_expr}) IN ('BIGINT', 'UBIGINT') THEN TRY_CAST({text_expr} AS BIGINT) END"
+        ),
+        FieldType::Float => format!(
+            "CASE WHEN json_type({json_expr}) IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN TRY_CAST({text_expr} AS DOUBLE) END"
+        ),
+        FieldType::Decimal => format!(
+            "CASE WHEN json_type({json_expr}) IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN TRY_CAST({text_expr} AS DECIMAL(38, 9)) END"
+        ),
+        FieldType::Boolean => format!(
+            "CASE WHEN json_type({json_expr}) = 'BOOLEAN' THEN TRY_CAST({text_expr} AS BOOLEAN) END"
+        ),
+        FieldType::Timestamp => format!(
+            "CASE WHEN json_type({json_expr}) = 'VARCHAR' THEN TRY_CAST({text_expr} AS TIMESTAMPTZ) END"
+        ),
+        FieldType::Duration => format!(
+            "CASE WHEN json_type({json_expr}) = 'VARCHAR' THEN TRY_CAST({text_expr} AS INTERVAL) END"
+        ),
+        FieldType::Array => format!(
+            "CASE WHEN json_type({json_expr}) = 'ARRAY' THEN TRY_CAST({json_expr} AS VARCHAR[]) END"
+        ),
         FieldType::Object => {
             format!("CASE WHEN json_type({json_expr}) = 'OBJECT' THEN {json_expr} END")
         }
@@ -478,17 +492,33 @@ fn clickhouse_raw_expr(column: &str, segments: &[String], field_type: &FieldType
         .join(", ");
     match field_type {
         FieldType::String => format!("JSONExtract({column}, {args}, 'Nullable(String)')"),
-        FieldType::Integer | FieldType::Duration => {
-            format!("JSONExtract({column}, {args}, 'Nullable(Int64)')")
-        }
-        FieldType::Float => format!("JSONExtract({column}, {args}, 'Nullable(Float64)')"),
-        FieldType::Decimal => {
-            format!("toDecimal128OrNull(JSONExtractRaw({column}, {args}), 9)")
-        }
-        FieldType::Boolean => format!("JSONExtract({column}, {args}, 'Nullable(Bool)')"),
-        FieldType::Timestamp => format!(
-            "parseDateTime64BestEffortOrNull(JSONExtract({column}, {args}, 'Nullable(String)'), 3)"
+        FieldType::Integer => format!(
+            "if(JSONType({column}, {args}) = 'Int64', JSONExtract({column}, {args}, 'Nullable(Int64)'), NULL)"
         ),
+        FieldType::Float => format!(
+            "if(JSONType({column}, {args}) IN ('Int64', 'UInt64', 'Double'), toFloat64OrNull(JSONExtractRaw({column}, {args})), NULL)"
+        ),
+        FieldType::Decimal => format!(
+            "if(JSONType({column}, {args}) IN ('Int64', 'UInt64', 'Double'), toDecimal128OrNull(JSONExtractRaw({column}, {args}), 9), NULL)"
+        ),
+        FieldType::Boolean => format!(
+            "if(JSONType({column}, {args}) = 'Bool', JSONExtract({column}, {args}, 'Nullable(Bool)'), NULL)"
+        ),
+        FieldType::Timestamp => format!(
+            "if(JSONType({column}, {args}) = 'String', parseDateTime64BestEffortOrNull(JSONExtractString({column}, {args}), 3), NULL)"
+        ),
+        FieldType::Duration => {
+            let s = format!("JSONExtractString({column}, {args})");
+            let num = format!(
+                "toFloat64OrNull(extract({s}, '^([+-]?[0-9]{{1,12}}(?:\\\\.[0-9]+)?) *(?:ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hours?|d|days?|w|weeks?)$'))"
+            );
+            let unit = format!(
+                "extract({s}, '^[+-]?[0-9]{{1,12}}(?:\\\\.[0-9]+)? *(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hours?|d|days?|w|weeks?)$')"
+            );
+            format!(
+                "toIntervalMillisecond(if(JSONType({column}, {args}) = 'String', CAST(round({num} * multiIf({unit} IN ('ms', 'millisecond', 'milliseconds'), 1.0, {unit} IN ('s', 'sec', 'second', 'seconds'), 1000.0, {unit} IN ('m', 'min', 'minute', 'minutes'), 60000.0, {unit} IN ('h', 'hour', 'hours'), 3600000.0, {unit} IN ('d', 'day', 'days'), 86400000.0, {unit} IN ('w', 'week', 'weeks'), 604800000.0, NULL)) AS Nullable(Int64)), CAST(NULL AS Nullable(Int64))))"
+            )
+        }
         FieldType::Array => {
             format!("if(JSONType({column}, {args}) = 'Array', JSONExtractRaw({column}, {args}), NULL)")
         }
@@ -507,6 +537,11 @@ fn postgres_raw_expr(column: &str, segments: &[String], field_type: &FieldType) 
         .fold(format!("{column}::jsonb"), |acc, segment| {
             format!("{acc} -> '{segment}'")
         });
+    let json_path = segments
+        .iter()
+        .fold(format!("{column}::json"), |acc, segment| {
+            format!("{acc} -> '{segment}'")
+        });
     let text_path = match segments.split_last() {
         Some((last, init)) => {
             let prefix = init
@@ -518,32 +553,42 @@ fn postgres_raw_expr(column: &str, segments: &[String], field_type: &FieldType) 
         }
         None => format!("({column}::jsonb ->> '')"),
     };
+    let json_text_path = match segments.split_last() {
+        Some((last, init)) => {
+            let prefix = init.iter().fold(format!("{column}::json"), |acc, segment| {
+                format!("{acc} -> '{segment}'")
+            });
+            format!("({prefix} ->> '{last}')")
+        }
+        None => format!("({column}::json ->> '')"),
+    };
     match field_type {
-        FieldType::String | FieldType::Any => text_path,
+        FieldType::String => text_path,
+        FieldType::Any => json_text_path,
         FieldType::Integer => format!(
-            "CASE WHEN jsonb_typeof({jsonb_path}) = 'number' AND {text_path} ~ '^-?[0-9]+$' THEN {text_path}::bigint END"
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'number' AND {text_path} ~ '^-?[0-9]{{1,19}}$' THEN CASE WHEN ({text_path})::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN ({text_path})::bigint END END"
         ),
         FieldType::Float => format!(
-            "CASE WHEN jsonb_typeof({jsonb_path}) = 'number' THEN {text_path}::float8 END"
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'number' AND {text_path} !~ '[eE][+-]?[0-9]{{4,}}' THEN CASE WHEN ABS(({text_path})::numeric) <= 1.7976931348623157e308 THEN ({text_path})::float8 END END"
         ),
         FieldType::Decimal => format!(
-            "CASE WHEN jsonb_typeof({jsonb_path}) = 'number' THEN {text_path}::numeric END"
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'number' THEN ({text_path})::numeric END"
         ),
         FieldType::Boolean => format!(
             "CASE WHEN jsonb_typeof({jsonb_path}) = 'boolean' THEN {text_path}::boolean END"
         ),
         FieldType::Timestamp => format!(
-            "CASE WHEN jsonb_typeof({jsonb_path}) = 'string' AND {text_path} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}([T ][0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}(\\.[0-9]+)?(Z|[+-][0-9]{{2}}:?[0-9]{{2}})?)?$' THEN {text_path}::timestamptz END"
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'string' AND {text_path} ~ '^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{{2}}|[1-9][0-9]{{3}})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?(Z|[+-](0[0-9]|1[0-5]):?[0-5][0-9])?)?$' THEN CASE WHEN substr({text_path}, 9, 2)::int <= CASE WHEN substr({text_path}, 6, 2)::int IN (4, 6, 9, 11) THEN 30 WHEN substr({text_path}, 6, 2)::int = 2 THEN CASE WHEN (substr({text_path}, 1, 4)::int % 4 = 0 AND substr({text_path}, 1, 4)::int % 100 != 0) OR (substr({text_path}, 1, 4)::int % 400 = 0) THEN 29 ELSE 28 END ELSE 31 END THEN {text_path}::timestamptz END END"
         ),
         FieldType::Duration => format!(
-            "CASE WHEN jsonb_typeof({jsonb_path}) = 'string' AND {text_path} ~ '^[+-]?[0-9]+(\\.[0-9]+)? *(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hours?|d|days?|w|weeks?)$' THEN {text_path}::interval END"
+            "CASE WHEN jsonb_typeof({jsonb_path}) = 'string' AND {text_path} ~ '^[+-]?[0-9]{{1,12}}(\\.[0-9]+)? *(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hours?|d|days?|w|weeks?)$' THEN {text_path}::interval END"
         ),
-        FieldType::Array => {
-            format!("CASE WHEN jsonb_typeof({jsonb_path}) = 'array' THEN ({jsonb_path}) END")
-        }
-        FieldType::Object => {
-            format!("CASE WHEN jsonb_typeof({jsonb_path}) = 'object' THEN ({jsonb_path}) END")
-        }
+        FieldType::Array => format!(
+            "CASE WHEN json_typeof({json_path}) = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{{}}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements({json_path}) WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END"
+        ),
+        FieldType::Object => format!(
+            "CASE WHEN json_typeof({json_path}) = 'object' THEN ({json_path})::text END"
+        ),
     }
 }
 
@@ -709,31 +754,31 @@ mod tests {
         );
         assert_eq!(
             schema.column_expr("f_int", crate::compiler::Target::DuckDB),
-            "TRY_CAST(json_extract_string(\"raw\", '$.f_int') AS BIGINT)"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.f_int')) IN ('BIGINT', 'UBIGINT') THEN TRY_CAST(json_extract_string(\"raw\", '$.f_int') AS BIGINT) END"
         );
         assert_eq!(
             schema.column_expr("f_float", crate::compiler::Target::DuckDB),
-            "TRY_CAST(json_extract_string(\"raw\", '$.f_float') AS DOUBLE)"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.f_float')) IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN TRY_CAST(json_extract_string(\"raw\", '$.f_float') AS DOUBLE) END"
         );
         assert_eq!(
             schema.column_expr("f_dec", crate::compiler::Target::DuckDB),
-            "TRY_CAST(json_extract_string(\"raw\", '$.f_dec') AS DECIMAL(38, 9))"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.f_dec')) IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN TRY_CAST(json_extract_string(\"raw\", '$.f_dec') AS DECIMAL(38, 9)) END"
         );
         assert_eq!(
             schema.column_expr("nested.f_bool", crate::compiler::Target::DuckDB),
-            "TRY_CAST(json_extract_string(\"raw\", '$.nested.f_bool') AS BOOLEAN)"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.nested.f_bool')) = 'BOOLEAN' THEN TRY_CAST(json_extract_string(\"raw\", '$.nested.f_bool') AS BOOLEAN) END"
         );
         assert_eq!(
             schema.column_expr("f_ts", crate::compiler::Target::DuckDB),
-            "TRY_CAST(json_extract_string(\"raw\", '$.f_ts') AS TIMESTAMPTZ)"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.f_ts')) = 'VARCHAR' THEN TRY_CAST(json_extract_string(\"raw\", '$.f_ts') AS TIMESTAMPTZ) END"
         );
         assert_eq!(
             schema.column_expr("f_dur", crate::compiler::Target::DuckDB),
-            "TRY_CAST(json_extract_string(\"raw\", '$.f_dur') AS INTERVAL)"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.f_dur')) = 'VARCHAR' THEN TRY_CAST(json_extract_string(\"raw\", '$.f_dur') AS INTERVAL) END"
         );
         assert_eq!(
             schema.column_expr("f_arr", crate::compiler::Target::DuckDB),
-            "TRY_CAST(json_extract(\"raw\", '$.f_arr') AS JSON[])"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.f_arr')) = 'ARRAY' THEN TRY_CAST(json_extract(\"raw\", '$.f_arr') AS VARCHAR[]) END"
         );
         assert_eq!(
             schema.column_expr("f_obj", crate::compiler::Target::DuckDB),
@@ -751,27 +796,28 @@ mod tests {
         );
         assert_eq!(
             schema.column_expr("f_int", crate::compiler::Target::ClickHouse),
-            "JSONExtract(`raw`, 'f_int', 'Nullable(Int64)')"
+            "if(JSONType(`raw`, 'f_int') = 'Int64', JSONExtract(`raw`, 'f_int', 'Nullable(Int64)'), NULL)"
         );
         assert_eq!(
             schema.column_expr("f_float", crate::compiler::Target::ClickHouse),
-            "JSONExtract(`raw`, 'f_float', 'Nullable(Float64)')"
+            "if(JSONType(`raw`, 'f_float') IN ('Int64', 'UInt64', 'Double'), toFloat64OrNull(JSONExtractRaw(`raw`, 'f_float')), NULL)"
         );
         assert_eq!(
             schema.column_expr("f_dec", crate::compiler::Target::ClickHouse),
-            "toDecimal128OrNull(JSONExtractRaw(`raw`, 'f_dec'), 9)"
+            "if(JSONType(`raw`, 'f_dec') IN ('Int64', 'UInt64', 'Double'), toDecimal128OrNull(JSONExtractRaw(`raw`, 'f_dec'), 9), NULL)"
         );
         assert_eq!(
             schema.column_expr("nested.f_bool", crate::compiler::Target::ClickHouse),
-            "JSONExtract(`raw`, 'nested', 'f_bool', 'Nullable(Bool)')"
+            "if(JSONType(`raw`, 'nested', 'f_bool') = 'Bool', JSONExtract(`raw`, 'nested', 'f_bool', 'Nullable(Bool)'), NULL)"
         );
         assert_eq!(
             schema.column_expr("f_ts", crate::compiler::Target::ClickHouse),
-            "parseDateTime64BestEffortOrNull(JSONExtract(`raw`, 'f_ts', 'Nullable(String)'), 3)"
+            "if(JSONType(`raw`, 'f_ts') = 'String', parseDateTime64BestEffortOrNull(JSONExtractString(`raw`, 'f_ts'), 3), NULL)"
         );
-        assert_eq!(
-            schema.column_expr("f_dur", crate::compiler::Target::ClickHouse),
-            "JSONExtract(`raw`, 'f_dur', 'Nullable(Int64)')"
+        let ch_dur = schema.column_expr("f_dur", crate::compiler::Target::ClickHouse);
+        assert!(
+            ch_dur.starts_with("toIntervalMillisecond(if(JSONType(`raw`, 'f_dur') = 'String',"),
+            "{ch_dur}"
         );
         assert_eq!(
             schema.column_expr("f_arr", crate::compiler::Target::ClickHouse),
@@ -793,37 +839,43 @@ mod tests {
         );
         assert_eq!(
             schema.column_expr("f_int", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_int') = 'number' AND (\"raw\"::jsonb ->> 'f_int') ~ '^-?[0-9]+$' THEN (\"raw\"::jsonb ->> 'f_int')::bigint END"
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_int') = 'number' AND (\"raw\"::jsonb ->> 'f_int') ~ '^-?[0-9]{1,19}$' THEN CASE WHEN ((\"raw\"::jsonb ->> 'f_int'))::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN ((\"raw\"::jsonb ->> 'f_int'))::bigint END END"
         );
         assert_eq!(
             schema.column_expr("f_float", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_float') = 'number' THEN (\"raw\"::jsonb ->> 'f_float')::float8 END"
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_float') = 'number' AND (\"raw\"::jsonb ->> 'f_float') !~ '[eE][+-]?[0-9]{4,}' THEN CASE WHEN ABS(((\"raw\"::jsonb ->> 'f_float'))::numeric) <= 1.7976931348623157e308 THEN ((\"raw\"::jsonb ->> 'f_float'))::float8 END END"
         );
         assert_eq!(
             schema.column_expr("f_dec", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_dec') = 'number' THEN (\"raw\"::jsonb ->> 'f_dec')::numeric END"
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_dec') = 'number' THEN ((\"raw\"::jsonb ->> 'f_dec'))::numeric END"
         );
         assert_eq!(
             schema.column_expr("nested.f_bool", crate::compiler::Target::PostgreSQL),
             "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'nested' -> 'f_bool') = 'boolean' THEN (\"raw\"::jsonb -> 'nested' ->> 'f_bool')::boolean END"
         );
-        assert!(schema
-            .column_expr("f_ts", crate::compiler::Target::PostgreSQL)
-            .ends_with("THEN (\"raw\"::jsonb ->> 'f_ts')::timestamptz END"));
+        let pg_ts = schema.column_expr("f_ts", crate::compiler::Target::PostgreSQL);
+        assert!(
+            pg_ts.contains("substr((\"raw\"::jsonb ->> 'f_ts'), 9, 2)::int"),
+            "{pg_ts}"
+        );
+        assert!(
+            pg_ts.ends_with("THEN (\"raw\"::jsonb ->> 'f_ts')::timestamptz END END"),
+            "{pg_ts}"
+        );
         assert!(schema
             .column_expr("f_dur", crate::compiler::Target::PostgreSQL)
             .ends_with("THEN (\"raw\"::jsonb ->> 'f_dur')::interval END"));
         assert_eq!(
             schema.column_expr("f_arr", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_arr') = 'array' THEN (\"raw\"::jsonb -> 'f_arr') END"
+            "CASE WHEN json_typeof(\"raw\"::json -> 'f_arr') = 'array' THEN (SELECT COALESCE(array_agg(CASE WHEN json_typeof(__lql_el) = 'string' THEN __lql_el #>> '{}' WHEN json_typeof(__lql_el) = 'null' THEN NULL ELSE __lql_el::text END ORDER BY __lql_ord), ARRAY[]::text[]) FROM json_array_elements(\"raw\"::json -> 'f_arr') WITH ORDINALITY AS __lql_arr(__lql_el, __lql_ord)) END"
         );
         assert_eq!(
             schema.column_expr("f_obj", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'f_obj') = 'object' THEN (\"raw\"::jsonb -> 'f_obj') END"
+            "CASE WHEN json_typeof(\"raw\"::json -> 'f_obj') = 'object' THEN (\"raw\"::json -> 'f_obj')::text END"
         );
         assert_eq!(
             schema.column_expr("f_any", crate::compiler::Target::PostgreSQL),
-            "(\"raw\"::jsonb ->> 'f_any')"
+            "(\"raw\"::json ->> 'f_any')"
         );
     }
 
@@ -1395,24 +1447,24 @@ mod sql_injection_regression_tests {
         let schema = Schema::loza_v1(crate::compiler::Target::DuckDB);
         assert_eq!(
             schema.column_expr("delivery_attempts", crate::compiler::Target::DuckDB),
-            "TRY_CAST(json_extract_string(\"raw\", '$.delivery_attempts') AS BIGINT)"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.delivery_attempts')) IN ('BIGINT', 'UBIGINT') THEN TRY_CAST(json_extract_string(\"raw\", '$.delivery_attempts') AS BIGINT) END"
         );
         assert_eq!(
             schema.column_expr("delivery_attempts", crate::compiler::Target::ClickHouse),
-            "JSONExtract(`raw`, 'delivery_attempts', 'Nullable(Int64)')"
+            "if(JSONType(`raw`, 'delivery_attempts') = 'Int64', JSONExtract(`raw`, 'delivery_attempts', 'Nullable(Int64)'), NULL)"
         );
         assert_eq!(
             schema.column_expr("delivery_attempts", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"raw\"::jsonb ->> 'delivery_attempts')::bigint END"
+            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]{1,19}$' THEN CASE WHEN ((\"raw\"::jsonb ->> 'delivery_attempts'))::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN ((\"raw\"::jsonb ->> 'delivery_attempts'))::bigint END END"
         );
 
         assert_eq!(
             schema.column_expr("error.retriable", crate::compiler::Target::DuckDB),
-            "TRY_CAST(json_extract_string(\"raw\", '$.error.retriable') AS BOOLEAN)"
+            "CASE WHEN json_type(json_extract(\"raw\", '$.error.retriable')) = 'BOOLEAN' THEN TRY_CAST(json_extract_string(\"raw\", '$.error.retriable') AS BOOLEAN) END"
         );
         assert_eq!(
             schema.column_expr("error.retriable", crate::compiler::Target::ClickHouse),
-            "JSONExtract(`raw`, 'error', 'retriable', 'Nullable(Bool)')"
+            "if(JSONType(`raw`, 'error', 'retriable') = 'Bool', JSONExtract(`raw`, 'error', 'retriable', 'Nullable(Bool)'), NULL)"
         );
         assert_eq!(
             schema.column_expr("error.retriable", crate::compiler::Target::PostgreSQL),
@@ -1431,10 +1483,10 @@ mod sql_injection_regression_tests {
         );
         assert_eq!(
             schema.column_expr("collector", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'collector') = 'object' THEN (\"raw\"::jsonb -> 'collector') END"
+            "CASE WHEN json_typeof(\"raw\"::json -> 'collector') = 'object' THEN (\"raw\"::json -> 'collector')::text END"
         );
 
-        // Structured fields must preserve JSON objects rather than silently stringifying.
+        // Structured fields must preserve compact JSON objects rather than silently stringifying.
         assert_eq!(
             schema.column_expr("attrs", crate::compiler::Target::DuckDB),
             "CASE WHEN json_type(json_extract(\"raw\", '$.attrs')) = 'OBJECT' THEN json_extract(\"raw\", '$.attrs') END"
@@ -1445,7 +1497,7 @@ mod sql_injection_regression_tests {
         );
         assert_eq!(
             schema.column_expr("attrs", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"raw\"::jsonb -> 'attrs') = 'object' THEN (\"raw\"::jsonb -> 'attrs') END"
+            "CASE WHEN json_typeof(\"raw\"::json -> 'attrs') = 'object' THEN (\"raw\"::json -> 'attrs')::text END"
         );
     }
 
@@ -1517,7 +1569,7 @@ mod sql_injection_regression_tests {
         let postgres = Schema::loza_v1(crate::compiler::Target::PostgreSQL);
         assert_eq!(
             postgres.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'collector') = 'object' THEN (\"loza_events\".\"raw\"::jsonb -> 'collector') END"
+            "CASE WHEN json_typeof(\"loza_events\".\"raw\"::json -> 'collector') = 'object' THEN (\"loza_events\".\"raw\"::json -> 'collector')::text END"
         );
     }
 
@@ -1569,7 +1621,7 @@ mod sql_injection_regression_tests {
         );
         assert_eq!(
             schema.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"events\".\"raw\"::jsonb -> 'collector') = 'object' THEN (\"events\".\"raw\"::jsonb -> 'collector') END"
+            "CASE WHEN json_typeof(\"events\".\"raw\"::json -> 'collector') = 'object' THEN (\"events\".\"raw\"::json -> 'collector')::text END"
         );
         assert_eq!(
             schema.qualified_column_expr("collector.slug", crate::compiler::Target::DuckDB),
@@ -1619,7 +1671,7 @@ mod sql_injection_regression_tests {
         );
         assert_eq!(
             schema.qualified_column_expr("collector", crate::compiler::Target::PostgreSQL),
-            "CASE WHEN jsonb_typeof(\"events\".\"raw\"::jsonb -> 'collector') = 'object' THEN (\"events\".\"raw\"::jsonb -> 'collector') END"
+            "CASE WHEN json_typeof(\"events\".\"raw\"::json -> 'collector') = 'object' THEN (\"events\".\"raw\"::json -> 'collector')::text END"
         );
 
         let custom_other_revision = json!({

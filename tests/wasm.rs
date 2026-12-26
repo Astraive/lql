@@ -300,3 +300,37 @@ fn wasm_complete_enforces_compile_limits() {
     assert!(!diags.is_empty());
     assert_eq!(diags[0].get("code").and_then(Value::as_str), Some("LQL005"));
 }
+
+#[wasm_bindgen_test]
+fn wasm_exports_reject_chained_duplicate_wildcards() {
+    let project_176 = format!(
+        "from events{}",
+        " | project *, *, *, *, *, *, *, *".repeat(5)
+    );
+    let distinct_165 = format!("from events{}", " | distinct *, *, *, *".repeat(7));
+    let project_242 = format!(
+        "from events{}",
+        " | project *, *, *, *, *, *, *, *".repeat(7)
+    );
+
+    for query in [&project_176, &distinct_165, &project_242] {
+        for err in [
+            lql::wasm::compile(query, JsValue::UNDEFINED)
+                .expect_err("wasm::compile must reject chained wildcards"),
+            lql::wasm::check(query, JsValue::UNDEFINED)
+                .expect_err("wasm::check must reject chained wildcards"),
+            lql::wasm::compile_to_duckdb(query)
+                .expect_err("wasm::compile_to_duckdb must reject chained wildcards"),
+            lql::wasm::compile_to_clickhouse(query)
+                .expect_err("wasm::compile_to_clickhouse must reject chained wildcards"),
+            lql::wasm::compile_to_postgres(query)
+                .expect_err("wasm::compile_to_postgres must reject chained wildcards"),
+            lql::wasm::validate(query).expect_err("wasm::validate must reject chained wildcards"),
+        ] {
+            let diags = parse_js_diagnostics(err.clone());
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].get("code").and_then(Value::as_str), Some("LQL103"));
+            assert_diagnostic_js_spans_valid(query, err);
+        }
+    }
+}

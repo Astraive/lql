@@ -426,6 +426,7 @@ pub(crate) fn check_parsed_with_options_and_budget(
         &options.policy,
         &options.language_version,
         options.offset,
+        limits.max_relation_columns,
         input,
         &parsed.token_spans,
         &node_spans,

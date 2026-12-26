@@ -1,7 +1,7 @@
 use crate::ast::*;
 use crate::compiler::Target;
 use crate::error::{Diagnostic, DiagnosticBundle, LqlError, Span};
-use crate::limits::CompileBudget;
+use crate::limits::{CompileBudget, DEFAULT_MAX_RELATION_COLUMNS};
 use crate::schema::{field_paths_overlap, FieldType, Schema};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -535,6 +535,7 @@ struct AnalysisContext<'a> {
     policy: &'a QueryPolicy,
     language_version: &'a str,
     offset: Option<usize>,
+    max_relation_columns: usize,
 }
 
 impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
@@ -545,6 +546,7 @@ impl<'a> From<&'a AnalysisOptions> for AnalysisContext<'a> {
             policy: &options.policy,
             language_version: options.language_version.as_str(),
             offset: options.offset,
+            max_relation_columns: DEFAULT_MAX_RELATION_COLUMNS,
         }
     }
 }
@@ -569,18 +571,22 @@ pub fn analyze_with_spans(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_with_node_spans_and_budget(
     pipeline: &Pipeline,
     options: &AnalysisOptions,
+    max_relation_columns: usize,
     source: &str,
     token_spans: &[Span],
     node_spans: &NodeSpans,
     synthetic_statement_index: Option<usize>,
     budget: &mut CompileBudget,
 ) -> Result<TypedPipeline, DiagnosticBundle> {
+    let mut ctx = AnalysisContext::from(options);
+    ctx.max_relation_columns = max_relation_columns;
     analyze_internal(
         pipeline,
-        AnalysisContext::from(options),
+        ctx,
         source,
         token_spans,
         Some(node_spans),
@@ -597,6 +603,7 @@ pub(crate) fn analyze_with_node_spans_and_schema(
     policy: &QueryPolicy,
     language_version: &str,
     offset: Option<usize>,
+    max_relation_columns: usize,
     source: &str,
     token_spans: &[Span],
     node_spans: &NodeSpans,
@@ -611,6 +618,7 @@ pub(crate) fn analyze_with_node_spans_and_schema(
             policy,
             language_version,
             offset,
+            max_relation_columns,
         },
         source,
         token_spans,
@@ -636,6 +644,7 @@ fn analyze_internal(
         options.policy,
         options.language_version,
         options.offset,
+        options.max_relation_columns,
         source,
         token_spans,
         node_spans,
@@ -652,6 +661,7 @@ pub(crate) fn analyze_borrowed(
     policy: &QueryPolicy,
     language_version: &str,
     offset: Option<usize>,
+    max_relation_columns: usize,
     source: &str,
     token_spans: &[Span],
     node_spans: Option<&NodeSpans>,
@@ -750,7 +760,7 @@ pub(crate) fn analyze_borrowed(
     } else {
         all_columns
     };
-    let mut column_index = ColumnIndex::from_columns(&columns);
+    let mut column_index = ColumnIndex::from_columns(&columns, budget)?;
     let physical_columns = columns
         .iter()
         .filter_map(|column| {
@@ -814,7 +824,7 @@ pub(crate) fn analyze_borrowed(
                             column
                         })
                         .collect();
-                    let scope_index = ColumnIndex::from_columns(&scope_columns);
+                    let scope_index = ColumnIndex::from_columns(&scope_columns, budget)?;
                     type_expr(expr, &scope_index, target, spans, budget)?
                 } else {
                     type_expr(expr, &column_index, target, spans, budget)?
@@ -850,6 +860,22 @@ pub(crate) fn analyze_borrowed(
                     }
                 }
                 let typed = type_expr(expr, &column_index, target, spans, budget)?;
+                let next_width = if column_index.contains_key(name.as_str()) {
+                    columns
+                        .iter()
+                        .filter(|c| c.name != *name)
+                        .count()
+                        .saturating_add(1)
+                } else {
+                    columns.len().saturating_add(1)
+                };
+                if next_width > max_relation_columns {
+                    return Err(relation_column_limit_error(
+                        next_width,
+                        max_relation_columns,
+                        name_span,
+                    ));
+                }
                 columns.retain(|c| c.name != *name);
                 columns.push(TypedColumn {
                     name: name.clone(),
@@ -870,9 +896,10 @@ pub(crate) fn analyze_borrowed(
                     .iter()
                     .map(|expr| type_expr(expr, &column_index, target, spans, budget))
                     .collect::<Result<Vec<_>, _>>()?;
-                let projected = projection_columns(&typed, &columns, "project");
+                let projected =
+                    projection_columns(&typed, &columns, "project", max_relation_columns, budget)?;
                 columns = projected.clone();
-                column_index = ColumnIndex::from_columns(&columns);
+                column_index = ColumnIndex::from_columns(&columns, budget)?;
                 RelationNode::Project {
                     input: Box::new(root),
                     expressions: typed,
@@ -884,9 +911,10 @@ pub(crate) fn analyze_borrowed(
                     .iter()
                     .map(|e| type_expr(e, &column_index, target, spans, budget))
                     .collect::<Result<Vec<_>, _>>()?;
-                let output = projection_columns(&typed, &columns, "distinct");
+                let output =
+                    projection_columns(&typed, &columns, "distinct", max_relation_columns, budget)?;
                 columns = output.clone();
-                column_index = ColumnIndex::from_columns(&columns);
+                column_index = ColumnIndex::from_columns(&columns, budget)?;
                 RelationNode::Distinct {
                     input: Box::new(root),
                     expressions: typed,
@@ -894,6 +922,17 @@ pub(crate) fn analyze_borrowed(
                 }
             }
             Statement::Summarize { aggregations, by } => {
+                let projected_width = by.len().saturating_add(aggregations.len());
+                if projected_width > max_relation_columns {
+                    let span = node_spans
+                        .and_then(|nodes| nodes.statements.get(statement_index))
+                        .map_or_else(|| Span::empty(0), |statement| statement.span);
+                    return Err(relation_column_limit_error(
+                        projected_width,
+                        max_relation_columns,
+                        span,
+                    ));
+                }
                 let typed_args = aggregations
                     .iter()
                     .map(|aggregation| {
@@ -966,7 +1005,7 @@ pub(crate) fn analyze_borrowed(
                     });
                 }
                 columns = output.clone();
-                column_index = ColumnIndex::from_columns(&columns);
+                column_index = ColumnIndex::from_columns(&columns, budget)?;
                 RelationNode::Aggregate {
                     input: Box::new(root),
                     aggregations: typed_aggs,
@@ -1063,7 +1102,7 @@ pub(crate) fn analyze_borrowed(
                     },
                 ];
                 columns = output.clone();
-                column_index = ColumnIndex::from_columns(&columns);
+                column_index = ColumnIndex::from_columns(&columns, budget)?;
                 RelationNode::TimeSeries {
                     input: Box::new(root),
                     interval: interval.clone(),
@@ -1089,7 +1128,7 @@ pub(crate) fn analyze_borrowed(
                 })
                 .collect();
             columns = permitted_columns.clone();
-            column_index = ColumnIndex::from_columns(&columns);
+            column_index = ColumnIndex::from_columns(&columns, budget)?;
             root = RelationNode::Project {
                 input: Box::new(root),
                 expressions,
@@ -1505,9 +1544,14 @@ struct ColumnIndex {
 }
 
 impl ColumnIndex {
-    fn from_columns(columns: &[TypedColumn]) -> Self {
+    fn from_columns(
+        columns: &[TypedColumn],
+        budget: &mut CompileBudget,
+    ) -> Result<Self, DiagnosticBundle> {
+        budget.check().map_err(|error| error.bundle())?;
         let mut entries = HashMap::with_capacity(columns.len());
         for column in columns {
+            budget.check().map_err(|error| error.bundle())?;
             entries
                 .entry(column.name.clone())
                 .and_modify(|entry| *entry = ColumnEntry::Ambiguous)
@@ -1516,7 +1560,7 @@ impl ColumnIndex {
                     nullable: column.nullable,
                 });
         }
-        Self { entries }
+        Ok(Self { entries })
     }
 
     fn get(&self, name: &str) -> Option<&ColumnEntry> {
@@ -2088,15 +2132,58 @@ fn duplicate_column_name(columns: &[TypedColumn]) -> Option<&str> {
     })
 }
 
+fn relation_column_limit_error(count: usize, max_columns: usize, span: Span) -> DiagnosticBundle {
+    DiagnosticBundle::one(Diagnostic::error(
+        "LQL004",
+        format!(
+            "projected relation column count ({count}) exceeds the configured limit of {max_columns}"
+        ),
+        Some(span),
+    ))
+}
+
 fn projection_columns(
     expressions: &[TypedExpr],
     input_columns: &[TypedColumn],
     origin: &str,
-) -> Vec<TypedColumn> {
-    let mut columns = Vec::new();
+    max_relation_columns: usize,
+    budget: &mut CompileBudget,
+) -> Result<Vec<TypedColumn>, DiagnosticBundle> {
+    let mut seen_wildcard = false;
+    let mut projected_width = 0usize;
     for expr in expressions {
+        budget.check().map_err(|error| error.bundle())?;
         if expr.expr.is_wildcard() {
-            columns.extend(input_columns.iter().cloned());
+            if seen_wildcard {
+                return Err(type_error_at(
+                    &format!(
+                        "duplicate wildcard '*' in {origin} stage; at most one wildcard is allowed per stage"
+                    ),
+                    expr.span,
+                ));
+            }
+            seen_wildcard = true;
+            projected_width = projected_width.saturating_add(input_columns.len());
+        } else {
+            projected_width = projected_width.saturating_add(1);
+        }
+        if projected_width > max_relation_columns {
+            return Err(relation_column_limit_error(
+                projected_width,
+                max_relation_columns,
+                expr.span,
+            ));
+        }
+    }
+
+    let mut columns = Vec::with_capacity(projected_width);
+    for expr in expressions {
+        budget.check().map_err(|error| error.bundle())?;
+        if expr.expr.is_wildcard() {
+            for column in input_columns {
+                budget.check().map_err(|error| error.bundle())?;
+                columns.push(column.clone());
+            }
         } else {
             columns.push(TypedColumn {
                 name: expr
@@ -2109,7 +2196,7 @@ fn projection_columns(
             });
         }
     }
-    columns
+    Ok(columns)
 }
 fn expression_name(expr: &Expr) -> String {
     match expr {
@@ -2804,6 +2891,7 @@ mod policy_tests {
                 let err = analyze_with_node_spans_and_budget(
                     &pipeline,
                     &options,
+                    DEFAULT_MAX_RELATION_COLUMNS,
                     "",
                     &[],
                     &node_spans,
@@ -2950,6 +3038,7 @@ mod policy_tests {
         let typed = analyze_with_node_spans_and_budget(
             &parsed.pipeline,
             &options,
+            DEFAULT_MAX_RELATION_COLUMNS,
             source,
             &parsed.token_spans,
             &parsed.node_spans,
@@ -2997,5 +3086,182 @@ mod policy_tests {
         let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["collector", "environment", "event_id", "level"]);
         assert_eq!(physical_columns.len(), 4);
+    }
+
+    #[test]
+    fn duplicate_wildcard_rejected_with_span_on_duplicate() {
+        for (stage, query) in [
+            ("project", "from events | project *, svc = service, *"),
+            ("distinct", "from events | distinct *, service, *"),
+        ] {
+            let err = crate::analyze_source(query, &AnalysisOptions::duckdb())
+                .expect_err("duplicate wildcard must be rejected");
+            assert_eq!(err.diagnostics.len(), 1);
+            assert_eq!(err.diagnostics[0].code, "LQL103");
+            assert!(
+                err.diagnostics[0].message.contains("duplicate wildcard")
+                    && err.diagnostics[0].message.contains(stage),
+                "unexpected message: {}",
+                err.diagnostics[0].message
+            );
+            let span = err.diagnostics[0]
+                .primary_span
+                .expect("duplicate wildcard must have primary span");
+            let expected_start = query.rfind('*').unwrap();
+            assert_eq!(span, Span::new(expected_start, expected_start + 1));
+            assert_eq!(&query[span.start..span.end], "*");
+        }
+    }
+
+    #[test]
+    fn chained_wildcard_oom_queries_fail_fast_with_structured_diagnostic() {
+        let project_176 = format!(
+            "from events{}",
+            " | project *, *, *, *, *, *, *, *".repeat(5)
+        );
+        assert_eq!(project_176.len(), 176);
+
+        let distinct_165 = format!("from events{}", " | distinct *, *, *, *".repeat(7));
+        assert_eq!(distinct_165.len(), 165);
+
+        let project_242 = format!(
+            "from events{}",
+            " | project *, *, *, *, *, *, *, *".repeat(7)
+        );
+        assert_eq!(project_242.len(), 242);
+
+        for query in [&project_176, &distinct_165, &project_242] {
+            let err = crate::analyze_source(query, &AnalysisOptions::duckdb())
+                .expect_err("chained wildcard query must fail analysis");
+            assert_eq!(err.diagnostics[0].code, "LQL103");
+            let span = err.diagnostics[0]
+                .primary_span
+                .expect("diagnostic must carry duplicate wildcard span");
+            assert_eq!(&query[span.start..span.end], "*");
+
+            let compile_err = crate::compile_with_options(query, &crate::CompileOptions::duckdb())
+                .expect_err("chained wildcard query must fail compilation");
+            assert_eq!(compile_err.diagnostics[0].code, "LQL103");
+        }
+    }
+
+    #[test]
+    fn max_relation_columns_enforced_across_project_distinct_extend_and_summarize() {
+        let tight = crate::CompileLimits {
+            max_relation_columns: 2,
+            ..crate::CompileLimits::default()
+        };
+
+        // Explicit projection within limit succeeds; exceeding limit fails with LQL004.
+        assert!(crate::analyze_source_with_limits(
+            "from events | project service, level",
+            &AnalysisOptions::duckdb(),
+            &tight,
+        )
+        .is_ok());
+
+        let err = crate::analyze_source_with_limits(
+            "from events | project service, level, message",
+            &AnalysisOptions::duckdb(),
+            &tight,
+        )
+        .expect_err("3 projected columns must exceed max_relation_columns=2");
+        assert_eq!(err.diagnostics[0].code, "LQL004");
+        let span = err.diagnostics[0].primary_span.unwrap();
+        assert_eq!(
+            &"from events | project service, level, message"[span.start..span.end],
+            "message"
+        );
+
+        // Single wildcard expanding 85 columns exceeds max_relation_columns=2 before cloning.
+        for query in ["from events | project *", "from events | distinct *"] {
+            let err = crate::analyze_source_with_limits(query, &AnalysisOptions::duckdb(), &tight)
+                .expect_err("wildcard expansion must respect max_relation_columns");
+            assert_eq!(err.diagnostics[0].code, "LQL004");
+            let span = err.diagnostics[0].primary_span.unwrap();
+            assert_eq!(&query[span.start..span.end], "*");
+        }
+
+        // Extend adding a new column above max_relation_columns fails; replacing existing stays within limit.
+        let err = crate::analyze_source_with_limits(
+            "from events | project service, level | extend extra = 1",
+            &AnalysisOptions::duckdb(),
+            &tight,
+        )
+        .expect_err("extend growing width from 2 to 3 must exceed max_relation_columns=2");
+        assert_eq!(err.diagnostics[0].code, "LQL004");
+
+        assert!(crate::analyze_source_with_limits(
+            "from events | project service, level | extend service = \"api\"",
+            &AnalysisOptions::duckdb(),
+            &tight,
+        )
+        .is_ok());
+
+        // Summarize producing more than max_relation_columns fails before allocation.
+        let err = crate::analyze_source_with_limits(
+            "from events | summarize count(), avg(duration_ms) by service",
+            &AnalysisOptions::duckdb(),
+            &tight,
+        )
+        .expect_err("summarize with 3 output columns must exceed max_relation_columns=2");
+        assert_eq!(err.diagnostics[0].code, "LQL004");
+    }
+
+    #[test]
+    fn field_policy_wildcard_rejection_keeps_priority_over_duplicate_wildcard() {
+        let mut options = AnalysisOptions::duckdb();
+        options.policy.allowed_fields = vec!["service".to_string()];
+        let err = crate::analyze_source("from events | project *, *", &options)
+            .expect_err("field policy must reject wildcard projection");
+        assert_eq!(err.diagnostics[0].code, "LQL123");
+    }
+
+    #[test]
+    fn single_wildcard_projection_compiles_for_duckdb_and_clickhouse() {
+        let query = "from events | project *, svc = service";
+        let duckdb = crate::compile_with_options(query, &crate::CompileOptions::duckdb())
+            .expect("single wildcard with alias must compile for DuckDB");
+        let clickhouse = crate::compile_with_options(query, &crate::CompileOptions::clickhouse())
+            .expect("single wildcard with alias must compile for ClickHouse");
+        assert_eq!(duckdb.output_schema.len(), clickhouse.output_schema.len());
+        assert_eq!(
+            duckdb.output_schema.last().map(|c| c.name.as_str()),
+            Some("svc")
+        );
+        assert!(duckdb.sql.contains("SELECT *,") && duckdb.sql.contains("AS \"svc\""));
+        assert!(clickhouse.sql.contains("SELECT *,") && clickhouse.sql.contains("AS `svc`"));
+    }
+
+    #[test]
+    fn compile_budget_triggers_lql124_in_projection_columns_and_column_index() {
+        let input_columns = schema_columns(&Schema::default_for(Target::DuckDB));
+        assert!(input_columns.len() >= 80);
+
+        // Tight budget triggers LQL124 inside ColumnIndex::from_columns.
+        let mut tight_index_budget = CompileBudget::with_step_budget(5, 10);
+        let err = ColumnIndex::from_columns(&input_columns, &mut tight_index_budget)
+            .err()
+            .expect("tight step budget must expire in ColumnIndex::from_columns");
+        assert_eq!(err.diagnostics[0].code, "LQL124");
+
+        // Tight budget triggers LQL124 inside projection_columns while expanding wildcard.
+        let wildcard_expr = vec![TypedExpr {
+            expr: Expr::Wildcard,
+            field_type: ValueType::Unknown,
+            nullable: true,
+            symbol: Some("*".to_string()),
+            span: Span::new(0, 1),
+        }];
+        let mut tight_proj_budget = CompileBudget::with_step_budget(5, 10);
+        let err = projection_columns(
+            &wildcard_expr,
+            &input_columns,
+            "project",
+            DEFAULT_MAX_RELATION_COLUMNS,
+            &mut tight_proj_budget,
+        )
+        .expect_err("tight step budget must expire in projection_columns");
+        assert_eq!(err.diagnostics[0].code, "LQL124");
     }
 }

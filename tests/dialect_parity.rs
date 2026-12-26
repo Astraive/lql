@@ -115,32 +115,36 @@ fn nested_and_typed_raw_json_fields_render_golden_sql_across_targets() {
         QueryPolicy::default(),
     )
     .unwrap();
+    assert_eq!(duckdb.sql.matches("json_valid(").count(), 1);
     assert!(duckdb.sql.contains(
-        r#"CASE WHEN json_valid("events"."raw") THEN json_extract_string("events"."raw", '$.deployment.environment') END AS "deployment.environment""#
+        r#"CASE WHEN json_valid("events"."raw") THEN CAST("events"."raw" AS JSON) END AS "__lql_raw_0""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.delivery_attempts') AS BIGINT) END AS "delivery_attempts""#
+        r#"json_extract_string(__lql_raw_scan."__lql_raw_0", '$.deployment.environment') AS "deployment.environment""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.latency.p99_ms') AS DOUBLE) END AS "latency.p99_ms""#
+        r#"TRY_CAST(json_extract_string(__lql_raw_scan."__lql_raw_0", '$.delivery_attempts') AS BIGINT) AS "delivery_attempts""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.billing.amount') AS DECIMAL(38, 9)) END AS "billing.amount""#
+        r#"TRY_CAST(json_extract_string(__lql_raw_scan."__lql_raw_0", '$.latency.p99_ms') AS DOUBLE) AS "latency.p99_ms""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.error.retriable') AS BOOLEAN) END AS "error.retriable""#
+        r#"TRY_CAST(json_extract_string(__lql_raw_scan."__lql_raw_0", '$.billing.amount') AS DECIMAL(38, 9)) AS "billing.amount""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract_string("events"."raw", '$.meta.ingested_at') AS TIMESTAMPTZ) END AS "meta.ingested_at""#
+        r#"TRY_CAST(json_extract_string(__lql_raw_scan."__lql_raw_0", '$.error.retriable') AS BOOLEAN) AS "error.retriable""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CASE WHEN json_valid("events"."raw") THEN CASE WHEN json_type(json_extract("events"."raw", '$.attrs')) = 'OBJECT' THEN json_extract("events"."raw", '$.attrs') END END AS "attrs""#
+        r#"TRY_CAST(json_extract_string(__lql_raw_scan."__lql_raw_0", '$.meta.ingested_at') AS TIMESTAMPTZ) AS "meta.ingested_at""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CASE WHEN json_valid("events"."raw") THEN TRY_CAST(json_extract("events"."raw", '$.checkpoints') AS JSON[]) END AS "checkpoints""#
+        r#"CASE WHEN json_type(__lql_raw_scan."__lql_raw_0", '$.attrs') = 'OBJECT' THEN json_extract(__lql_raw_scan."__lql_raw_0", '$.attrs') END AS "attrs""#
     ));
     assert!(duckdb.sql.contains(
-        r#"CASE WHEN json_valid("events"."raw") THEN json_extract_string("events"."raw", '$.source.sdk') END AS "source.sdk""#
+        r#"TRY_CAST(json_extract(__lql_raw_scan."__lql_raw_0", '$.checkpoints') AS JSON[]) AS "checkpoints""#
+    ));
+    assert!(duckdb.sql.contains(
+        r#"json_extract_string(__lql_raw_scan."__lql_raw_0", '$.source.sdk') AS "source.sdk""#
     ));
 
     let clickhouse = render_query_with_options(
@@ -152,32 +156,42 @@ fn nested_and_typed_raw_json_fields_render_golden_sql_across_targets() {
         QueryPolicy::default(),
     )
     .unwrap();
+    assert_eq!(
+        clickhouse
+            .sql
+            .matches("JSONExtractKeysAndValuesRaw(")
+            .count(),
+        1
+    );
     assert!(clickhouse.sql.contains(
-        "JSONExtract(`events`.`raw`, 'deployment', 'environment', 'Nullable(String)') AS `deployment.environment`"
+        "CAST(JSONExtractKeysAndValuesRaw(coalesce(`events`.`raw`, '')) AS Map(String, String)) AS `__lql_raw_0`"
     ));
     assert!(clickhouse.sql.contains(
-        "JSONExtract(`events`.`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
+        "JSONExtract(__lql_raw_scan.`__lql_raw_0`['deployment'], 'environment', 'Nullable(String)') AS `deployment.environment`"
     ));
     assert!(clickhouse.sql.contains(
-        "JSONExtract(`events`.`raw`, 'latency', 'p99_ms', 'Nullable(Float64)') AS `latency.p99_ms`"
+        "JSONExtract(__lql_raw_scan.`__lql_raw_0`['delivery_attempts'], 'Nullable(Int64)') AS `delivery_attempts`"
     ));
     assert!(clickhouse.sql.contains(
-        "toDecimal128OrNull(JSONExtractRaw(`events`.`raw`, 'billing', 'amount'), 9) AS `billing.amount`"
+        "JSONExtract(__lql_raw_scan.`__lql_raw_0`['latency'], 'p99_ms', 'Nullable(Float64)') AS `latency.p99_ms`"
     ));
     assert!(clickhouse.sql.contains(
-        "JSONExtract(`events`.`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
+        "toDecimal128OrNull(JSONExtractRaw(__lql_raw_scan.`__lql_raw_0`['billing'], 'amount'), 9) AS `billing.amount`"
     ));
     assert!(clickhouse.sql.contains(
-        "parseDateTime64BestEffortOrNull(JSONExtract(`events`.`raw`, 'meta', 'ingested_at', 'Nullable(String)'), 3) AS `meta.ingested_at`"
+        "JSONExtract(__lql_raw_scan.`__lql_raw_0`['error'], 'retriable', 'Nullable(Bool)') AS `error.retriable`"
     ));
     assert!(clickhouse.sql.contains(
-        "if(JSONType(`events`.`raw`, 'attrs') = 'Object', JSONExtractRaw(`events`.`raw`, 'attrs'), NULL) AS `attrs`"
+        "parseDateTime64BestEffortOrNull(JSONExtract(__lql_raw_scan.`__lql_raw_0`['meta'], 'ingested_at', 'Nullable(String)'), 3) AS `meta.ingested_at`"
     ));
     assert!(clickhouse.sql.contains(
-        "if(JSONType(`events`.`raw`, 'checkpoints') = 'Array', JSONExtractRaw(`events`.`raw`, 'checkpoints'), NULL) AS `checkpoints`"
+        "if(JSONType(__lql_raw_scan.`__lql_raw_0`['attrs']) = 'Object', __lql_raw_scan.`__lql_raw_0`['attrs'], NULL) AS `attrs`"
     ));
     assert!(clickhouse.sql.contains(
-        "multiIf(NOT JSONHas(`events`.`raw`, 'source', 'sdk') OR JSONType(`events`.`raw`, 'source', 'sdk') = 'Null', NULL, JSONType(`events`.`raw`, 'source', 'sdk') = 'String', JSONExtractString(`events`.`raw`, 'source', 'sdk'), JSONExtractRaw(`events`.`raw`, 'source', 'sdk')) AS `source.sdk`"
+        "if(JSONType(__lql_raw_scan.`__lql_raw_0`['checkpoints']) = 'Array', __lql_raw_scan.`__lql_raw_0`['checkpoints'], NULL) AS `checkpoints`"
+    ));
+    assert!(clickhouse.sql.contains(
+        "multiIf(NOT JSONHas(__lql_raw_scan.`__lql_raw_0`['source'], 'sdk') OR JSONType(__lql_raw_scan.`__lql_raw_0`['source'], 'sdk') = 'Null', NULL, JSONType(__lql_raw_scan.`__lql_raw_0`['source'], 'sdk') = 'String', JSONExtractString(__lql_raw_scan.`__lql_raw_0`['source'], 'sdk'), JSONExtractRaw(__lql_raw_scan.`__lql_raw_0`['source'], 'sdk')) AS `source.sdk`"
     ));
 
     let postgres = render_query_with_options(
@@ -189,33 +203,37 @@ fn nested_and_typed_raw_json_fields_render_golden_sql_across_targets() {
         QueryPolicy::default(),
     )
     .unwrap();
+    assert_eq!(postgres.sql.matches("::jsonb").count(), 1);
+    assert!(postgres
+        .sql
+        .contains(r#""events"."raw"::jsonb AS "__lql_raw_0""#));
     assert!(postgres.sql.contains(
-        r#"("events"."raw"::jsonb -> 'deployment' ->> 'environment') AS "deployment.environment""#
+        r#"(__lql_raw_scan."__lql_raw_0" -> 'deployment' ->> 'environment') AS "deployment.environment""#
     ));
     assert!(postgres.sql.contains(
-        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'delivery_attempts') = 'number' AND ("events"."raw"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN ("events"."raw"::jsonb ->> 'delivery_attempts')::bigint END AS "delivery_attempts""#
+        r#"CASE WHEN jsonb_typeof(__lql_raw_scan."__lql_raw_0" -> 'delivery_attempts') = 'number' AND (__lql_raw_scan."__lql_raw_0" ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (__lql_raw_scan."__lql_raw_0" ->> 'delivery_attempts')::bigint END AS "delivery_attempts""#
     ));
     assert!(postgres.sql.contains(
-        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'latency' -> 'p99_ms') = 'number' THEN ("events"."raw"::jsonb -> 'latency' ->> 'p99_ms')::float8 END AS "latency.p99_ms""#
+        r#"CASE WHEN jsonb_typeof(__lql_raw_scan."__lql_raw_0" -> 'latency' -> 'p99_ms') = 'number' THEN (__lql_raw_scan."__lql_raw_0" -> 'latency' ->> 'p99_ms')::float8 END AS "latency.p99_ms""#
     ));
     assert!(postgres.sql.contains(
-        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'billing' -> 'amount') = 'number' THEN ("events"."raw"::jsonb -> 'billing' ->> 'amount')::numeric END AS "billing.amount""#
+        r#"CASE WHEN jsonb_typeof(__lql_raw_scan."__lql_raw_0" -> 'billing' -> 'amount') = 'number' THEN (__lql_raw_scan."__lql_raw_0" -> 'billing' ->> 'amount')::numeric END AS "billing.amount""#
     ));
     assert!(postgres.sql.contains(
-        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'error' -> 'retriable') = 'boolean' THEN ("events"."raw"::jsonb -> 'error' ->> 'retriable')::boolean END AS "error.retriable""#
+        r#"CASE WHEN jsonb_typeof(__lql_raw_scan."__lql_raw_0" -> 'error' -> 'retriable') = 'boolean' THEN (__lql_raw_scan."__lql_raw_0" -> 'error' ->> 'retriable')::boolean END AS "error.retriable""#
     ));
     assert!(postgres.sql.contains(
-        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'meta' -> 'ingested_at') = 'string' AND ("events"."raw"::jsonb -> 'meta' ->> 'ingested_at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?$' THEN ("events"."raw"::jsonb -> 'meta' ->> 'ingested_at')::timestamptz END AS "meta.ingested_at""#
+        r#"CASE WHEN jsonb_typeof(__lql_raw_scan."__lql_raw_0" -> 'meta' -> 'ingested_at') = 'string' AND (__lql_raw_scan."__lql_raw_0" -> 'meta' ->> 'ingested_at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?$' THEN (__lql_raw_scan."__lql_raw_0" -> 'meta' ->> 'ingested_at')::timestamptz END AS "meta.ingested_at""#
     ));
     assert!(postgres.sql.contains(
-        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'attrs') = 'object' THEN ("events"."raw"::jsonb -> 'attrs') END AS "attrs""#
+        r#"CASE WHEN jsonb_typeof(__lql_raw_scan."__lql_raw_0" -> 'attrs') = 'object' THEN (__lql_raw_scan."__lql_raw_0" -> 'attrs') END AS "attrs""#
     ));
     assert!(postgres.sql.contains(
-        r#"CASE WHEN jsonb_typeof("events"."raw"::jsonb -> 'checkpoints') = 'array' THEN ("events"."raw"::jsonb -> 'checkpoints') END AS "checkpoints""#
+        r#"CASE WHEN jsonb_typeof(__lql_raw_scan."__lql_raw_0" -> 'checkpoints') = 'array' THEN (__lql_raw_scan."__lql_raw_0" -> 'checkpoints') END AS "checkpoints""#
     ));
     assert!(postgres
         .sql
-        .contains(r#"("events"."raw"::jsonb -> 'source' ->> 'sdk') AS "source.sdk""#));
+        .contains(r#"(__lql_raw_scan."__lql_raw_0" -> 'source' ->> 'sdk') AS "source.sdk""#));
 }
 
 // ── Requirement 3: Aggregate group aliases & ClickHouse parameter dedup ─────

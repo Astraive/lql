@@ -790,14 +790,36 @@ mod tests {
         let response: Value = serde_json::from_slice(&output).unwrap();
         assert!(response["error"].is_null(), "unexpected error: {response}");
         let sql = response["result"]["plan"]["sql"].as_str().unwrap();
+        assert_eq!(
+            sql.matches("loza_decrypt_raw(").count(),
+            1,
+            "expected single raw_decrypt_function call: {sql}"
+        );
+        assert_eq!(
+            sql.matches("json_valid(").count(),
+            1,
+            "expected single json_valid guard: {sql}"
+        );
         assert!(
-            sql.contains("json_extract_string(loza_decrypt_raw(\"events\".\"raw\"), '$.message')"),
+            !sql.contains("json_valid(\"events\".\"raw\")"),
+            "json_valid must not inspect ciphertext: {sql}"
+        );
+        assert!(
+            sql.contains("loza_decrypt_raw(\"events\".\"raw\") AS \"__lql_raw_text_0\""),
             "sql: {sql}"
         );
         assert!(
             sql.contains(
-                "json_extract_string(loza_decrypt_raw(\"events\".\"raw\"), '$.error.type')"
+                "CASE WHEN json_valid(__lql_raw_dec.\"__lql_raw_text_0\") THEN CAST(__lql_raw_dec.\"__lql_raw_text_0\" AS JSON) END AS \"__lql_raw_0\""
             ),
+            "sql: {sql}"
+        );
+        assert!(
+            sql.contains("json_extract_string(__lql_raw_scan.\"__lql_raw_0\", '$.message')"),
+            "sql: {sql}"
+        );
+        assert!(
+            sql.contains("json_extract_string(__lql_raw_scan.\"__lql_raw_0\", '$.error.type')"),
             "sql: {sql}"
         );
         assert!(sql.contains("\"events\".\"collector\""), "sql: {sql}");

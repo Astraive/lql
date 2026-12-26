@@ -1812,3 +1812,247 @@ fn live_three_engine_floating_remainder_value_parity() {
     let nested_pg_rem: f64 = nested_pg_row.get(0);
     assert_eq!(nested_pg_rem.to_bits(), nested_duck_rem.to_bits());
 }
+
+#[test]
+fn live_duckdb_encrypted_raw_decrypt_and_json_valid_on_decrypted_payload() {
+    use duckdb::Connection;
+    use lql::{QueryPolicy, Schema, Target};
+    use serde_json::{json, Value};
+
+    let conn = Connection::open_in_memory().expect("open in-memory DuckDB");
+    conn.execute_batch(
+        r#"
+        CREATE MACRO loza_decrypt_raw(v) AS
+            CASE
+                WHEN v IS NULL THEN NULL
+                WHEN starts_with(v, 'enc:') THEN substr(v, 5)
+                ELSE v
+            END;
+        CREATE TABLE encrypted_events (
+            event_id VARCHAR NOT NULL,
+            level VARCHAR NOT NULL,
+            raw VARCHAR
+        );
+        "#,
+    )
+    .expect("create macro and table");
+
+    let valid_payload = json!({
+        "collector": {"slug": "acme"},
+        "message": "secret order placed",
+        "delivery_attempts": 7,
+        "error": {"code": "E_PAY", "retriable": true},
+        "attrs": {"region": "us-east"}
+    })
+    .to_string();
+
+    conn.execute(
+        "INSERT INTO encrypted_events (event_id, level, raw) VALUES (?, ?, ?)",
+        duckdb::params!["evt-valid", "error", format!("enc:{valid_payload}")],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO encrypted_events (event_id, level, raw) VALUES (?, ?, ?)",
+        duckdb::params!["evt-malformed", "error", "enc:{not-valid-json"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO encrypted_events (event_id, level, raw) VALUES (?, ?, ?)",
+        duckdb::params!["evt-empty", "error", "enc:"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO encrypted_events (event_id, level, raw) VALUES (?, ?, ?)",
+        duckdb::params!["evt-null", "error", Option::<String>::None],
+    )
+    .unwrap();
+
+    let schema_doc = json!({
+        "schema_version": "v1",
+        "sources": {
+            "events": {
+                "physical": "encrypted_events",
+                "raw_decrypt_function": "loza_decrypt_raw",
+                "fields": [
+                    {"name": "event_id", "field_type": "string", "nullable": false, "physical": {"column": "event_id", "storage": "projection"}},
+                    {"name": "level", "field_type": "string", "nullable": false, "physical": {"column": "level", "storage": "projection"}},
+                    {"name": "collector", "field_type": "object", "nullable": true, "structured": true, "physical": {"column": "raw", "storage": "raw"}},
+                    {"name": "message", "field_type": "string", "nullable": true, "physical": {"column": "raw", "storage": "raw"}},
+                    {"name": "delivery_attempts", "field_type": "int", "nullable": true, "physical": {"column": "raw", "storage": "raw"}},
+                    {"name": "error.code", "field_type": "string", "nullable": true, "physical": {"column": "raw", "storage": "raw"}},
+                    {"name": "error.retriable", "field_type": "bool", "nullable": true, "physical": {"column": "raw", "storage": "raw"}},
+                    {"name": "attrs", "field_type": "object", "nullable": true, "structured": true, "physical": {"column": "raw", "storage": "raw"}}
+                ]
+            }
+        }
+    });
+    let schema = Schema::from_document(&schema_doc, "events").expect("valid schema");
+
+    // 1. Unscoped query over encrypted, malformed, empty, and NULL raw rows.
+    let plan = lql::render_query_with_options(
+        r#"from events | where level = "error" | sort event_id asc | project event_id, message, delivery_attempts, error.code, error.retriable, attrs.region"#,
+        Target::DuckDB,
+        &Value::Null,
+        &Value::Null,
+        schema.clone(),
+        QueryPolicy::default(),
+    )
+    .expect("compile DuckDB encrypted raw query");
+
+    assert_eq!(
+        plan.sql.matches("loza_decrypt_raw(").count(),
+        1,
+        "{}",
+        plan.sql
+    );
+    assert_eq!(plan.sql.matches("json_valid(").count(), 1, "{}", plan.sql);
+    assert!(
+        !plan
+            .sql
+            .contains("json_valid(\"encrypted_events\".\"raw\")"),
+        "json_valid must not run on ciphertext: {}",
+        plan.sql
+    );
+
+    type EncryptedRow = (
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<bool>,
+        Option<String>,
+    );
+    let mut stmt = conn.prepare(&plan.sql).expect("prepare DuckDB SQL");
+    let rows: Vec<EncryptedRow> = stmt
+        .query_map(duckdb::params!["error"], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .expect("execute DuckDB SQL")
+        .map(|r| r.expect("read row"))
+        .collect();
+
+    assert_eq!(
+        rows,
+        vec![
+            ("evt-empty".to_string(), None, None, None, None, None),
+            ("evt-malformed".to_string(), None, None, None, None, None),
+            ("evt-null".to_string(), None, None, None, None, None),
+            (
+                "evt-valid".to_string(),
+                Some("secret order placed".to_string()),
+                Some(7),
+                Some("E_PAY".to_string()),
+                Some(true),
+                Some("us-east".to_string()),
+            ),
+        ]
+    );
+
+    // 2. Scoped query with raw collector object on encrypted rows.
+    let scoped = lql::render_query_with_options(
+        r#"from events | project event_id, message"#,
+        Target::DuckDB,
+        &Value::Null,
+        &json!({"collector": "acme"}),
+        schema,
+        QueryPolicy::default(),
+    )
+    .expect("compile scoped DuckDB encrypted raw query");
+
+    assert_eq!(
+        scoped.sql.matches("loza_decrypt_raw(").count(),
+        1,
+        "{}",
+        scoped.sql
+    );
+    assert_eq!(
+        scoped.sql.matches("json_valid(").count(),
+        1,
+        "{}",
+        scoped.sql
+    );
+
+    let mut scoped_stmt = conn
+        .prepare(&scoped.sql)
+        .expect("prepare scoped DuckDB SQL");
+    let scoped_rows: Vec<(String, Option<String>)> = scoped_stmt
+        .query_map(duckdb::params!["acme"], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("execute scoped DuckDB SQL")
+        .map(|r| r.expect("read scoped row"))
+        .collect();
+    assert_eq!(
+        scoped_rows,
+        vec![(
+            "evt-valid".to_string(),
+            Some("secret order placed".to_string())
+        )]
+    );
+}
+
+#[test]
+fn live_three_engine_hoisted_raw_scan_preserves_projected_predicate_pushdown() {
+    let mut guard = shared_engines().lock().unwrap_or_else(|e| e.into_inner());
+    let LiveEngines { duck, ch, pg } = &mut *guard;
+
+    let unprojected = r#"from events | where level = "error" | sort timestamp desc | limit 50"#;
+    let projected_raw = r#"from events | where level = "error" | sort timestamp desc | limit 50 | project event_id, timestamp, level, message, delivery_attempts, error.code, error.retriable, deployment.environment"#;
+
+    // Verify 3-engine execution parity over hoisted projected + typed raw columns.
+    let duck_proj = lql::render_query(projected_raw, Target::DuckDB).unwrap();
+    let pg_proj = lql::render_query(projected_raw, Target::PostgreSQL).unwrap();
+    let ch_proj = lql::render_query(projected_raw, Target::ClickHouse).unwrap();
+    let res_duck = duck.execute(&duck_proj).expect("DuckDB execute");
+    let res_pg = pg.execute(&pg_proj).expect("PostgreSQL execute");
+    let res_ch = ch.execute(&ch_proj).expect("ClickHouse execute");
+    compare_results(
+        "hoisted_projected_raw",
+        projected_raw,
+        false,
+        1e-6,
+        &res_duck,
+        &res_pg,
+    )
+    .expect("DuckDB vs PostgreSQL parity");
+    compare_results(
+        "hoisted_projected_raw",
+        projected_raw,
+        false,
+        1e-6,
+        &res_duck,
+        &res_ch,
+    )
+    .expect("DuckDB vs ClickHouse parity");
+
+    // Verify projected column predicate pushdown in EXPLAIN plans for the full unprojected query.
+    let duck_plan = lql::render_query(unprojected, Target::DuckDB).unwrap();
+    let pg_plan = lql::render_query(unprojected, Target::PostgreSQL).unwrap();
+    let ch_plan = lql::render_query(unprojected, Target::ClickHouse).unwrap();
+
+    let duck_explain = duck.explain(&duck_plan).expect("DuckDB explain");
+    assert!(
+        duck_explain.contains("level") && duck_explain.contains("SEQ_SCAN"),
+        "expected DuckDB plan to scan events with level filter pushdown:\n{duck_explain}"
+    );
+
+    let pg_explain = pg.explain(&pg_plan).expect("PostgreSQL explain");
+    assert!(
+        pg_explain.contains("Filter:") && pg_explain.contains("level"),
+        "expected PostgreSQL plan to push level filter down to base scan:\n{pg_explain}"
+    );
+
+    let ch_explain = ch.explain(&ch_plan).expect("ClickHouse explain");
+    assert!(
+        (ch_explain.contains("WHERE") || ch_explain.contains("Filter"))
+            && ch_explain.contains("ReadFromMergeTree"),
+        "expected ClickHouse plan to include WHERE over ReadFromMergeTree:\n{ch_explain}"
+    );
+}

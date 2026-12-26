@@ -56,6 +56,7 @@ fn optimize_node(
             columns,
             physical_columns,
             filtered,
+            raw_decrypt_function,
         } => {
             let mut columns = columns.clone();
             let mut physical_columns = physical_columns.clone();
@@ -68,6 +69,7 @@ fn optimize_node(
                 columns,
                 physical_columns,
                 filtered: *filtered,
+                raw_decrypt_function: raw_decrypt_function.clone(),
             })
         }
         RelationNode::Filter {

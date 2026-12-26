@@ -12,7 +12,7 @@ use crate::ir::{
 use crate::limits::CompileBudget;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Defensive ceiling on the length of a `RelationNode` chain rendered to SQL.
 const MAX_RENDER_RELATION_DEPTH: usize = 512;
@@ -82,6 +82,7 @@ pub(crate) fn render_with_budget(
         target,
         bindings: Vec::new(),
         budget,
+        clickhouse_json_array_cols: HashSet::new(),
     };
     let fragment = render_relation(&pipeline.root, &mut ctx)?;
     let (sql, parameters) = finalize_parameters(&fragment, &mut ctx)?;
@@ -98,6 +99,7 @@ struct RenderContext<'a> {
     target: Target,
     bindings: Vec<BoundValue>,
     budget: &'a mut CompileBudget,
+    clickhouse_json_array_cols: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +224,7 @@ fn render_relation(
             } => {
                 let table = quote_identifier(source, ctx.target);
                 if columns.is_empty() {
+                    ctx.clickhouse_json_array_cols.clear();
                     SqlFragment::literal(format!("SELECT 1 FROM {}", table))
                 } else {
                     let mut physical_by_logical: HashMap<&str, &PhysicalColumn> =
@@ -230,6 +233,18 @@ fn render_relation(
                         physical_by_logical
                             .entry(mapping.logical.as_str())
                             .or_insert(mapping);
+                    }
+                    ctx.clickhouse_json_array_cols.clear();
+                    if ctx.target == Target::ClickHouse {
+                        for column in columns {
+                            if column.field_type == ValueType::Array
+                                && physical_by_logical
+                                    .get(column.name.as_str())
+                                    .is_some_and(|m| m.storage == "raw")
+                            {
+                                ctx.clickhouse_json_array_cols.insert(column.name.clone());
+                            }
+                        }
                     }
                     let values = columns
                         .iter()
@@ -356,7 +371,9 @@ fn render_relation(
             } => {
                 let input_columns = input.columns();
                 let is_wildcard_projection = input.preserves_wildcard_output();
-                if is_wildcard_projection
+                let extended_is_json_array = ctx.target == Target::ClickHouse
+                    && is_clickhouse_json_array_expr(&expr.expr, &ctx.clickhouse_json_array_cols);
+                let out_sql = if is_wildcard_projection
                     && !input_columns.iter().any(|column| column.name == *name)
                 {
                     let expr_sql = render_expr(expr, ctx, "q", input_columns)?;
@@ -391,7 +408,15 @@ fn render_relation(
                     sql.push_fragment(inner);
                     sql.push_str(") AS q");
                     sql
+                };
+                if ctx.target == Target::ClickHouse {
+                    if extended_is_json_array {
+                        ctx.clickhouse_json_array_cols.insert(name.clone());
+                    } else {
+                        ctx.clickhouse_json_array_cols.remove(name);
+                    }
                 }
+                out_sql
             }
             RelationNode::Project {
                 input,
@@ -399,6 +424,14 @@ fn render_relation(
                 columns,
             } => {
                 let values = render_projection_values(expressions, input.columns(), columns, ctx)?;
+                if ctx.target == Target::ClickHouse {
+                    ctx.clickhouse_json_array_cols = next_clickhouse_json_array_cols(
+                        expressions,
+                        input.columns(),
+                        columns,
+                        &ctx.clickhouse_json_array_cols,
+                    );
+                }
                 let mut sql = SqlFragment::literal("SELECT ");
                 sql.push_joined(&values, ", ");
                 sql.push_str(" FROM (");
@@ -412,6 +445,14 @@ fn render_relation(
                 columns,
             } => {
                 let values = render_projection_values(expressions, input.columns(), columns, ctx)?;
+                if ctx.target == Target::ClickHouse {
+                    ctx.clickhouse_json_array_cols = next_clickhouse_json_array_cols(
+                        expressions,
+                        input.columns(),
+                        columns,
+                        &ctx.clickhouse_json_array_cols,
+                    );
+                }
                 let mut sql = SqlFragment::literal("SELECT DISTINCT ");
                 sql.push_joined(&values, ", ");
                 sql.push_str(" FROM (");
@@ -424,14 +465,33 @@ fn render_relation(
                 aggregations,
                 groups,
                 columns,
-            } => render_aggregate_relation(
-                inner,
-                input.columns(),
-                aggregations,
-                groups,
-                columns,
-                ctx,
-            )?,
+            } => {
+                let rendered = render_aggregate_relation(
+                    inner,
+                    input.columns(),
+                    aggregations,
+                    groups,
+                    columns,
+                    ctx,
+                )?;
+                if ctx.target == Target::ClickHouse {
+                    let mut next = HashSet::new();
+                    for agg in aggregations {
+                        if matches!(agg.function, AggFunction::First | AggFunction::Last)
+                            && agg.arg.as_ref().is_some_and(|arg| {
+                                is_clickhouse_json_array_expr(
+                                    &arg.expr,
+                                    &ctx.clickhouse_json_array_cols,
+                                )
+                            })
+                        {
+                            next.insert(agg.alias.clone());
+                        }
+                    }
+                    ctx.clickhouse_json_array_cols = next;
+                }
+                rendered
+            }
             RelationNode::Sort { input, keys, .. } => {
                 let input_columns = input.columns();
                 let values = keys
@@ -1593,7 +1653,11 @@ fn render_expr_with_depth(
                     out.push_str(")");
                     out
                 }
-                "typeof" => render_typeof(&next_arg(), ctx.target),
+                "typeof" => render_typeof(
+                    &next_arg(),
+                    arg_types.first().unwrap_or(&ValueType::Unknown),
+                    ctx.target,
+                ),
                 "replace" => {
                     let prefix = match ctx.target {
                         Target::DuckDB | Target::PostgreSQL => "REPLACE(",
@@ -1669,7 +1733,21 @@ fn render_expr_with_depth(
                 "isnotempty" => SqlFragment::wrap("(COALESCE(", next_arg(), ", '') != '')"),
                 "array_length" => match ctx.target {
                     Target::DuckDB => SqlFragment::wrap("ARRAY_LENGTH(", next_arg(), ")"),
-                    Target::ClickHouse => SqlFragment::wrap("length(", next_arg(), ")"),
+                    Target::ClickHouse => {
+                        let arg = next_arg();
+                        if args.first().is_some_and(|expr| {
+                            is_clickhouse_json_array_expr(expr, &ctx.clickhouse_json_array_cols)
+                        }) {
+                            let mut out = SqlFragment::literal("if(isNull(");
+                            out.push_fragment_ref(&arg);
+                            out.push_str("), NULL, JSONLength(assumeNotNull(");
+                            out.push_fragment(arg);
+                            out.push_str(")))");
+                            out
+                        } else {
+                            SqlFragment::wrap("length(", arg, ")")
+                        }
+                    }
                     Target::PostgreSQL => SqlFragment::wrap("CARDINALITY(", next_arg(), ")"),
                 },
                 "split" => {
@@ -1749,6 +1827,56 @@ fn render_expr_with_depth(
     }
 }
 
+fn is_clickhouse_json_array_expr(expr: &Expr, json_array_cols: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Alias { expr: inner, .. } => is_clickhouse_json_array_expr(inner, json_array_cols),
+        Expr::Column(name) => json_array_cols.contains(name),
+        Expr::Function { name, args } => {
+            if name.eq_ignore_ascii_case("coalesce") {
+                args.iter()
+                    .any(|arg| is_clickhouse_json_array_expr(arg, json_array_cols))
+            } else if name.eq_ignore_ascii_case("if") {
+                args.get(1..).is_some_and(|branches| {
+                    branches
+                        .iter()
+                        .any(|arg| is_clickhouse_json_array_expr(arg, json_array_cols))
+                })
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn next_clickhouse_json_array_cols(
+    expressions: &[TypedExpr],
+    input_columns: &[TypedColumn],
+    output_columns: &[TypedColumn],
+    current: &HashSet<String>,
+) -> HashSet<String> {
+    let mut next = HashSet::new();
+    let mut column_index = 0usize;
+    for expression in expressions {
+        if expression.expr.is_wildcard() {
+            for col in input_columns {
+                if current.contains(&col.name) {
+                    next.insert(col.name.clone());
+                }
+            }
+            column_index = column_index.saturating_add(input_columns.len());
+        } else {
+            if let Some(column) = output_columns.get(column_index) {
+                if is_clickhouse_json_array_expr(&expression.expr, current) {
+                    next.insert(column.name.clone());
+                }
+            }
+            column_index = column_index.saturating_add(1);
+        }
+    }
+    next
+}
+
 fn render_typeof_template(template: &str, t: &SqlFragment) -> SqlFragment {
     let mut out = SqlFragment::default();
     for (idx, chunk) in template.split("{t}").enumerate() {
@@ -1762,26 +1890,32 @@ fn render_typeof_template(template: &str, t: &SqlFragment) -> SqlFragment {
     out
 }
 
-fn render_typeof(expr: &SqlFragment, target: Target) -> SqlFragment {
+fn render_typeof(expr: &SqlFragment, arg_type: &ValueType, target: Target) -> SqlFragment {
+    let leading_override = match (target, arg_type) {
+        (_, ValueType::Object) => "WHEN {t} IS NOT NULL THEN 'object' ",
+        (Target::ClickHouse, ValueType::Array) => "WHEN {t} IS NOT NULL THEN 'array' ",
+        _ => "",
+    };
     match target {
         Target::DuckDB => {
             let t = SqlFragment::wrap("LOWER(TYPEOF(", expr.clone(), "))");
-            render_typeof_template(
+            let template = format!(
                 "CASE \
-                 WHEN {t} LIKE '%[]' OR {t} LIKE 'array%' OR {t} LIKE 'list%' THEN 'array' \
-                 WHEN {t} = 'boolean' THEN 'bool' \
-                 WHEN {t} IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' \
-                 WHEN {t} IN ('float', 'double') THEN 'float' \
-                 WHEN {t} LIKE 'decimal%' THEN 'decimal' \
-                 WHEN {t} = 'varchar' THEN 'string' \
-                 WHEN {t} LIKE 'timestamp%' OR {t} = 'date' THEN 'timestamp' \
-                 WHEN {t} = 'interval' THEN 'duration' \
-                 WHEN {t} = 'json' THEN 'json' \
-                 WHEN {t} LIKE 'struct%' OR {t} LIKE 'map%' THEN 'object' \
-                 WHEN {t} IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' \
-                 ELSE {t} END",
-                &t,
-            )
+                 {leading_override}\
+                 WHEN {{t}} LIKE '%[]' OR {{t}} LIKE 'array%' OR {{t}} LIKE 'list%' THEN 'array' \
+                 WHEN {{t}} = 'boolean' THEN 'bool' \
+                 WHEN {{t}} IN ('tinyint', 'smallint', 'integer', 'bigint', 'hugeint', 'utinyint', 'usmallint', 'uinteger', 'ubigint', 'uhugeint') THEN 'int' \
+                 WHEN {{t}} IN ('float', 'double') THEN 'float' \
+                 WHEN {{t}} LIKE 'decimal%' THEN 'decimal' \
+                 WHEN {{t}} = 'varchar' THEN 'string' \
+                 WHEN {{t}} LIKE 'timestamp%' OR {{t}} = 'date' THEN 'timestamp' \
+                 WHEN {{t}} = 'interval' THEN 'duration' \
+                 WHEN {{t}} = 'json' THEN 'json' \
+                 WHEN {{t}} LIKE 'struct%' OR {{t}} LIKE 'map%' THEN 'object' \
+                 WHEN {{t}} IN ('sqlnull', '\"null\"', 'null') THEN 'unknown' \
+                 ELSE {{t}} END"
+            );
+            render_typeof_template(&template, &t)
         }
         Target::ClickHouse => {
             let t = SqlFragment::wrap(
@@ -1789,40 +1923,42 @@ fn render_typeof(expr: &SqlFragment, target: Target) -> SqlFragment {
                 expr.clone(),
                 "), '^LowCardinality\\\\((.*)\\\\)$', '\\\\1'), '^Nullable\\\\((.*)\\\\)$', '\\\\1'))",
             );
-            render_typeof_template(
+            let template = format!(
                 "CASE \
-                 WHEN {t} LIKE 'array(%' THEN 'array' \
-                 WHEN {t} = 'bool' THEN 'bool' \
-                 WHEN {t} IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' \
-                 WHEN {t} IN ('float32', 'float64') THEN 'float' \
-                 WHEN {t} LIKE 'decimal%' THEN 'decimal' \
-                 WHEN {t} IN ('string', 'uuid') OR {t} LIKE 'fixedstring%' THEN 'string' \
-                 WHEN {t} LIKE 'datetime%' OR {t} IN ('date', 'date32') THEN 'timestamp' \
-                 WHEN {t} LIKE 'interval%' THEN 'duration' \
-                 WHEN {t} = 'json' OR {t} LIKE 'object%' THEN 'json' \
-                 WHEN {t} LIKE 'map(%' OR {t} LIKE 'tuple(%' THEN 'object' \
-                 WHEN {t} = 'nothing' THEN 'unknown' \
-                 ELSE {t} END",
-                &t,
-            )
+                 {leading_override}\
+                 WHEN {{t}} LIKE 'array(%' THEN 'array' \
+                 WHEN {{t}} = 'bool' THEN 'bool' \
+                 WHEN {{t}} IN ('int8', 'int16', 'int32', 'int64', 'int128', 'int256', 'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256') THEN 'int' \
+                 WHEN {{t}} IN ('float32', 'float64') THEN 'float' \
+                 WHEN {{t}} LIKE 'decimal%' THEN 'decimal' \
+                 WHEN {{t}} IN ('string', 'uuid') OR {{t}} LIKE 'fixedstring%' THEN 'string' \
+                 WHEN {{t}} LIKE 'datetime%' OR {{t}} IN ('date', 'date32') THEN 'timestamp' \
+                 WHEN {{t}} LIKE 'interval%' THEN 'duration' \
+                 WHEN {{t}} = 'json' OR {{t}} LIKE 'object%' THEN 'json' \
+                 WHEN {{t}} LIKE 'map(%' OR {{t}} LIKE 'tuple(%' THEN 'object' \
+                 WHEN {{t}} = 'nothing' THEN 'unknown' \
+                 ELSE {{t}} END"
+            );
+            render_typeof_template(&template, &t)
         }
         Target::PostgreSQL => {
             let t = SqlFragment::wrap("LOWER(CAST(pg_typeof(", expr.clone(), ") AS TEXT))");
-            render_typeof_template(
+            let template = format!(
                 "CASE \
-                 WHEN {t} LIKE '%[]' THEN 'array' \
-                 WHEN {t} = 'boolean' THEN 'bool' \
-                 WHEN {t} IN ('smallint', 'integer', 'bigint') THEN 'int' \
-                 WHEN {t} IN ('real', 'double precision') THEN 'float' \
-                 WHEN {t} LIKE 'numeric%' THEN 'decimal' \
-                 WHEN {t} IN ('text', 'bpchar', 'name', 'uuid') OR {t} LIKE 'character%' THEN 'string' \
-                 WHEN {t} LIKE 'timestamp%' OR {t} = 'date' THEN 'timestamp' \
-                 WHEN {t} = 'interval' THEN 'duration' \
-                 WHEN {t} IN ('json', 'jsonb') THEN 'json' \
-                 WHEN {t} IN ('record', 'hstore') THEN 'object' \
-                 ELSE {t} END",
-                &t,
-            )
+                 {leading_override}\
+                 WHEN {{t}} LIKE '%[]' THEN 'array' \
+                 WHEN {{t}} = 'boolean' THEN 'bool' \
+                 WHEN {{t}} IN ('smallint', 'integer', 'bigint') THEN 'int' \
+                 WHEN {{t}} IN ('real', 'double precision') THEN 'float' \
+                 WHEN {{t}} LIKE 'numeric%' THEN 'decimal' \
+                 WHEN {{t}} IN ('text', 'bpchar', 'name', 'uuid') OR {{t}} LIKE 'character%' THEN 'string' \
+                 WHEN {{t}} LIKE 'timestamp%' OR {{t}} = 'date' THEN 'timestamp' \
+                 WHEN {{t}} = 'interval' THEN 'duration' \
+                 WHEN {{t}} IN ('json', 'jsonb') THEN 'json' \
+                 WHEN {{t}} IN ('record', 'hstore') THEN 'object' \
+                 ELSE {{t}} END"
+            );
+            render_typeof_template(&template, &t)
         }
     }
 }
@@ -2723,6 +2859,7 @@ mod tests {
             target: Target::DuckDB,
             bindings: Vec::new(),
             budget: &mut budget,
+            clickhouse_json_array_cols: HashSet::new(),
         };
         let mut fragment = SqlFragment::literal("SELECT ");
         fragment.push_fragment(SqlFragment::bind(99));

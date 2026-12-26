@@ -318,6 +318,234 @@
           }
         }
       ]
+    },
+    "loza_events_raw_parity_v1": {
+      "schema": "loza-v1",
+      "rows": [
+        {
+          "event_id": "raw-01",
+          "event_name": "raw.parity",
+          "timestamp": "2026-01-15T10:00:00.000Z",
+          "service": "checkout",
+          "level": "info",
+          "outcome": "success",
+          "duration_ms": 100,
+          "region": "us-east-1",
+          "host": "checkout-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/orders",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "raw-req-01",
+          "trace_id": "raw-trace-01",
+          "span_id": "raw-span-01",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "delivery_attempts": 5,
+            "partial": true,
+            "started_at": "2026-01-15T10:05:00Z",
+            "errors": ["e1", "e2"],
+            "attrs": { "k": 1 },
+            "source": { "sdk": { "name": "go" } }
+          }
+        },
+        {
+          "event_id": "raw-02",
+          "event_name": "raw.parity",
+          "timestamp": "2026-01-15T10:01:00.000Z",
+          "service": "checkout",
+          "level": "info",
+          "outcome": "success",
+          "duration_ms": 110,
+          "region": "us-east-1",
+          "host": "checkout-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/orders",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "raw-req-02",
+          "trace_id": "raw-trace-02",
+          "span_id": "raw-span-02",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "delivery_attempts": 1,
+            "partial": false,
+            "started_at": "2024-02-29T12:00:00Z",
+            "errors": [],
+            "attrs": "not-an-object",
+            "source": { "sdk": "custom-sdk" }
+          }
+        },
+        {
+          "event_id": "raw-03",
+          "event_name": "raw.parity",
+          "timestamp": "2026-01-15T10:02:00.000Z",
+          "service": "checkout",
+          "level": "warn",
+          "outcome": "partial",
+          "duration_ms": 120,
+          "region": "us-east-1",
+          "host": "checkout-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/orders",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "raw-req-03",
+          "trace_id": "raw-trace-03",
+          "span_id": "raw-span-03",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "delivery_attempts": "9",
+            "partial": "true",
+            "started_at": "2026-02-30T00:00:00Z",
+            "errors": "not-an-array",
+            "attrs": [1, 2],
+            "source": { "sdk": null }
+          }
+        },
+        {
+          "event_id": "raw-04",
+          "event_name": "raw.parity",
+          "timestamp": "2026-01-15T10:03:00.000Z",
+          "service": "payments",
+          "level": "warn",
+          "outcome": "partial",
+          "duration_ms": 130,
+          "region": "eu-west-1",
+          "host": "pay-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/charge",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "raw-req-04",
+          "trace_id": "raw-trace-04",
+          "span_id": "raw-span-04",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "delivery_attempts": 3.5,
+            "partial": 1,
+            "started_at": "2025-02-29T00:00:00Z",
+            "errors": null,
+            "attrs": null
+          }
+        },
+        {
+          "event_id": "raw-05",
+          "event_name": "raw.parity",
+          "timestamp": "2026-01-15T10:04:00.000Z",
+          "service": "payments",
+          "level": "info",
+          "outcome": "success",
+          "duration_ms": 140,
+          "region": "eu-west-1",
+          "host": "pay-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/charge",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "raw-req-05",
+          "trace_id": "raw-trace-05",
+          "span_id": "raw-span-05",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "delivery_attempts": true,
+            "partial": 0,
+            "started_at": "2026-04-31T00:00:00Z"
+          }
+        },
+        {
+          "event_id": "raw-06",
+          "event_name": "raw.parity",
+          "timestamp": "2026-01-15T10:05:00.000Z",
+          "service": "payments",
+          "level": "info",
+          "outcome": "success",
+          "duration_ms": 150,
+          "region": "eu-west-1",
+          "host": "pay-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/charge",
+          "http_status": 200,
+          "status_code": 200,
+          "incident_id": null,
+          "request_id": "raw-req-06",
+          "trace_id": "raw-trace-06",
+          "span_id": "raw-span-06",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "delivery_attempts": 4,
+            "partial": true,
+            "started_at": 1700000000
+          }
+        },
+        {
+          "event_id": "raw-07",
+          "event_name": "raw.parity",
+          "timestamp": "2026-01-15T10:06:00.000Z",
+          "service": "overflow",
+          "level": "error",
+          "outcome": "error",
+          "duration_ms": 160,
+          "region": "us-west-2",
+          "host": "ovf-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/overflow",
+          "http_status": 500,
+          "status_code": 500,
+          "incident_id": null,
+          "request_id": "raw-req-07",
+          "trace_id": "raw-trace-07",
+          "span_id": "raw-span-07",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "delivery_attempts": 9223372036854775808
+          }
+        },
+        {
+          "event_id": "raw-08",
+          "event_name": "raw.parity",
+          "timestamp": "2026-01-15T10:07:00.000Z",
+          "service": "overflow",
+          "level": "error",
+          "outcome": "error",
+          "duration_ms": 170,
+          "region": "us-west-2",
+          "host": "ovf-1.internal",
+          "http_method": "POST",
+          "http_path": "/api/v1/overflow",
+          "http_status": 500,
+          "status_code": 500,
+          "incident_id": null,
+          "request_id": "raw-req-08",
+          "trace_id": "raw-trace-08",
+          "span_id": "raw-span-08",
+          "raw": {
+            "event_version": "1",
+            "schema_version": "v1",
+            "kind": "event",
+            "delivery_attempts": 99999999999999999999
+          }
+        }
+      ]
     }
   },
   "cases": [
@@ -1612,6 +1840,119 @@
           ["evt-01", "checkout"],
           ["evt-02", "checkout"],
           ["evt-03", "payments"]
+        ]
+      }
+    },
+    {
+      "id": "raw_array_length_parity",
+      "category": "raw_json",
+      "description": "array_length on raw array fields counts elements and returns NULL for non-arrays and nulls across all engines",
+      "schema": "loza-v1",
+      "dataset": "loza_events_raw_parity_v1",
+      "lql": "from events | where event_id in (\"raw-01\", \"raw-02\", \"raw-03\", \"raw-04\", \"raw-05\") | project event_id, n = array_length(errors) | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "n"],
+        "rows": [
+          ["raw-01", 2],
+          ["raw-02", 0],
+          ["raw-03", null],
+          ["raw-04", null],
+          ["raw-05", null]
+        ]
+      }
+    },
+    {
+      "id": "raw_object_and_dynamic_projection",
+      "category": "raw_json",
+      "description": "Raw object and dynamic fields project identical compact JSON strings and NULL for non-objects across all engines",
+      "schema": "loza-v1",
+      "dataset": "loza_events_raw_parity_v1",
+      "lql": "from events | where event_id in (\"raw-01\", \"raw-02\", \"raw-03\", \"raw-04\") | project event_id, attrs, source.sdk | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "attrs", "source.sdk"],
+        "rows": [
+          ["raw-01", "{\"k\":1}", "{\"name\":\"go\"}"],
+          ["raw-02", null, "custom-sdk"],
+          ["raw-03", null, null],
+          ["raw-04", null, null]
+        ]
+      }
+    },
+    {
+      "id": "raw_typeof_canonical_parity",
+      "category": "raw_json",
+      "description": "typeof() on raw array, object, dynamic, int, bool, and timestamp fields returns identical canonical LQL labels",
+      "schema": "loza-v1",
+      "dataset": "loza_events_raw_parity_v1",
+      "lql": "from events | where event_id = \"raw-01\" | project ta = typeof(errors), to = typeof(attrs), td = typeof(source.sdk), ti = typeof(delivery_attempts), tb = typeof(partial), tt = typeof(started_at)",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["ta", "to", "td", "ti", "tb", "tt"],
+        "rows": [
+          ["array", "object", "string", "int", "bool", "timestamp"]
+        ]
+      }
+    },
+    {
+      "id": "raw_scalar_mixed_type_filters",
+      "category": "raw_json",
+      "description": "Strict JSON-type filtering on raw int and bool fields excludes stringified, float, and coerced values identically",
+      "schema": "loza-v1",
+      "dataset": "loza_events_raw_parity_v1",
+      "lql": "from events | where delivery_attempts > 2 and partial = true | project event_id, delivery_attempts, partial | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "delivery_attempts", "partial"],
+        "rows": [
+          ["raw-01", 5, true],
+          ["raw-06", 4, true]
+        ]
+      }
+    },
+    {
+      "id": "raw_scalar_mixed_type_aggregates",
+      "category": "raw_json",
+      "description": "Aggregating raw int fields ignores non-integer JSON types identically across all engines",
+      "schema": "loza-v1",
+      "dataset": "loza_events_raw_parity_v1",
+      "lql": "from events | summarize total = sum(delivery_attempts), mean = avg(delivery_attempts) by service | sort service asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["service", "total", "mean"],
+        "rows": [
+          ["checkout", 6, 3.0],
+          ["overflow", null, null],
+          ["payments", 4, 4.0]
+        ]
+      }
+    },
+    {
+      "id": "raw_invalid_dates_and_int64_overflows",
+      "category": "raw_json",
+      "description": "Invalid calendar dates and 64-bit integer overflows in raw JSON return NULL with zero runtime errors",
+      "schema": "loza-v1",
+      "dataset": "loza_events_raw_parity_v1",
+      "lql": "from events | project event_id, started_at, delivery_attempts | sort event_id asc",
+      "ordering": "ordered",
+      "expect": {
+        "kind": "rows",
+        "columns": ["event_id", "started_at", "delivery_attempts"],
+        "rows": [
+          ["raw-01", "2026-01-15T10:05:00Z", 5],
+          ["raw-02", "2024-02-29T12:00:00Z", 1],
+          ["raw-03", null, null],
+          ["raw-04", null, null],
+          ["raw-05", null, null],
+          ["raw-06", null, 4],
+          ["raw-07", null, null],
+          ["raw-08", null, null]
         ]
       }
     }

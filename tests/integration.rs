@@ -2435,21 +2435,21 @@ fn raw_nested_typed_and_null_queries_compile_across_all_targets() {
     let q_int = "from events | where delivery_attempts > 1 | project event_id";
     assert!(compile_to_duckdb(q_int)
         .unwrap()
-        .contains("CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END AS \"delivery_attempts\""));
+        .contains("CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.delivery_attempts')) IN ('BIGINT', 'UBIGINT') THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.delivery_attempts') AS BIGINT) END END AS \"delivery_attempts\""));
     assert!(compile_to_clickhouse(q_int).unwrap().contains(
-        "JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)') AS `delivery_attempts`"
+        "if(JSONType(`loza_events`.`raw`, 'delivery_attempts') = 'Int64', JSONExtract(`loza_events`.`raw`, 'delivery_attempts', 'Nullable(Int64)'), NULL) AS `delivery_attempts`"
     ));
     assert!(compile_to_postgres(q_int)
         .unwrap()
-        .contains("CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]+$' THEN (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts')::bigint END AS \"delivery_attempts\""));
+        .contains("CASE WHEN jsonb_typeof(\"loza_events\".\"raw\"::jsonb -> 'delivery_attempts') = 'number' AND (\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts') ~ '^-?[0-9]{1,19}$' THEN CASE WHEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 THEN ((\"loza_events\".\"raw\"::jsonb ->> 'delivery_attempts'))::bigint END END AS \"delivery_attempts\""));
 
     // 3. Boolean nested raw field
     let q_bool = "from events | where error.retriable = true | project event_id";
     assert!(compile_to_duckdb(q_bool)
         .unwrap()
-        .contains("CASE WHEN json_valid(\"events\".\"raw\") THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.error.retriable') AS BOOLEAN) END AS \"error.retriable\""));
+        .contains("CASE WHEN json_valid(\"events\".\"raw\") THEN CASE WHEN json_type(json_extract(\"events\".\"raw\", '$.error.retriable')) = 'BOOLEAN' THEN TRY_CAST(json_extract_string(\"events\".\"raw\", '$.error.retriable') AS BOOLEAN) END END AS \"error.retriable\""));
     assert!(compile_to_clickhouse(q_bool).unwrap().contains(
-        "JSONExtract(`loza_events`.`raw`, 'error', 'retriable', 'Nullable(Bool)') AS `error.retriable`"
+        "if(JSONType(`loza_events`.`raw`, 'error', 'retriable') = 'Bool', JSONExtract(`loza_events`.`raw`, 'error', 'retriable', 'Nullable(Bool)'), NULL) AS `error.retriable`"
     ));
     assert!(compile_to_postgres(q_bool)
         .unwrap()

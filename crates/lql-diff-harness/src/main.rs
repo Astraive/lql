@@ -139,20 +139,7 @@ fn main() -> ExitCode {
         }
     }
 
-    // Seed datasets once per engine
-    for (dataset_id, dataset) in &corpus.datasets {
-        for driver in &mut drivers {
-            if let Err(e) = driver.seed_loza_events(&dataset.rows) {
-                eprintln!(
-                    "ERROR seeding dataset '{}' on {}: {}",
-                    dataset_id,
-                    driver.name(),
-                    e
-                );
-                return ExitCode::FAILURE;
-            }
-        }
-    }
+    let mut active_dataset: Option<String> = None;
 
     let engine_names: Vec<String> = drivers.iter().map(|d| d.name().to_string()).collect();
     println!(
@@ -174,6 +161,28 @@ fn main() -> ExitCode {
             if !case.id.contains(flt.as_str()) && !case.category.contains(flt.as_str()) {
                 continue;
             }
+        }
+
+        if active_dataset.as_deref() != Some(case.dataset.as_str()) {
+            let Some(dataset) = corpus.datasets.get(&case.dataset) else {
+                eprintln!(
+                    "ERROR: case '{}' references unknown dataset '{}'",
+                    case.id, case.dataset
+                );
+                return ExitCode::FAILURE;
+            };
+            for driver in &mut drivers {
+                if let Err(e) = driver.seed_loza_events(&dataset.rows) {
+                    eprintln!(
+                        "ERROR seeding dataset '{}' on {}: {}",
+                        case.dataset,
+                        driver.name(),
+                        e
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            active_dataset = Some(case.dataset.clone());
         }
 
         let report = run_case(case, &corpus, &contract, &mut drivers);

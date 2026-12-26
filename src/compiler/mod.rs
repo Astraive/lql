@@ -2013,6 +2013,7 @@ pub fn compile_with_policy(
         &policy,
         "0.1",
         None,
+        crate::limits::DEFAULT_MAX_RELATION_COLUMNS,
         "",
         &[],
         None,

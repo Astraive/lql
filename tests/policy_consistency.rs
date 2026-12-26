@@ -684,3 +684,56 @@ fn compile_limits_contract_enforces_provided_key_cap_reference_cap_and_snippet_o
         "expected snippet truncated to 8 bytes: {rendered}"
     );
 }
+
+#[test]
+fn chained_wildcard_queries_rejected_consistently_across_entry_points() {
+    let project_176 = format!(
+        "from events{}",
+        " | project *, *, *, *, *, *, *, *".repeat(5)
+    );
+    let distinct_165 = format!("from events{}", " | distinct *, *, *, *".repeat(7));
+    let project_242 = format!(
+        "from events{}",
+        " | project *, *, *, *, *, *, *, *".repeat(7)
+    );
+
+    for query in [&project_176, &distinct_165, &project_242] {
+        assert!(!compat_accepted(compile_to_duckdb(query)));
+        assert!(!compat_accepted(compile_to_clickhouse(query)));
+        assert!(!compat_accepted(compile_to_postgres(query)));
+
+        for target in Target::ALL {
+            let err = lql::render_query(query, target)
+                .expect_err("render_query must reject chained wildcard query");
+            assert_eq!(err.diagnostics[0].code, "LQL103");
+        }
+
+        for target in ["duckdb", "clickhouse", "postgres"] {
+            let response = rpc_compile(query, target, None);
+            assert!(!rpc_accepted(&response));
+            assert_eq!(response["error"]["diagnostics"][0]["code"], "LQL103");
+        }
+    }
+
+    // Field policy LQL123 retains priority over duplicate wildcard LQL103.
+    let policy_response = rpc_compile(
+        "from events | project *, *",
+        "duckdb",
+        Some(json!({"allowed_fields": ["service"]})),
+    );
+    assert!(!rpc_accepted(&policy_response));
+    assert_eq!(policy_response["error"]["diagnostics"][0]["code"], "LQL123");
+
+    // Custom max_relation_columns cap enforced through CompileLimits.
+    let tight = lql::CompileLimits {
+        max_relation_columns: 4,
+        ..lql::CompileLimits::default()
+    };
+    let err = lql::compile_with_options_and_limits(
+        "from events | project *",
+        &lql::CompileOptions::duckdb(),
+        &tight,
+    )
+    .expect_err("single wildcard exceeding max_relation_columns must fail");
+    assert_eq!(err.diagnostics[0].code, "LQL004");
+}

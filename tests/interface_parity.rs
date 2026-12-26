@@ -523,3 +523,43 @@ fn policy_restrictions_match_across_all_interfaces() {
     max_params.cli_params = vec![("--param", "a=e1"), ("--param", "b=api")];
     assert_failure_parity(&max_params, "LQL122");
 }
+
+#[test]
+fn wildcard_projection_rules_match_across_all_interfaces() {
+    // Valid single wildcard with computed alias succeeds identically across all interfaces.
+    for target in [Target::DuckDB, Target::ClickHouse] {
+        let single = ParityCase::new(
+            "single_wildcard_with_alias",
+            "from events | project *, svc = service",
+            target,
+        );
+        let plan = assert_success_parity(&single);
+        assert_eq!(
+            plan.output_schema.last().map(|c| c.name.as_str()),
+            Some("svc")
+        );
+    }
+
+    // Duplicate wildcard in project and distinct fails identically across Rust, CLI, JSON-RPC, and WASM.
+    let project_dup = ParityCase::new(
+        "duplicate_wildcard_project",
+        "from events | project *, svc = service, *",
+        Target::DuckDB,
+    );
+    let diags = assert_failure_parity(&project_dup, "LQL103");
+    let span = diags[0]
+        .primary_span
+        .expect("duplicate wildcard project diagnostic must carry span");
+    assert_eq!(&project_dup.query[span.start..span.end], "*");
+
+    let distinct_dup = ParityCase::new(
+        "duplicate_wildcard_distinct",
+        "from events | distinct *, *",
+        Target::ClickHouse,
+    );
+    let diags = assert_failure_parity(&distinct_dup, "LQL103");
+    let span = diags[0]
+        .primary_span
+        .expect("duplicate wildcard distinct diagnostic must carry span");
+    assert_eq!(&distinct_dup.query[span.start..span.end], "*");
+}

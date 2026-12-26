@@ -199,6 +199,7 @@ pub(crate) fn explain_parsed_with_parameters_and_budget(
     let typed = crate::ir::analyze_with_node_spans_and_budget(
         &parsed.pipeline,
         options,
+        limits.max_relation_columns,
         input,
         &parsed.token_spans,
         &parsed.node_spans,
@@ -840,6 +841,7 @@ mod tests {
                 if crate::ir::analyze_with_node_spans_and_budget(
                     &parsed.pipeline,
                     &options,
+                    limits.max_relation_columns,
                     query,
                     &parsed.token_spans,
                     &parsed.node_spans,

@@ -14,6 +14,10 @@ pub const DEFAULT_MAX_TOKENS: usize = 32_768;
 /// allowed in a single query.
 pub const DEFAULT_MAX_PARAMETER_REFERENCES: usize = 1_024;
 
+/// Default maximum number of columns allowed in any intermediate or output
+/// relation produced during semantic analysis.
+pub const DEFAULT_MAX_RELATION_COLUMNS: usize = 1_024;
+
 /// Number of cooperative checkpoints between wall-clock checks on native targets.
 #[cfg(not(target_arch = "wasm32"))]
 const DEADLINE_CHECK_INTERVAL: usize = 64;
@@ -35,6 +39,9 @@ pub struct CompileLimits {
     pub max_parameter_references: usize,
     /// Maximum expression nesting depth in the parser.
     pub max_expression_depth: usize,
+    /// Maximum number of columns allowed in any intermediate or output relation
+    /// produced by a pipeline stage during semantic analysis.
+    pub max_relation_columns: usize,
     /// Maximum byte length of a rendered diagnostic source snippet before truncation
     /// when rendering diagnostics via [`crate::Diagnostic::render_with_limits`] or
     /// [`crate::DiagnosticBundle::render_with_limits`] (and CLI text diagnostic output).
@@ -50,6 +57,7 @@ impl Default for CompileLimits {
             max_tokens: DEFAULT_MAX_TOKENS,
             max_parameter_references: DEFAULT_MAX_PARAMETER_REFERENCES,
             max_expression_depth: DEFAULT_MAX_DEPTH,
+            max_relation_columns: DEFAULT_MAX_RELATION_COLUMNS,
             max_diagnostic_snippet_bytes: DEFAULT_MAX_DIAGNOSTIC_SNIPPET_BYTES,
             max_time_ms: None,
         }
@@ -198,6 +206,7 @@ mod tests {
     fn with_policy_tightens_timeout_and_preserves_parameter_reference_cap() {
         let base = CompileLimits {
             max_parameter_references: 50,
+            max_relation_columns: 256,
             max_time_ms: Some(100),
             ..CompileLimits::default()
         };
@@ -208,6 +217,7 @@ mod tests {
         };
         let merged = base.with_policy(&stricter);
         assert_eq!(merged.max_parameter_references, 50);
+        assert_eq!(merged.max_relation_columns, 256);
         assert_eq!(merged.max_time_ms, Some(25));
 
         let looser = QueryPolicy {
@@ -217,6 +227,7 @@ mod tests {
         };
         let merged = base.with_policy(&looser);
         assert_eq!(merged.max_parameter_references, 50);
+        assert_eq!(merged.max_relation_columns, 256);
         assert_eq!(merged.max_time_ms, Some(100));
     }
 }
